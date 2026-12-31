@@ -5,7 +5,7 @@ use super::{
     invalid, BTreeSet, Catalog, FamilyFrontier, Fs, FsError, FsPath, Identity, MidgeResult,
     Placement, Proposal, ReadFs, Root, VerifiedTable,
 };
-use cntryl_midge_core::io::{Durability, OpenMode, OpenOptions};
+use crate::selection::table::DurableTable;
 
 const RESIDUE_ENTRIES: usize = 1024;
 
@@ -274,10 +274,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// Make each new reference durable and check it. A proof covers only the
+    /// identical table, and a prepared output was checked when it was staged
+    /// or when this catalog was opened.
     pub(in crate::selection) fn sync_changes(
         &self,
         previous: &Self,
         fs: &dyn Fs,
+        proven: &[DurableTable],
     ) -> MidgeResult<()> {
         for edit in self
             .intents
@@ -287,23 +291,19 @@ impl Catalog {
             .map(|(_, edit)| edit)
         {
             for output in &edit.outputs {
-                let path = FsPath::new(output.id().name());
-                let mut file = fs
-                    .open(
-                        &path,
-                        OpenOptions {
-                            mode: OpenMode::ReadWrite,
-                            ..OpenOptions::READ_ONLY
-                        },
-                    )
-                    .map_err(FsError::into_midge)?;
-                file.sync(Durability::Durable)
-                    .map_err(FsError::into_midge)?;
+                if proven.iter().any(|proof| proof.table() == output) {
+                    continue;
+                }
+                output.sync(fs)?;
                 output.check_contents(fs)?;
             }
         }
         for (id, placement) in &self.live.tables {
-            if !previous.live.tables.contains_key(id) {
+            if !previous.live.tables.contains_key(id)
+                && !previous
+                    .pending_outputs()
+                    .any(|prepared| *prepared == placement.table)
+            {
                 placement.table.check_contents(fs)?;
             }
         }

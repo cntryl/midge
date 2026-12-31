@@ -49,10 +49,7 @@ pub(crate) enum SelectedReceipt {
     /// The cut and the pins of its new outputs.
     Local(
         Arc<LocalSelection>,
-        Vec<(
-            cntryl_midge_durability::selection::table::VerifiedTable,
-            cntryl_midge_durability::selection::table::PinnedTable,
-        )>,
+        Vec<cntryl_midge_durability::selection::table::DurableTable>,
     ),
     Cloud(PreparedCloudView),
 }

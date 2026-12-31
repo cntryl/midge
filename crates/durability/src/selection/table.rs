@@ -7,7 +7,8 @@ use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReserva
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::traits::ChargedRead;
 use cntryl_midge_core::io::{
-    open_persistent_handle, Fs, FsError, FsPath, FsResult, OpenOptions, ReadFile, ReadFs,
+    open_persistent_handle, Durability, Fs, FsError, FsPath, FsResult, OpenMode, OpenOptions,
+    ReadFile, ReadFs,
 };
 use cntryl_midge_table::sst::{
     read_memory::ReadMemory,
@@ -119,6 +120,27 @@ impl PinnedTable {
             self.id.family,
             memory,
         )
+    }
+}
+
+/// Proof that one exact output was synced, then hashed through the handle
+/// kept here. Only [`VerifiedTable::make_durable`] creates it.
+#[derive(Clone)]
+pub struct DurableTable {
+    table: VerifiedTable,
+    pin: PinnedTable,
+}
+
+impl DurableTable {
+    #[must_use]
+    pub fn table(&self) -> &VerifiedTable {
+        &self.table
+    }
+
+    /// Queries that use this handle read the content that was checked.
+    #[must_use]
+    pub fn pin(&self) -> &PinnedTable {
+        &self.pin
     }
 }
 
@@ -266,6 +288,7 @@ impl VerifiedTable {
     }
 
     pub(super) fn check_contents(&self, fs: &dyn ReadFs) -> MidgeResult<()> {
+        cntryl_midge_core::failpoints::fail_point!("midge::selection::before_table_content_check");
         let file = self.id.file(fs)?;
         let memory = ResourceBudget::new(TAIL_BYTES).into();
         if file.len().map_err(FsError::into_midge)? != self.length
@@ -274,6 +297,32 @@ impl VerifiedTable {
             return Err(invalid("selected local V12 content changed"));
         }
         Ok(())
+    }
+
+    /// Sync this output and check its content on the calling thread, so that
+    /// a catalog publication does not have to read it on the journal thread.
+    ///
+    /// # Errors
+    /// Rejects missing or changed tables, failed syncs and filesystems without
+    /// owned handles.
+    pub fn make_durable(&self, fs: &dyn Fs) -> MidgeResult<DurableTable> {
+        self.sync(fs)?;
+        let memory = ResourceBudget::new(TAIL_BYTES).into();
+        Ok(DurableTable {
+            table: self.clone(),
+            pin: self.pin_local(fs, &memory)?,
+        })
+    }
+
+    pub(super) fn sync(&self, fs: &dyn Fs) -> MidgeResult<()> {
+        let options = OpenOptions {
+            mode: OpenMode::ReadWrite,
+            ..OpenOptions::READ_ONLY
+        };
+        let mut file = fs
+            .open(&FsPath::new(self.id.name()), options)
+            .map_err(FsError::into_midge)?;
+        file.sync(Durability::Durable).map_err(FsError::into_midge)
     }
 
     /// # Errors

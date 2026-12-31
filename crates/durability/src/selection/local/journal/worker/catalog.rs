@@ -9,12 +9,11 @@ use crate::lease::LeaderStore;
 use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::selection::{
     history, local,
-    table::{PinnedTable, VerifiedTable},
+    table::{DurableTable, VerifiedTable},
     Catalog, Identity, Root, MAX_ROOT_BYTES,
 };
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
-use cntryl_midge_table::sst::v12::TAIL_BYTES;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod publication;
@@ -83,24 +82,6 @@ impl LocalSelection {
     /// Returns a resource limit if the pin cannot be retained.
     pub fn protect_view(&self, names: &Arc<std::collections::HashSet<String>>) -> MidgeResult<()> {
         self.views.track(names)
-    }
-
-    /// Hash each new output through the handle that will serve it, on the
-    /// publishing worker, so that installing it reads no table on the runtime
-    /// thread. An output left out is verified at installation instead.
-    #[must_use]
-    pub fn pin_outputs<'a>(
-        &self,
-        outputs: impl IntoIterator<Item = &'a VerifiedTable>,
-    ) -> Vec<(VerifiedTable, PinnedTable)> {
-        let memory = ResourceBudget::new(TAIL_BYTES).into();
-        outputs
-            .into_iter()
-            .filter_map(|table| {
-                let pin = table.pin_local(self.fs.as_ref(), &memory).ok()?;
-                Some((table.clone(), pin))
-            })
-            .collect()
     }
 
     fn read(
@@ -172,6 +153,7 @@ fn remaining(deadline: OperationDeadline) -> MidgeResult<Duration> {
 /// The owner of the WAL writer controls the lifetime of this handle.
 #[derive(Clone)]
 pub struct CatalogHandle {
+    fs: Arc<dyn Fs>,
     requests: Sender<Request>,
     progress: Arc<Mutex<Progress>>,
     authority: Arc<RwLock<Option<WriteAuthority>>>,
@@ -192,8 +174,10 @@ impl Journal {
             return Err(invalid("local catalog requested for a cloud cache"));
         }
         self.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
+        let fs = self.selector.fs.clone();
         let writer = start_journal_worker(Log::Local(self), memory)?;
         let handle = CatalogHandle {
+            fs,
             requests: writer.requests.clone(),
             progress: writer.progress.clone(),
             authority: writer.authority.clone(),
@@ -209,6 +193,7 @@ pub(super) struct Publication {
     id: Identity,
     edit: CatalogEdit,
     flush: Option<CheckedFlush>,
+    proven: Vec<DurableTable>,
     accounting: Option<(Owner, Origin, Medium)>,
     _charge: ResourceReservation,
 }
@@ -314,6 +299,38 @@ impl CatalogHandle {
         timeout: Duration,
         flush_memory: &ResourceBudget,
     ) -> MidgeResult<CatalogOutcome> {
+        self.publish_proven(expected, id, edit, &[], timeout, Some(flush_memory))
+    }
+
+    /// Sync and check new outputs on the calling thread.
+    ///
+    /// # Errors
+    /// Returns the errors of [VerifiedTable::make_durable].
+    pub fn make_durable<'a>(
+        &self,
+        outputs: impl IntoIterator<Item = &'a VerifiedTable>,
+    ) -> MidgeResult<Vec<DurableTable>> {
+        outputs
+            .into_iter()
+            .map(|table| table.make_durable(self.fs.as_ref()))
+            .collect()
+    }
+
+    /// Publish an edit whose outputs the caller may already have made durable.
+    /// Every other output is synced and checked on this thread.
+    ///
+    /// # Errors
+    /// Returns the same errors as [Self::publish].
+    pub fn publish_proven(
+        &self,
+        expected: &Root,
+        id: Identity,
+        edit: CatalogEdit,
+        proven: &[DurableTable],
+        timeout: Duration,
+        flush_memory: Option<&ResourceBudget>,
+    ) -> MidgeResult<CatalogOutcome> {
+        let flush_memory = flush_memory.unwrap_or(&self.memory);
         let deadline = OperationDeadline::from_budget(timeout);
         remaining(deadline)?;
         expected.validate()?;
@@ -355,7 +372,20 @@ impl CatalogHandle {
             }
             _ => None,
         };
-        let bytes = size_of::<Publication>().saturating_add(edit.retained_bytes());
+        // A prepared output is checked here, never on the journal thread.
+        let prepared = match (&edit, &flush) {
+            (CatalogEdit::PrepareCompaction { outputs, .. }, _) => outputs.as_slice(),
+            (_, Some(flush)) => std::slice::from_ref(&flush.table),
+            _ => &[],
+        };
+        let mut checked = proven.to_vec();
+        let unproven = prepared
+            .iter()
+            .filter(|table| !proven.iter().any(|proof| proof.table() == *table));
+        checked.extend(self.make_durable(unproven)?);
+        let bytes = size_of::<Publication>()
+            .saturating_add(edit.retained_bytes())
+            .saturating_add(checked.capacity() * size_of::<DurableTable>());
         let charge = self.memory.reserve(bytes, "queued catalog publication")?;
         self.submit(deadline, |effect, response| CatalogRequest::Publish {
             effect,
@@ -365,6 +395,7 @@ impl CatalogHandle {
                 id,
                 edit,
                 flush,
+                proven: checked,
                 accounting: self.accounting.clone(),
                 _charge: charge,
             }),
@@ -522,6 +553,7 @@ impl Worker {
             deadline,
             publication.flush.as_ref(),
             retirement,
+            &publication.proven,
             operation.as_ref(),
         );
         if let Some(operation) = operation {

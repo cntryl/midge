@@ -3,7 +3,7 @@ use super::{
     PendingFlushRetirement, Root,
 };
 use crate::selection::local::journal::successor;
-use crate::selection::table::{TableId, VerifiedTable};
+use crate::selection::table::{DurableTable, TableId, VerifiedTable};
 use cntryl_midge_table::memtable::SkipListMemtable;
 
 /// Operations admitted on the writer's selected local catalog.
@@ -113,6 +113,7 @@ impl CatalogEdit {
         deadline: OperationDeadline,
         flush: Option<&CheckedFlush>,
         retirement: Option<&PendingFlushRetirement>,
+        proven: &[DurableTable],
         operation: Option<&crate::metadata::accounting::Operation>,
     ) -> MidgeResult<CatalogOutcome> {
         remaining(deadline)?;
@@ -145,6 +146,7 @@ impl CatalogEdit {
                     candidate,
                     through,
                     proof.table.clone(),
+                    proven,
                     operation,
                 )?;
             }
@@ -160,7 +162,8 @@ impl CatalogEdit {
                     ))
                 );
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.prepare_compaction_at(candidate, inputs, level, outputs, operation)?;
+                journal
+                    .prepare_compaction_at(candidate, inputs, level, outputs, proven, operation)?;
             }
             Self::Promote {
                 inputs,
@@ -168,7 +171,7 @@ impl CatalogEdit {
                 level,
             } => {
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.publish_catalog(candidate, false, None, operation, |catalog| {
+                journal.publish_catalog(candidate, false, None, &[], operation, |catalog| {
                     catalog.promote(&inputs, family, level)
                 })?;
             }
@@ -188,6 +191,7 @@ impl CatalogEdit {
                     candidate,
                     flush,
                     retirement.map(|pending| &pending.proof),
+                    &[],
                     operation,
                     |catalog| catalog.settle(intent),
                 )?;

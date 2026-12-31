@@ -7,7 +7,7 @@ use super::{
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_durability::selection::{
     remote::{until_answered, CloudSelection},
-    table::{PinnedTable, VerifiedTable},
+    table::{DurableTable, PinnedTable, VerifiedTable},
     Catalog, RecoveredWal,
 };
 use cntryl_midge_table::sst::{
@@ -124,7 +124,7 @@ fn check_read_authority(installed: &CloudSelection, selected: &CloudSelection) -
 }
 
 /// New outputs already hashed through the handle that will serve them.
-pub(crate) type OutputPins = [(VerifiedTable, PinnedTable)];
+pub(crate) type OutputPins = [DurableTable];
 
 pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,
@@ -277,8 +277,8 @@ impl SelectedTables {
             budget,
             pools,
             pinned.as_ref(),
-            |table, memory| match outputs.iter().find(|(output, _)| output == table) {
-                Some((_, pin)) => Ok(pin.clone()),
+            |table, memory| match outputs.iter().find(|proof| proof.table() == table) {
+                Some(proof) => Ok(proof.pin().clone()),
                 None => table.pin_local(fs, memory),
             },
         )
