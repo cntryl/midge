@@ -201,8 +201,10 @@ pub(in crate::selection) fn verify_upload(
     })
 }
 
-/// The pages that one edit uploaded, and the whole chain that it selects.
+/// The pages that one edit uploaded, the whole chain that it selects, and
+/// pages of the chain before it that may have dropped out.
 pub(in crate::selection) struct Pages {
+    pub previous: Vec<Reference>,
     pub stored: Vec<(Reference, ObjectMetadata)>,
     pub chain: Vec<Reference>,
 }
@@ -235,10 +237,12 @@ pub(in crate::selection) fn extend(
         version: Some(version),
     };
     let bytes = page.append(entry, candidate.wal.clone())?;
+    let previous = candidate.wal.clone().into_iter().collect();
     let (reference, head) = objects::store_with_identity(io, Kind::WalHistory, id, &bytes)?;
     candidate.wal = Some(reference.clone());
     candidate.validate()?;
     Ok(Pages {
+        previous,
         stored: vec![(reference, head)],
         chain: check_extent(io, candidate)?,
     })
@@ -323,7 +327,7 @@ pub(in crate::selection) fn retire(
     catalog: &Catalog,
     mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Pages>> {
-    let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
+    let (pages, chain) = load_chain(io, candidate)?;
     let mut previous = super::anchor(candidate);
     // An uncovered member keeps the entire suffix authoritative, even if
     // later members are individually covered. Do not download any of them.
@@ -348,13 +352,23 @@ pub(in crate::selection) fn retire(
         }
         Ok(covered)
     })?;
-    write_checkpoint(io, candidate, checkpoint)
+    write_checkpoint(io, candidate, checkpoint, chain)
+}
+
+fn load_chain(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<(Vec<Page>, Vec<Reference>)> {
+    let mut chain = Vec::new();
+    let pages = load_pages(root, |reference| {
+        chain.push(reference.clone());
+        read_page(io, root, reference)
+    })?;
+    Ok((pages, chain))
 }
 
 fn write_checkpoint(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     checkpoint: Option<super::Checkpoint>,
+    previous: Vec<Reference>,
 ) -> MidgeResult<Option<Pages>> {
     let Some(checkpoint) = checkpoint else {
         return Ok(None);
@@ -366,7 +380,11 @@ fn write_checkpoint(
         Ok(page.0)
     })?;
     let chain = check_extent(io, candidate)?;
-    Ok(Some(Pages { stored, chain }))
+    Ok(Some(Pages {
+        previous,
+        stored,
+        chain,
+    }))
 }
 
 /// Body verification belongs to the flush worker. Settlement can retire only
@@ -446,7 +464,7 @@ impl CheckedWal {
         catalog: &Catalog,
         mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
     ) -> MidgeResult<Option<Pages>> {
-        let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
+        let (pages, chain) = load_chain(io, candidate)?;
         let checkpoint = super::covered(pages, |entry| {
             let prefix = entry.prefix();
             let Ok(slot) = self
@@ -466,7 +484,7 @@ impl CheckedWal {
             prepare(prefix, head)?;
             Ok(true)
         })?;
-        write_checkpoint(io, candidate, checkpoint)
+        write_checkpoint(io, candidate, checkpoint, chain)
     }
 }
 
