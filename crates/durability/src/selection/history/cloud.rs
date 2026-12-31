@@ -377,10 +377,13 @@ pub(in crate::selection) struct CheckedWal {
 }
 
 impl CheckedWal {
+    /// Read the segments that can hold a row at or below `through`, or below
+    /// any live family's frontier. Later ones stay unread, so `retire` keeps them.
     pub(in crate::selection) fn read(
         io: &BlockingCloud<'_>,
         root: &Root,
         catalog: &Catalog,
+        through: u64,
         budget: &ResourceBudget,
         mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
     ) -> MidgeResult<Self> {
@@ -398,7 +401,19 @@ impl CheckedWal {
         let mut previous = super::anchor(root);
         let mut charge = budget.reserve(0, "checked cloud flush WAL")?;
         let mut segments = Vec::new();
+        // Another family may be flushed further than this cut, and its
+        // coverage can then retire segments above `through`.
+        let cut = catalog.families().try_fold(through, |cut, (family, _)| {
+            catalog
+                .family_frontier(family)
+                .map(|frontier| cut.max(frontier))
+        })?;
         for entry in pages.iter().flat_map(|page| &page.entries) {
+            // Sequences rise across segments and no transaction spans two, so
+            // a segment after one that reaches the cut starts above it.
+            if previous.is_some_and(|link| link.last_sequence >= cut) {
+                break;
+            }
             let head = entry_identity(io, entry)?;
             let prefix = entry.prefix();
             let summary = scan(

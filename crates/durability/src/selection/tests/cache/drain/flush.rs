@@ -311,6 +311,75 @@ fn should_keep_a_single_sst_when_a_compressible_memtable_fits_the_upload_limit()
     Ok(())
 }
 
+#[test]
+fn should_leave_wal_segments_above_the_cut_unread_when_verifying_a_cloud_flush() -> MidgeResult<()>
+{
+    // Arrange. Three sealed segments, one transaction each.
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    for begin in [4, 7] {
+        append_one(worker.as_ref(), begin);
+        owner
+            .seal(None)?
+            .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+            .unwrap()?
+            .publication
+            .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+            .unwrap()?;
+    }
+    let source = Arc::new(SkipListMemtable::new());
+    for seq in [2, 5] {
+        source.put_with_seq(b"key".to_vec(), Vec::new(), seq, None)?;
+    }
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: 6,
+        memtable: source,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let before = cloud.trace().len();
+
+    // Act
+    let (selected, _) = owner.flush_handle().publish(task, &memory, &deadline)?;
+    // Segment numbers lead each key; the trace masks the digest after them.
+    let reads = [1_u64, 2, 3].map(|segment| {
+        let prefix = format!("db/wal/{segment:020}-");
+        cloud.trace()[before..]
+            .iter()
+            .filter(|(request, _)| {
+                request.operation == Operation::RangeRead && request.key.starts_with(&prefix)
+            })
+            .count()
+    });
+
+    // Assert. The covered segments retire and the unread one still replays.
+    assert!(reads[0] > 0 && reads[1] > 0, "{reads:?}");
+    assert_eq!(reads[2], 0, "{reads:?}");
+    assert_eq!(selected.catalog().family_frontier(0)?, 6);
+    let mut replay = Vec::new();
+    store.replay(&deadline, |_, row| {
+        replay.push(row.seq);
+        Ok(())
+    })?;
+    assert_eq!(replay, [8]);
+    drop(worker);
+    owner.release(&deadline)
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_finish_a_flush_beyond_the_shared_tip_when_a_later_seal_advances_the_cache(

@@ -266,6 +266,7 @@ impl Staged {
             &io.wal,
             read.selected.root(),
             catalog,
+            through,
             memory,
             |txn, row| covered(txn, &row),
         )?;
