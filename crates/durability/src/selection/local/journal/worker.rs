@@ -359,10 +359,8 @@ impl Worker {
     fn receive(&mut self, requests: &Receiver<Request>) -> Option<Request> {
         if let Log::Cache(cache) = &mut self.log {
             while cache.retry_retirement() {
-                match requests.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(request) => return Some(request),
-                    Err(crossbeam::channel::RecvTimeoutError::Disconnected) => return None,
-                    Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+                if let Some(request) = cache.next_request(requests).transpose() {
+                    return request.ok();
                 }
             }
         }
@@ -372,14 +370,19 @@ impl Worker {
                 if !self.retirement.pending() {
                     break;
                 }
-                match requests.recv_timeout(Duration::from_millis(100)) {
-                    Ok(request) => return Some(request),
-                    Err(crossbeam::channel::RecvTimeoutError::Disconnected) => return None,
-                    Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+                if let Some(request) = self.retirement.next_request(requests).transpose() {
+                    return request.ok();
                 }
             }
         }
         requests.recv().ok()
+    }
+
+    fn finish_retirement(&mut self) {
+        match &mut self.log {
+            Log::Local(journal) => self.retirement.finish(journal),
+            Log::Cache(cache) => cache.finish_retirement(),
+        }
     }
 
     fn run(mut self, requests: &Receiver<Request>) {
@@ -388,7 +391,10 @@ impl Worker {
                 self.retirement.reclaim(journal);
             }
             let failed = match request {
-                Request::Stop => break,
+                Request::Stop => {
+                    self.finish_retirement();
+                    break;
+                }
                 Request::Catalog(request) => self.catalog(request),
                 Request::Spill {
                     group,

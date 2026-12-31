@@ -1,5 +1,6 @@
 //! A flush check reads a sealed segment again only if it may still hold a row
-//! of the flushed family that no table covers.
+//! of the flushed family that no table covers. Retirement of a covered segment
+//! must not hold up the journal.
 use super::super::{cache::append_family, Arc};
 use super::{
     journal, local, recovered, CompressionPolicy, CrashDevice, Fault, FaultEffect, FaultError,
@@ -7,6 +8,7 @@ use super::{
 };
 use crate::wal::traits::WalWriter;
 use cntryl_midge_core::common::{MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT};
+use cntryl_midge_core::io::{FsPath, ReadFs};
 use local::{CatalogEdit, CatalogHandle, CatalogOutcome, TableFactory};
 
 /// Build, prepare and commit one flush of family 0 holding rows at `sequences`.
@@ -104,6 +106,59 @@ fn should_refuse_a_flush_that_omits_a_row_when_its_segment_was_already_checked()
     assert_eq!(selected.catalog().family_frontier(0).unwrap(), 3);
     drop(selected);
     drop(writer);
+    device.power_loss_with(|_| 0);
+    assert_eq!(recovered(&device).1, [5]);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_commit_while_retired_segment_verification_is_held() {
+    const CHECK: &str = "midge::wal::before_retired_segment_verify";
+    // Both bound only a hang: a healthy commit returns at once.
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+    const COMMIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(4 * 1024 * 1024);
+    let (entered, held) = crossbeam::channel::unbounded();
+    let (release, resume) = crossbeam::channel::unbounded::<()>();
+    fail::cfg_callback(CHECK, move || {
+        entered.send(()).unwrap_or(());
+        resume.recv_timeout(WATCHDOG).unwrap_or(());
+    })
+    .unwrap();
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let (committed, retired) = gate.run(|| {
+        let (writer, handle) = journal(&device)
+            .into_writer_with_catalog(memory.clone())
+            .unwrap();
+        append_family(writer.as_ref(), 0, 1).unwrap();
+        let retired = local::segment_path(seal(writer.as_ref()));
+        flush(&handle, &memory, &[2], 3, [10, 11]).unwrap();
+
+        // Act
+        held.recv_timeout(WATCHDOG).unwrap();
+        let committed = std::thread::scope(|threads| {
+            let (done, commit) = crossbeam::channel::bounded(1);
+            let writer = &writer;
+            threads.spawn(move || {
+                append_family(writer.as_ref(), 0, 4).unwrap();
+                done.send(writer.sync_with_timeout(TIMEOUT)).unwrap_or(());
+            });
+            let committed = commit.recv_timeout(COMMIT_LIMIT).is_ok();
+            release.send(()).unwrap();
+            committed
+        });
+        drop(writer);
+        (committed, retired)
+    });
+    fail::remove(CHECK);
+
+    // Assert: a clean shutdown still removes the covered segment.
+    assert!(committed, "a commit queued behind retired segment hashing");
+    assert!(!device.fs().exists(&FsPath::new(retired.0)).unwrap());
     device.power_loss_with(|_| 0);
     assert_eq!(recovered(&device).1, [5]);
 }
