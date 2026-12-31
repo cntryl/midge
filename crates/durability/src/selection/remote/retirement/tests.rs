@@ -198,3 +198,39 @@ fn should_reclaim_a_large_object_when_only_small_range_buffers_fit() -> MidgeRes
     assert_eq!(fixture.memory.used(), initial);
     Ok(())
 }
+
+#[test]
+fn should_keep_an_object_without_failing_when_its_cleanup_record_does_not_fit() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new()?;
+    let (key, bytes) = ("wal/retired", vec![7; 64]);
+    let digest = Sha256::digest(&bytes).into();
+    let deadline = Fixture::deadline();
+    let io = BlockingCloud::new(&fixture.cloud, &deadline);
+    io.put_with_precondition(key, bytes.clone(), &StoragePrecondition::IfAbsent)?;
+    let metadata = io.range_identity(key)?.expect("retired generation");
+    let prepare = |metadata| {
+        let retirement = &fixture.writer.retirement;
+        retirement.prepare(0, Tier::Wal, key.into(), metadata, digest)
+    };
+    let mut held = Vec::new();
+    for size in [1024 * 1024, 1024, 1] {
+        while let Ok(charge) = fixture.memory.reserve(size, "test pressure") {
+            held.push(charge);
+        }
+    }
+
+    // Act
+    let refused = prepare(metadata.clone());
+    drop(held);
+    let accepted = prepare(metadata);
+
+    // Assert
+    assert!(refused.is_none());
+    assert!(accepted.is_some());
+    assert_eq!(
+        io.get_exact_len(key, 64)?.as_deref(),
+        Some(bytes.as_slice())
+    );
+    Ok(())
+}

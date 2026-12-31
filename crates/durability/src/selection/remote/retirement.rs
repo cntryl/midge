@@ -139,7 +139,7 @@ impl Retirement {
         metadata: ObjectMetadata,
         digest: Fingerprint,
     ) {
-        if let Ok(Some(proof)) = self.prepare(previous, tier, key, metadata, digest) {
+        if let Some(proof) = self.prepare(previous, tier, key, metadata, digest) {
             self.pending.push(proof);
         }
     }
@@ -210,6 +210,9 @@ impl Retirement {
         }
     }
 
+    /// Returns nothing when the object cannot be identified later, or when
+    /// there is no memory for its record. The object then stays: cleanup must
+    /// not fail the publication that made it obsolete.
     fn prepare(
         &self,
         previous: u64,
@@ -217,14 +220,12 @@ impl Retirement {
         key: String,
         metadata: ObjectMetadata,
         digest: Fingerprint,
-    ) -> MidgeResult<Option<Candidate>> {
+    ) -> Option<Candidate> {
         // Without a version, the object cannot be told from a replacement.
-        if metadata.generation.is_none() {
-            return Ok(None);
-        }
+        metadata.generation.as_ref()?;
         let expected = Expected::Observed(metadata);
         self.prepare_expected(previous, tier, key, expected, digest)
-            .map(Some)
+            .ok()
     }
 
     fn prepare_expected(
@@ -414,7 +415,7 @@ impl Writer {
                 super::history::key(prefix),
                 metadata,
                 prefix.digest,
-            )? {
+            ) {
                 batch.push(proof);
             }
         }
