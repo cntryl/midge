@@ -167,6 +167,10 @@ impl PrivateFlushRead {
         through: u64,
         check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
     ) -> MidgeResult<bool> {
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::selection::cloud_flush_private_cut_moved",
+            |_| Ok(false)
+        );
         match self.verify(io, selected, catalog, family, through, check) {
             Ok(()) => Ok(true),
             // A concurrent seal may have removed files from this snapshot.

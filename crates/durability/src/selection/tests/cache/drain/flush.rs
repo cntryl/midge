@@ -464,6 +464,74 @@ fn should_finish_a_flush_beyond_the_shared_tip_when_a_later_seal_advances_the_ca
 
 #[cfg(feature = "failpoints")]
 #[test]
+fn should_walk_the_cloud_wal_once_when_the_private_cut_moves_before_it_is_checked(
+) -> MidgeResult<()> {
+    use cntryl_midge_core::failpoints::{test_failpoint_guard, worker_gate};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Arrange. The cut lies beyond the shared tip, so private rows are checked.
+    let _guard = test_failpoint_guard();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let memory = ResourceBudget::new(1024 * 1024);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let source = Arc::new(SkipListMemtable::new());
+    source.put_with_seq(b"key".to_vec(), Vec::new(), 2, None)?;
+    source.put_with_seq(b"unlogged".to_vec(), b"value".to_vec(), 6, None)?;
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: 6,
+        memtable: source,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&attempts);
+    let _attempts = fail::FailGuard::with_callback(
+        "midge::selection::before_cloud_flush_wal_check",
+        move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        },
+    )
+    .unwrap();
+    let _moved = fail::FailGuard::new(
+        "midge::selection::cloud_flush_private_cut_moved",
+        "1*return",
+    )
+    .unwrap();
+    let before = cloud.trace().len();
+
+    // Act
+    let flush = owner.flush_handle();
+    worker_gate().run(|| flush.publish(task, &memory, &deadline))?;
+
+    // Assert. The first attempt gave up without reading any WAL.
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    let walks = cloud.trace()[before..]
+        .iter()
+        .filter(|(request, _)| {
+            request.operation == Operation::RangeRead
+                && request.key.starts_with("db/wal/00000000000000000001-")
+        })
+        .count();
+    assert_eq!(walks, 1);
+    drop(worker);
+    owner.release(&deadline)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
 fn should_replay_both_acks_when_cloud_flush_coverage_exceeds_its_deadline() -> MidgeResult<()> {
     use cntryl_midge_core::failpoints::{test_failpoint_guard, worker_gate};
     use std::sync::atomic::{AtomicBool, Ordering};

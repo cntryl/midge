@@ -262,6 +262,13 @@ impl Staged {
         cntryl_midge_core::failpoints::fail_point!(
             "midge::selection::before_cloud_flush_wal_check"
         );
+        // The private check is cheap, and a moved cut discards this attempt.
+        let private = read.private.as_ref().map(|private| {
+            private.check(&io, read.selected.root(), catalog, family, through, covered)
+        });
+        if matches!(private, Some(Ok(false))) {
+            return Ok(None);
+        }
         let wal = CheckedWal::read(
             &io.wal,
             read.selected.root(),
@@ -270,11 +277,9 @@ impl Staged {
             memory,
             |txn, row| covered(txn, &row),
         )?;
-        if let Some(private) = &read.private {
-            if !private.check(&io, read.selected.root(), catalog, family, through, covered)? {
-                return Ok(None);
-            }
-        }
+        // A private refusal is reported only after the shared rows, whose
+        // damage outranks a retry.
+        private.transpose()?;
         Ok(Some(wal))
     }
 
