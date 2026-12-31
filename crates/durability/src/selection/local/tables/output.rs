@@ -19,6 +19,7 @@ struct Sink {
     fs: Arc<dyn Fs>,
     name: String,
     file: Option<FileWriter>,
+    complete: bool,
     limiter: Option<Arc<BackgroundWriteLimiter>>,
     _buffer: ResourceReservation,
 }
@@ -43,15 +44,25 @@ impl Write for Sink {
     }
 }
 
+impl Drop for Sink {
+    fn drop(&mut self) {
+        // A cancelled build or an encoder error can abandon the stream
+        // before finish. Only a successful sync hands ownership to the caller.
+        if !self.complete {
+            let _ = self.discard_failed();
+        }
+    }
+}
+
 impl Sink {
     // The open descriptor may no longer name the file at this path.
     // Reuse the two charged writer buffers for a bounded comparison.
-    fn discard_failed(self) -> Result<(), FsError> {
-        let Some(writer) = self.file else {
+    fn discard_failed(&mut self) -> Result<(), FsError> {
+        let Some(writer) = self.file.take() else {
             return Ok(());
         };
         let file = writer.into_file();
-        let path = FsPath::new(self.name);
+        let path = FsPath::new(&self.name);
         let current = self.fs.open_read(&path)?;
         let len = file.len()?;
         if current.len()? != len {
@@ -107,6 +118,7 @@ pub(super) fn create(
         name: name.clone(),
         fs,
         file: None,
+        complete: false,
         limiter,
         _buffer: budget.reserve(2 * 64 * 1024, "V12 output file buffers")?,
     };
@@ -141,10 +153,8 @@ impl Output {
         if footer.length > self.bound as u64 {
             return Err(invalid("V12 output exceeds its admitted extent"));
         }
-        if let Err(error) = sink.sync() {
-            let _ = sink.discard_failed();
-            return Err(error);
-        }
+        sink.sync()?;
+        sink.complete = true;
         Ok(sink)
     }
 }
@@ -239,8 +249,8 @@ impl DynSstWriter for Output {
 
     fn finish_bytes(self: Box<Self>) -> MidgeResult<Vec<u8>> {
         let budget = self.budget.clone();
-        let output = self.finish()?;
-        let path = FsPath::new(output.name);
+        let mut output = self.finish()?;
+        let path = FsPath::new(&output.name);
         let file = output.fs.open_read(&path).map_err(FsError::into_midge)?;
         let len = file.len().map_err(FsError::into_midge)?;
         let amount = usize::try_from(len).map_err(|_| invalid("V12 output extent"))?;
@@ -250,7 +260,7 @@ impl DynSstWriter for Output {
             return Err(invalid("short V12 output"));
         }
         drop(file);
-        drop(output.file);
+        drop(output.file.take());
         output.fs.remove_file(&path).map_err(FsError::into_midge)?;
         Ok(bytes.to_vec())
     }

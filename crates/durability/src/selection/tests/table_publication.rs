@@ -35,6 +35,46 @@ fn journal(fs: &Arc<dyn Fs>) -> local::Journal {
 }
 
 #[test]
+fn should_discard_only_owned_partial_files_when_an_sst_build_is_abandoned() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let fs = test_root(directory.path());
+    let journal = journal(&fs);
+    let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None).unwrap();
+    let partial = || {
+        let mut writer = factory
+            .create_for_compaction(ResourceBudget::new(8 * 1024 * 1024))
+            .unwrap();
+        for key in 0_u32..128 {
+            writer
+                .add_sorted_with_meta(
+                    &key.to_be_bytes(),
+                    Some(&[7; 2048]),
+                    1,
+                    EntryType::Put,
+                    None,
+                )
+                .unwrap();
+        }
+        let path = directory.path().join(writer.output_name().unwrap());
+        assert!(path.metadata().unwrap().len() > 0);
+        (writer, path)
+    };
+    let (owned, owned_path) = partial();
+    let (displaced, replaced_path) = partial();
+    std::fs::rename(&replaced_path, directory.path().join("old")).unwrap();
+    std::fs::write(&replaced_path, b"replacement").unwrap();
+
+    // Act
+    drop(displaced);
+    drop(owned);
+
+    // Assert
+    assert_eq!(std::fs::read(replaced_path).unwrap(), b"replacement");
+    assert!(!owned_path.try_exists().unwrap());
+}
+
+#[test]
 fn should_share_one_rate_schedule_across_background_sst_writers() {
     // Arrange: flush and compaction outputs come from the same factory.
     let directory = tempfile::tempdir().unwrap();
