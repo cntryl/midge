@@ -18,6 +18,7 @@ use cntryl_midge_table::{
     sst::v12::{Builder, Point},
 };
 
+mod coverage;
 mod restart;
 mod worker;
 

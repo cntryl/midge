@@ -155,6 +155,7 @@ fn remaining(deadline: OperationDeadline) -> MidgeResult<Duration> {
 #[derive(Clone)]
 pub struct CatalogHandle {
     fs: Arc<dyn Fs>,
+    verified: Arc<Mutex<history::VerifiedSegments>>,
     requests: Sender<Request>,
     progress: Arc<Mutex<Progress>>,
     authority: Arc<RwLock<Option<WriteAuthority>>>,
@@ -179,6 +180,7 @@ impl Journal {
         let writer = start_journal_worker(Log::Local(self), memory)?;
         let handle = CatalogHandle {
             fs,
+            verified: Arc::new(Mutex::new(history::VerifiedSegments::new(&writer.memory))),
             requests: writer.requests.clone(),
             progress: writer.progress.clone(),
             authority: writer.authority.clone(),
@@ -358,8 +360,13 @@ impl CatalogHandle {
                     return Err(invalid("foreign flush output"));
                 }
                 let proof = FrozenFlush::resume(built, *through, flush_memory)?;
-                let retirement =
-                    history::check_flush(fs, selection.root(), selection.catalog(), &proof)?;
+                let retirement = history::check_flush(
+                    fs,
+                    selection.root(),
+                    selection.catalog(),
+                    &proof,
+                    &mut self.verified.lock(),
+                )?;
                 let table = proof.into_verified()?;
                 Some(CheckedFlush {
                     selection,
