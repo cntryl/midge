@@ -1318,7 +1318,11 @@ mod cloud_snapshot_retirement {
         // The final release lets the writer delete the inherited table.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while path.exists() {
-            assert!(std::time::Instant::now() < deadline, "{path:?} remains");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} remains",
+                path.display()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         successor.shutdown(Duration::from_secs(30)).unwrap();

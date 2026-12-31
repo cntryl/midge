@@ -216,7 +216,7 @@ fn assert_value(engine: &Engine, cf: u32, key: &[u8], expected: Option<&[u8]>) {
 }
 
 #[test]
-fn should_reclaim_inherited_and_own_tables_when_their_family_is_dropped() {
+fn should_reclaim_every_unpinned_table_when_its_family_is_dropped() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
