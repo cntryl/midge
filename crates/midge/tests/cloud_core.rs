@@ -14,6 +14,9 @@ mod hybrid_storage;
 #[path = "common/cloud_sst_fixture.rs"]
 mod cloud_sst_fixture;
 
+#[path = "common/cloud_flush_fixture.rs"]
+mod cloud_flush_fixture;
+
 #[path = "cloud_core/cloud_persistence_hardening.rs"]
 mod cloud_persistence_hardening;
 
@@ -41,24 +44,13 @@ mod remote_block_cache;
 #[path = "cloud_core/flush_progress.rs"]
 mod flush_progress;
 
+use cloud_flush_fixture::selected_sst_names;
 use common::selected_cloud_root;
 
 fn private_cache_root(directory: &std::path::Path) -> cntryl_midge_durability::selection::Root {
     let fs = cntryl_midge_core::io::RealFs::open_existing(directory.join("cache")).unwrap();
     let database = selected_cloud_root(directory).database;
     cntryl_midge_durability::selection::local::read(&fs, database).expect("private cache selection")
-}
-
-fn selected_sst_names(engine: &cntryl_midge::Engine) -> std::collections::BTreeSet<String> {
-    engine
-        .metrics()
-        .get_storage_layout()
-        .expect("selected storage layout")
-        .levels
-        .into_iter()
-        .flat_map(|level| level.files)
-        .map(|file| file.name)
-        .collect()
 }
 
 mod cloud_recovery {
