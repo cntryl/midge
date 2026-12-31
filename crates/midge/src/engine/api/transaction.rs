@@ -719,6 +719,10 @@ impl Transaction {
         let commit_started = Instant::now();
 
         self.validate_assertions()?;
+        // Nothing past this point reads the snapshot, and it must not be what
+        // keeps a flushed memtable charged while this commit is admitted. The
+        // registration conflict detection relies on stays until the end.
+        self.read_snapshot = None;
         let action = self.commit_action(opts);
         let record_latency = !self.is_read_only()
             && (action.is_ok() || (!self.has_writes() && self.assertions.is_empty()));
