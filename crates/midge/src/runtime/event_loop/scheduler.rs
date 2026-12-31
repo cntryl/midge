@@ -234,6 +234,9 @@ impl EventLoop {
             Some(msg_rx) => self.sync_batched_wal_if_needed(msg_rx),
             None => self.sync_batched_wal_without_draining(),
         }
+        if self.wal_group_in_flight() {
+            return;
+        }
         self.resume_flushed_cloud_waits();
         self.maybe_flush_cloud_async_wal();
         self.drain_auto_flush_memtables();

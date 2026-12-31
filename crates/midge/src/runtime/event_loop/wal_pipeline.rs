@@ -14,6 +14,7 @@ use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod buffered;
 mod family;
 mod reservation;
 
@@ -57,6 +58,7 @@ struct DeferredMutation {
 
 pub(super) struct WalCommitPipeline {
     pending: Option<PendingGroup>,
+    buffered_sync: Option<buffered::PendingBufferedSync>,
     grant: Option<reservation::PendingGrant>,
     family: Option<Box<family::PendingFamily>>,
     deferred: VecDeque<DeferredMutation>,
@@ -80,6 +82,7 @@ impl WalCommitPipeline {
     pub(super) fn with_budgets(memory: ResourceBudget, queued_memory: ResourceBudget) -> Self {
         Self {
             pending: None,
+            buffered_sync: None,
             grant: None,
             family: None,
             deferred: VecDeque::new(),
@@ -91,7 +94,10 @@ impl WalCommitPipeline {
     }
 
     pub(super) fn has_pending_group(&self) -> bool {
-        self.pending.is_some() || self.grant.is_some() || self.family.is_some()
+        self.pending.is_some()
+            || self.buffered_sync.is_some()
+            || self.grant.is_some()
+            || self.family.is_some()
     }
 
     pub(super) fn awaiting_family_drain(&self) -> bool {
@@ -107,6 +113,9 @@ impl WalCommitPipeline {
         if let Some(grant) = &self.grant {
             return Some(select.recv(&grant.receipt));
         }
+        if let Some(buffered) = &self.buffered_sync {
+            return Some(buffered.io.register_receipt(select));
+        }
         let io = self.pending.as_ref()?.io.as_ref()?;
         Some(io.register_receipt(select))
     }
@@ -117,6 +126,9 @@ impl WalCommitPipeline {
                 .receipt
                 .is_none()
                 .then(|| family.deadline.remaining());
+        }
+        if let Some(buffered) = &self.buffered_sync {
+            return (!buffered.failed).then(|| buffered.io.deadline().remaining());
         }
         let group = self.pending.as_ref()?;
         // After fencing, the group still owns its writer until terminal completion.
@@ -310,6 +322,12 @@ impl EventLoop {
             .pending
             .as_ref()
             .is_some_and(|group| group.failed)
+            || self
+                .pipeline
+                .wal_commits
+                .buffered_sync
+                .as_ref()
+                .is_some_and(|sync| sync.failed)
             || self.pipeline.memtable_apply.terminal_prefix()
             || self.state.partial_apply_prefix)
             && message.is_mutation()
@@ -362,6 +380,7 @@ impl EventLoop {
         } else {
             None
         };
+        self.prepare_deferred_buffered_transaction(&message);
         self.pipeline
             .wal_commits
             .deferred
@@ -651,6 +670,10 @@ impl EventLoop {
         if self.pipeline.memtable_apply.is_pending() {
             return;
         }
+        if self.progress_buffered_sync() {
+            self.restore_wal_pipeline_message();
+            return;
+        }
         let Some(mut group) = self.pipeline.wal_commits.pending.take() else {
             self.restore_wal_pipeline_message();
             return;
@@ -667,19 +690,7 @@ impl EventLoop {
             ));
             self.fence_wal_transition(&error, None);
             self.fail_coalesced_transaction_responses(&group.batch, &error);
-            let deferred = std::mem::take(&mut self.pipeline.wal_commits.deferred);
-            for pending in deferred {
-                if pending.message.is_mutation() {
-                    self.reject_pipeline_message(
-                        &pending.message,
-                        MidgeError::Fenced(
-                            "WAL prefix failed before this write was admitted".into(),
-                        ),
-                    );
-                } else {
-                    self.pipeline.wal_commits.deferred.push_back(pending);
-                }
-            }
+            self.reject_deferred_wal_writes();
             group.failed = true;
         }
         let Some(completion) = completion else {
@@ -733,6 +744,20 @@ impl EventLoop {
             }
         };
         self.complete_wal_pipeline_group(group, receipt);
+    }
+
+    fn reject_deferred_wal_writes(&mut self) {
+        let deferred = std::mem::take(&mut self.pipeline.wal_commits.deferred);
+        for pending in deferred {
+            if pending.message.is_mutation() {
+                self.reject_pipeline_message(
+                    &pending.message,
+                    MidgeError::Fenced("WAL prefix failed before this write was admitted".into()),
+                );
+            } else {
+                self.pipeline.wal_commits.deferred.push_back(pending);
+            }
+        }
     }
 
     fn complete_cloud_append_group(&mut self, group: PendingGroup, completion: StrictIoCompletion) {

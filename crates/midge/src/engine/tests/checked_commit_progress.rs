@@ -142,7 +142,7 @@ fn crash_while_root_is_held(
             "only the second write should enter the inbox"
         );
         let (report_prepared, second_prepared) = bounded(1);
-        fail::cfg_callback("midge::wal::after_transaction_preparation", move || {
+        fail::cfg_callback("midge::wal::after_buffered_preparation", move || {
             let _ = report_prepared.try_send(());
         })
         .expect("observe preparation after the first buffered acknowledgment");

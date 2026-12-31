@@ -154,6 +154,40 @@ impl WalActor {
         self.begin_io_transition(WalTransitionOperation::Sync)?;
         WalTransitionBoundary::BeforeFsync.check()?;
         Self::sync_failure_boundary()?;
+        self.submit_exact_sync(state, ticket, root)
+    }
+
+    pub(crate) fn has_unselected_wal_tail(&self) -> bool {
+        self.writer().is_some_and(|writer| {
+            writer.supports_sync_submission()
+                && writer
+                    .selected_prefix()
+                    .is_some_and(|selected| selected.end_offset < writer.current_pos())
+        })
+    }
+
+    pub(crate) fn submit_buffered_sync(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSyncTicket,
+    ) -> MidgeResult<PendingStrictSync> {
+        self.validate_sync_authority(state)?;
+        self.begin_io_transition(WalTransitionOperation::Sync)?;
+        if let Err(error) = WalTransitionBoundary::BeforeFsync.check() {
+            self.finish_io_transition()?;
+            return Err(error);
+        }
+        let result = Self::sync_failure_boundary()
+            .and_then(|()| self.submit_exact_sync(state, ticket, None));
+        result.inspect_err(|error| self.fence_failed_sync(state, error))
+    }
+
+    fn submit_exact_sync(
+        &self,
+        state: &RuntimeState,
+        ticket: &WalSyncTicket,
+        root: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
+    ) -> MidgeResult<PendingStrictSync> {
         let mut receipt = self.capture_sync_receipt(state);
         receipt.generation = Some(ticket.generation());
         // On takeover the journal skips the predecessor's entire reservation.
@@ -170,7 +204,7 @@ impl WalActor {
             first_sequence: previous.saturating_add(1).min(receipt.durable_sequence),
             last_sequence: receipt.durable_sequence,
             end_offset: receipt.end_offset.ok_or_else(|| {
-                MidgeError::Internal("strict pipeline has no filesystem prefix".into())
+                MidgeError::Internal("WAL synchronization has no filesystem prefix".into())
             })?,
         };
         let started = std::time::Instant::now();
@@ -200,6 +234,20 @@ impl WalActor {
         ticket: &WalSyncTicket,
         completion: MidgeResult<WalSyncCompletion>,
     ) -> MidgeResult<super::WalSyncReceipt> {
+        let receipt = self
+            .finish_exact_sync(state, pending, ticket, completion)
+            .map_err(Self::appended_unit_error)?;
+        cntryl_midge_core::failpoints::fail_point!("midge::wal::txn_after_sync_before_ack");
+        Ok(receipt)
+    }
+
+    pub(crate) fn finish_exact_sync(
+        &mut self,
+        state: &mut RuntimeState,
+        pending: &PendingStrictSync,
+        ticket: &WalSyncTicket,
+        completion: MidgeResult<WalSyncCompletion>,
+    ) -> MidgeResult<super::WalSyncReceipt> {
         let receipt_observed_at = std::time::Instant::now();
         if let Ok(completion) = &completion {
             let before_physical_sync = completion
@@ -218,7 +266,7 @@ impl WalActor {
                 || pending.receipt.generation != Some(ticket.generation())
             {
                 return Err(MidgeError::Internal(
-                    "strict sync completion does not match its admitted prefix".into(),
+                    "WAL sync completion does not match its admitted prefix".into(),
                 ));
             }
             self.ensure_lease_validity()?;
@@ -227,7 +275,7 @@ impl WalActor {
             debug_assert_eq!(
                 pending.receipt.segment_id,
                 state.wal.open_segment(),
-                "a strict sync receipt must be persisted on the segment it was captured on"
+                "a sync receipt must be persisted on the segment it was captured on"
             );
             let proof_started = std::time::Instant::now();
             let proof = self.record_exact_sync_boundary(state, pending.receipt);
@@ -238,15 +286,8 @@ impl WalActor {
             Ok(receipt)
         });
         if let Err(error) = completed {
-            if matches!(error, MidgeError::NoSpace(_)) {
-                Self::record_no_space_event(&self.counters);
-            }
-            self.fence_with_cause(
-                state,
-                format!("strict pipeline sync failed: {error}"),
-                Self::is_authority_failure(&error),
-            );
-            return Err(Self::appended_unit_error(error));
+            self.fence_failed_sync(state, &error);
+            return Err(error);
         }
         self.sync_calls = self.sync_calls.saturating_add(1);
         let elapsed = pending.started.elapsed();
@@ -256,7 +297,17 @@ impl WalActor {
             metrics.record_wal_sync();
             metrics.record_wal_fsync_latency(elapsed);
         });
-        cntryl_midge_core::failpoints::fail_point!("midge::wal::txn_after_sync_before_ack");
         Ok(pending.receipt)
+    }
+
+    fn fence_failed_sync(&mut self, state: &mut RuntimeState, error: &MidgeError) {
+        if matches!(error, MidgeError::NoSpace(_)) {
+            Self::record_no_space_event(&self.counters);
+        }
+        self.fence_with_cause(
+            state,
+            format!("WAL sync failed: {error}"),
+            Self::is_authority_failure(error),
+        );
     }
 }
