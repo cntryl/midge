@@ -6,7 +6,7 @@
 //! They are intentionally small and generic so metadata, intent logs, leader
 //! records, and cloud recovery bootstrap writes all follow the same lifecycle.
 
-use crate::io::traits::{Durability, Fs, FsError, FsPath, OpenMode, OpenOptions};
+use crate::io::traits::{Durability, FileIdentity, Fs, FsError, FsPath, OpenMode, OpenOptions};
 use bytes::Bytes;
 use std::io::Read;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub type StagingSyncObserver<'a> = &'a dyn Fn(StagingSyncEvent);
 #[derive(Clone, Copy, Default)]
 struct StagedSync<'a> {
     observer: Option<StagingSyncObserver<'a>>,
-    order_before_rename: bool,
+    ordered_volume: Option<u64>,
 }
 
 fn observe_sync(observer: Option<StagingSyncObserver<'_>>, event: StagingSyncEvent) {
@@ -227,8 +227,8 @@ pub fn stage_bytes_typed_ordered<F>(
 where
     F: FnOnce() -> crate::common::MidgeResult<()>,
 {
-    if std::path::Path::new(&temp_path.0).parent() != std::path::Path::new(&target_path.0).parent()
-    {
+    let directory = parent_directory(target_path);
+    if parent_directory(temp_path) != directory {
         return Err(crate::common::MidgeError::InvalidArgument(
             "ordered staging requires the same parent directory".into(),
         ));
@@ -241,7 +241,7 @@ where
         before_rename,
         StagedSync {
             observer,
-            order_before_rename: true,
+            ordered_volume: fs.ordered_publication_volume(&directory),
         },
     )
 }
@@ -285,6 +285,16 @@ fn classified_error(cause: Option<&FsError>, message: String) -> crate::common::
     }
 }
 
+fn parent_directory(path: &FsPath) -> FsPath {
+    std::path::Path::new(&path.0)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(
+            || FsPath::new("."),
+            |parent| FsPath::new(parent.to_string_lossy()),
+        )
+}
+
 fn stage_bytes_classified<E, F, M>(
     fs: &Arc<dyn Fs>,
     temp_path: &FsPath,
@@ -324,7 +334,12 @@ where
                 )
             })?;
         observe_sync(sync.observer, StagingSyncEvent::FileAttempt);
-        let barrier = if sync.order_before_rename {
+        let barrier = if sync.ordered_volume.is_some_and(|expected| {
+            matches!(
+                file.file_identity(),
+                Ok(Some(FileIdentity::Native { volume, .. })) if volume == expected
+            )
+        }) {
             file.sync_before_rename()
         } else {
             file.sync(Durability::Durable)
@@ -353,13 +368,7 @@ where
             )
         })?;
 
-        let parent_path = std::path::Path::new(&target_path.0)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(
-                || FsPath::new("."),
-                |parent| FsPath::new(parent.to_string_lossy()),
-            );
+        let parent_path = parent_directory(target_path);
         observe_sync(sync.observer, StagingSyncEvent::DirectoryAttempt);
         crate::failpoints::fail_point!("midge::io::staging::before_directory_sync", |_| Err(
             map_error("staged rename lost its directory sync".to_string(), None)
@@ -392,6 +401,7 @@ mod tests {
     struct RecordingFile<'a> {
         inner: Box<dyn File + 'a>,
         events: Arc<Mutex<Vec<String>>>,
+        volume: Option<u64>,
     }
 
     impl crate::io::ReadFile for RecordingFile<'_> {
@@ -401,6 +411,12 @@ mod tests {
 
         fn len(&self) -> FsResult<u64> {
             self.inner.len()
+        }
+
+        fn file_identity(&self) -> FsResult<Option<FileIdentity>> {
+            Ok(self
+                .volume
+                .map(|volume| FileIdentity::Native { volume, file: 1 }))
         }
     }
 
@@ -432,6 +448,7 @@ mod tests {
         inner: crate::io::MockFs,
         events: Arc<Mutex<Vec<String>>>,
         fail_directory_sync: bool,
+        ordered_volume: Option<u64>,
     }
 
     impl RecordingFs {
@@ -440,6 +457,7 @@ mod tests {
                 inner: crate::io::MockFs::new(),
                 events: Arc::new(Mutex::new(Vec::new())),
                 fail_directory_sync,
+                ordered_volume: None,
             }
         }
     }
@@ -475,6 +493,7 @@ mod tests {
             Ok(Box::new(RecordingFile {
                 inner: self.inner.open(path, options)?,
                 events: Arc::clone(&self.events),
+                volume: self.ordered_volume,
             }))
         }
 
@@ -507,6 +526,10 @@ mod tests {
             self.events.lock().push("rename".to_string());
             Ok(())
         }
+
+        fn ordered_publication_volume(&self, _directory: &FsPath) -> Option<u64> {
+            self.ordered_volume
+        }
     }
 
     #[test]
@@ -536,7 +559,9 @@ mod tests {
     #[test]
     fn should_durably_publish_a_replacement_using_ordered_staging() {
         // Arrange
-        let fs = Arc::new(RecordingFs::new(false));
+        let mut fs = RecordingFs::new(false);
+        fs.ordered_volume = Some(41);
+        let fs = Arc::new(fs);
         let events = Arc::clone(&fs.events);
         let fs: Arc<dyn Fs> = fs;
         let target = FsPath::new("ROOT");
@@ -559,6 +584,61 @@ mod tests {
         );
         let file = fs.open_read(&target).unwrap();
         assert_eq!(file.read_at(0, 9).unwrap().as_ref(), b"selection");
+    }
+
+    #[test]
+    fn should_sync_staged_bytes_durably_when_the_backend_cannot_prove_ordering() {
+        // Arrange
+        let fs = Arc::new(RecordingFs::new(false));
+        let events = Arc::clone(&fs.events);
+        let fs: Arc<dyn Fs> = fs;
+
+        // Act
+        stage_bytes_typed_ordered(
+            &fs,
+            &FsPath::new("ROOT.tmp"),
+            &FsPath::new("ROOT"),
+            b"selection",
+            || Ok(()),
+            None,
+        )
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            *events.lock(),
+            ["write", "file sync", "rename", "directory sync ."]
+        );
+    }
+
+    #[test]
+    fn should_report_directory_sync_failure_when_publishing_with_ordered_staging() {
+        // Arrange
+        let mut fs = RecordingFs::new(true);
+        fs.ordered_volume = Some(41);
+        let fs = Arc::new(fs);
+        let events = Arc::clone(&fs.events);
+        let fs: Arc<dyn Fs> = fs;
+
+        // Act
+        let result = stage_bytes_typed_ordered(
+            &fs,
+            &FsPath::new("ROOT.tmp"),
+            &FsPath::new("ROOT"),
+            b"selection",
+            || Ok(()),
+            None,
+        );
+
+        // Assert
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("injected directory sync failure"));
+        assert_eq!(
+            *events.lock(),
+            ["write", "file ordering", "rename", "directory sync ."]
+        );
     }
 
     #[test]

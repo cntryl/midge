@@ -726,14 +726,17 @@ impl Journal {
     }
 
     fn sync_wal_for_selection(&mut self) -> MidgeResult<()> {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.selector.selected.remote_ancestor.is_none() {
-            if let Ok(directory) = self.selector.fs.open_read(&FsPath::new(".")) {
+            if let Some(volume) = self
+                .selector
+                .fs
+                .ordered_publication_volume(&FsPath::new("."))
+            {
                 // Publish checks the predecessor and durably syncs this directory
                 // after replacing ROOT. Darwin orders the WAL before that rename.
                 return sync_wal_with(&mut self.log, &self.counters, |file| {
-                    file.sync_before_rename(directory.as_ref())
-                        .map_err(MidgeError::Io)
+                    file.sync_before_rename(volume).map_err(MidgeError::Io)
                 })
                 .map(drop);
             }

@@ -263,6 +263,7 @@ version = "0.12.1"
 dependencies = [
  "bytes",
  "cntryl-stress",
+ "core-foundation",
  "crc32c",
  "fail",
  "libc",

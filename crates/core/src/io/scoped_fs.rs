@@ -172,6 +172,14 @@ impl Fs for ScopedFs<dyn Fs> {
         })
     }
 
+    fn ordered_publication_volume(&self, directory: &FsPath) -> Option<u64> {
+        checked(&self.scope, "filesystem publication volume", || {
+            Ok(self.inner.ordered_publication_volume(directory))
+        })
+        .ok()
+        .flatten()
+    }
+
     fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         checked(&self.scope, "filesystem immutable publication", || {
             self.inner.publish_immutable_if_absent(from, to)

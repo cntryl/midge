@@ -468,6 +468,13 @@ pub trait Fs: ReadFs {
     /// Returns an error when directory metadata cannot be durably synced.
     fn sync_dir(&self, path: &FsPath, dur: Durability) -> FsResult<()>;
 
+    /// Identify a native volume on which file ordering covers a later rename
+    /// and a durable directory sync completes all earlier ordered writes.
+    /// Backends without a proven single-device guarantee return `None`.
+    fn ordered_publication_volume(&self, _directory: &FsPath) -> Option<u64> {
+        None
+    }
+
     // --- Atomicity ---
 
     /// Atomically publish an already-written immutable file only if `to` does
