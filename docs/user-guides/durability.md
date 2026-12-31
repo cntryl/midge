@@ -8,12 +8,11 @@ This page is intentionally only a pointer. If another guide disagrees with the
 contract, treat the contract, Rust API documentation, and recovery tests as the
 authorities.
 
-For the quick operational summary: `WriteOptions::cloud_async()` returns after
-the local cloud-backed WAL barrier while seal and upload continue;
-`WriteOptions::cloud_strict()` waits for seal and upload. These modes are
-cloud-only, while `sync()` and `buffered()` are local-only. Non-cloud storage rejects
-the cloud modes. Empty cloud-backed transactions still follow the
-same policy validation and acknowledgement path; it does not invent durability.
+`WriteOptions::cloud_buffered()` returns after cloud WAL append and visibility.
+`WriteOptions::cloud_async()` waits for local WAL sync and its durable recovery
+boundary. `WriteOptions::cloud_strict()` waits for cloud publication. These
+options apply to cloud-backed storage. Use `sync()` or `buffered()` on local
+storage. The durability contract also covers empty and read-only transactions.
 
 Manifest publication requires one
 required filesystem sync for its durable journal/checkpoint boundary. Midge

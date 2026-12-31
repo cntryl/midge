@@ -112,9 +112,11 @@ For advanced routing, start with `CloudStorageTopology::new(shared)`, override
 individual locations with `with_wal`, `with_sst`, or `with_control`, and pass
 the result to `OpenOptions::cloud_multi`.
 
-Use `WriteOptions::cloud_async()` when local acknowledgement may precede remote
-upload, or `WriteOptions::cloud_strict()` when the commit must wait for the
-cloud upload. These choices are meaningful only with cloud-backed storage.
+Choose the acknowledgment boundary on each cloud commit. `cloud_buffered()`
+returns after WAL append and visibility for replayable work. `cloud_async()`
+also waits for local durability. `cloud_strict()` waits for cloud publication.
+See the [transaction durability contract](../user-guides/transaction-durability-contract.md)
+for recovery guarantees.
 
 ## Cloud request volume
 

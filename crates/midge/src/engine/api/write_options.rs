@@ -9,8 +9,13 @@
 /// Deliberately no `Default` impl to force explicit choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteOptions {
-    /// Durability policy
-    policy: DurabilityPolicy,
+    mode: WriteMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Policy(DurabilityPolicy),
+    CloudBuffered,
 }
 
 /// Durability policy - explicit choices only
@@ -31,20 +36,22 @@ pub enum DurabilityPolicy {
 }
 
 impl WriteOptions {
+    fn with_policy(policy: DurabilityPolicy) -> Self {
+        Self {
+            mode: WriteMode::Policy(policy),
+        }
+    }
+
     /// Create `WriteOptions` with Sync policy
     #[must_use]
     pub fn sync() -> Self {
-        Self {
-            policy: DurabilityPolicy::Sync,
-        }
+        Self::with_policy(DurabilityPolicy::Sync)
     }
 
     /// Create `WriteOptions` with Buffered policy
     #[must_use]
     pub fn buffered() -> Self {
-        Self {
-            policy: DurabilityPolicy::Buffered,
-        }
+        Self::with_policy(DurabilityPolicy::Buffered)
     }
 
     /// Create `WriteOptions` with `BestEffort` policy
@@ -74,8 +81,20 @@ impl WriteOptions {
     ///
     #[must_use]
     pub fn best_effort() -> Self {
+        Self::with_policy(DurabilityPolicy::BestEffort)
+    }
+
+    /// Acknowledge a cloud-backed write after its local WAL append and visibility.
+    ///
+    /// The background seal syncs and uploads the WAL segment. A crash before
+    /// the local sync can lose the write, and losing the cache before cloud
+    /// publication can also lose it. Use for data that can be replayed.
+    /// [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable) can
+    /// confirm cloud durability later using the commit's sequence.
+    #[must_use]
+    pub fn cloud_buffered() -> Self {
         Self {
-            policy: DurabilityPolicy::BestEffort,
+            mode: WriteMode::CloudBuffered,
         }
     }
 
@@ -86,51 +105,59 @@ impl WriteOptions {
     /// Losing the cache before publication can still lose the write.
     #[must_use]
     pub fn cloud_async() -> Self {
-        Self {
-            policy: DurabilityPolicy::CloudAsync,
-        }
+        Self::with_policy(DurabilityPolicy::CloudAsync)
     }
 
     /// Create `WriteOptions` with `CloudStrict` policy.
     ///
     /// Forces immediate WAL seal + rotate + cloud upload, then blocks until
     /// upload completes. Use ONLY when cloud durability is explicitly required.
-    /// `CloudAsync` waits for the local cache and uploads in the background.
+    /// `cloud_async()` waits for local durability and `cloud_buffered()` waits
+    /// for the local append. Both upload in the background.
     #[must_use]
     pub fn cloud_strict() -> Self {
-        Self {
-            policy: DurabilityPolicy::CloudStrict,
-        }
+        Self::with_policy(DurabilityPolicy::CloudStrict)
     }
 
-    /// Get durability policy
+    /// Get the acknowledgment policy. Cloud-buffered writes report
+    /// [`DurabilityPolicy::Buffered`] because they acknowledge after append.
+    /// [`Self::is_cloud_buffered`] identifies the cloud-only option.
     #[must_use]
     pub fn policy(&self) -> DurabilityPolicy {
-        self.policy
+        match self.mode {
+            WriteMode::Policy(policy) => policy,
+            WriteMode::CloudBuffered => DurabilityPolicy::Buffered,
+        }
     }
 
     /// Check if this is sync mode
     #[must_use]
     pub fn is_sync(&self) -> bool {
-        matches!(self.policy, DurabilityPolicy::Sync)
+        matches!(self.policy(), DurabilityPolicy::Sync)
     }
 
     /// Check if using best-effort persistence (no durability guarantee)
     #[must_use]
     pub fn is_best_effort(&self) -> bool {
-        matches!(self.policy, DurabilityPolicy::BestEffort)
+        matches!(self.policy(), DurabilityPolicy::BestEffort)
     }
 
-    /// Check if this uses asynchronous cloud durability.
+    /// Whether this requests append acknowledgment on cloud-backed storage.
+    #[must_use]
+    pub fn is_cloud_buffered(&self) -> bool {
+        matches!(self.mode, WriteMode::CloudBuffered)
+    }
+
+    /// Whether this requests the local durability boundary of [`Self::cloud_async`].
     #[must_use]
     pub fn is_cloud_async(&self) -> bool {
-        matches!(self.policy, DurabilityPolicy::CloudAsync)
+        matches!(self.policy(), DurabilityPolicy::CloudAsync)
     }
 
     /// Check if this requires strict cloud durability
     #[must_use]
     pub fn is_cloud_strict(&self) -> bool {
-        matches!(self.policy, DurabilityPolicy::CloudStrict)
+        matches!(self.policy(), DurabilityPolicy::CloudStrict)
     }
 
     /// Convert API-level durability policy to WAL-level durability policy.
@@ -139,18 +166,20 @@ impl WriteOptions {
     /// - Sync and `CloudAsync` → Strict (one local fsync per group)
     /// - Buffered → Batched (periodic fsync)
     /// - `BestEffort` → `BestEffort` (skip WAL entirely)
-    /// - `CloudStrict` → `CloudAsync` (commit finalization waits for publication
-    ///   of the sealed segment, which performs its own fsync)
+    /// - `cloud_buffered()` and `cloud_strict()` use the same asynchronous
+    ///   append path. Strict commit finalization waits for publication.
     pub(crate) fn to_wal_durability_policy(self) -> cntryl_midge_durability::wal::DurabilityPolicy {
-        match self.policy {
-            DurabilityPolicy::Sync | DurabilityPolicy::CloudAsync => {
+        match self.mode {
+            WriteMode::Policy(DurabilityPolicy::Sync | DurabilityPolicy::CloudAsync) => {
                 cntryl_midge_durability::wal::DurabilityPolicy::Strict
             }
-            DurabilityPolicy::Buffered => cntryl_midge_durability::wal::DurabilityPolicy::Batched,
-            DurabilityPolicy::BestEffort => {
+            WriteMode::Policy(DurabilityPolicy::Buffered) => {
+                cntryl_midge_durability::wal::DurabilityPolicy::Batched
+            }
+            WriteMode::Policy(DurabilityPolicy::BestEffort) => {
                 cntryl_midge_durability::wal::DurabilityPolicy::BestEffort
             }
-            DurabilityPolicy::CloudStrict => {
+            WriteMode::CloudBuffered | WriteMode::Policy(DurabilityPolicy::CloudStrict) => {
                 cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
             }
         }
@@ -161,26 +190,20 @@ pub(crate) fn effective_wal_durability_policy(
     cloud_mode: bool,
     opts: WriteOptions,
 ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::wal::DurabilityPolicy> {
-    if cloud_mode {
-        return match opts.policy() {
-            DurabilityPolicy::BestEffort | DurabilityPolicy::CloudAsync | DurabilityPolicy::CloudStrict => {
-                Ok(opts.to_wal_durability_policy())
-            }
-            DurabilityPolicy::Sync | DurabilityPolicy::Buffered => Err(
-                cntryl_midge_core::common::MidgeError::InvalidArgument(
-                    "sync() and buffered() are local-only; use cloud_async() or cloud_strict() for cloud-backed storage".to_string(),
-                ),
-            ),
-        };
+    use cntryl_midge_core::common::MidgeError;
+    match (cloud_mode, opts.mode) {
+        (true, WriteMode::Policy(DurabilityPolicy::Sync | DurabilityPolicy::Buffered)) => {
+            Err(MidgeError::InvalidArgument(
+                "sync() and buffered() are local-only; use cloud_buffered(), cloud_async(), or cloud_strict() for cloud-backed storage".into(),
+            ))
+        }
+        (false, WriteMode::CloudBuffered | WriteMode::Policy(DurabilityPolicy::CloudAsync | DurabilityPolicy::CloudStrict)) => {
+            Err(MidgeError::InvalidArgument(
+                "cloud_buffered(), cloud_async(), and cloud_strict() require cloud-backed storage".into(),
+            ))
+        }
+        _ => Ok(opts.to_wal_durability_policy()),
     }
-
-    if opts.is_cloud_async() || opts.is_cloud_strict() {
-        return Err(cntryl_midge_core::common::MidgeError::InvalidArgument(
-            "cloud_async() and cloud_strict() require cloud-backed storage".to_string(),
-        ));
-    }
-
-    Ok(opts.to_wal_durability_policy())
 }
 
 #[cfg(test)]
@@ -230,7 +253,11 @@ mod tests {
     #[test]
     fn should_reject_cloud_options_given_local_storage_when_committing() {
         // Arrange
-        let options = [WriteOptions::cloud_async(), WriteOptions::cloud_strict()];
+        let options = [
+            WriteOptions::cloud_buffered(),
+            WriteOptions::cloud_async(),
+            WriteOptions::cloud_strict(),
+        ];
 
         // Act
         let errors = options.map(|opts| effective_wal_durability_policy(false, opts));

@@ -7,6 +7,14 @@ and version numbers use [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Compatibility expectations for pre-1.0 releases are defined in [docs/development/stability-policy.md](docs/development/stability-policy.md).
 
+## [Unreleased]
+
+### Added
+
+- `WriteOptions::cloud_buffered()` acknowledges a cloud WAL append after the
+  transaction becomes visible. Background sealing syncs and uploads the WAL.
+  Callers choose this policy per transaction for replayable writes.
+
 ## [0.12.0]
 
 ### Changed

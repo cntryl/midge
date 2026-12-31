@@ -12,7 +12,7 @@ use crate::telemetry::config::TelemetryConfig;
 pub enum CommitDurabilityKind {
     /// `WriteOptions::sync()`: acknowledged after the local fsync.
     Sync,
-    /// `WriteOptions::buffered()`: acknowledged after the WAL append.
+    /// `WriteOptions::buffered()` and `WriteOptions::cloud_buffered()`: acknowledged after WAL append.
     Buffered,
     /// `WriteOptions::best_effort()`: acknowledged after the memtable apply.
     BestEffort,
