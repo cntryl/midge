@@ -452,8 +452,17 @@ impl Catalog {
     }
 
     pub(super) fn first_uncovered(&self, maxima: &BTreeMap<u32, u64>) -> MidgeResult<Option<u32>> {
+        self.first_uncovered_with_flush(maxima, None)
+    }
+
+    pub(super) fn first_uncovered_with_flush(
+        &self,
+        maxima: &BTreeMap<u32, u64>,
+        flush: Option<(u32, u64)>,
+    ) -> MidgeResult<Option<u32>> {
         for (&family, &last) in maxima {
             if matches!(self.live.frontiers.get(family)?, FamilyFrontier::Live{through_sequence} if through_sequence < last)
+                && !flush.is_some_and(|(flushed, through)| family == flushed && through >= last)
             {
                 return Ok(Some(family));
             }

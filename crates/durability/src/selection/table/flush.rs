@@ -1,6 +1,6 @@
 //! A flush must prove the exact frozen rows, including shadowed versions.
 //! The journal also checks the selected WAL before advancing a family cut.
-use super::{invalid, Fingerprint, Identity, MidgeResult, ReadFs, TableId, VerifiedTable};
+use super::{invalid, Fingerprint, MidgeResult, ReadFs, TableId, VerifiedTable};
 use crate::selection::{wal::Transaction, Catalog};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpRole};
 use cntryl_midge_core::common::{
@@ -14,6 +14,9 @@ use cntryl_midge_table::memtable::SkipListMemtable;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+mod index;
+pub(in crate::selection) use index::FlushRows;
 
 /// This proof is deliberately in-memory. A decoded manifest entry alone
 /// cannot authorize a new flush. The owner keeps its memtable frozen until
@@ -251,15 +254,6 @@ impl FrozenFlush<'_> {
         memory: &ResourceBudget,
     ) -> MidgeResult<()> {
         self.table.verify_destination(cloud, deadline, memory)
-    }
-
-    pub(in crate::selection) fn stage(
-        self,
-        catalog: &mut Catalog,
-        id: Identity,
-    ) -> MidgeResult<()> {
-        let through = self.through;
-        catalog.stage(id, vec![], 0, Some(through), vec![self.into_verified()?])
     }
 
     /// Transfer the verified table without transferring its borrowed source.

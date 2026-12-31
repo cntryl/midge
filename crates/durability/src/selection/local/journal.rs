@@ -473,13 +473,14 @@ impl Journal {
         publication: Identity,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        self.publish_catalog(self.proposal(publication)?, false, None, edit)
+        self.publish_catalog(self.proposal(publication)?, false, None, None, edit)
     }
 
     fn publish_catalog<T>(
         &mut self,
         mut candidate: Root,
         retire_covered: bool,
+        verified_retirement: Option<&super::history::FlushRetirement>,
         operation: Option<&Operation>,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
@@ -535,9 +536,13 @@ impl Journal {
         // The staged catalog is immutable and validated. Compute coverage
         // from it before the one ROOT replacement that commits this flush.
         if retire_covered && candidate.wal.is_some() {
-            if let Some(checkpoint) =
-                super::history::checkpoint(fs, &candidate, &catalog, &mut selector.history)?
-            {
+            let checkpoint = match verified_retirement {
+                Some(proof) => proof.checkpoint(fs, &candidate, &mut selector.history)?,
+                None => {
+                    super::history::checkpoint(fs, &candidate, &catalog, &mut selector.history)?
+                }
+            };
+            if let Some(checkpoint) = checkpoint {
                 self.stage_checkpoint(checkpoint, &mut candidate)?;
             }
         }
@@ -579,9 +584,20 @@ impl Journal {
         operation: Option<&Operation>,
     ) -> MidgeResult<()> {
         super::history::check_flush(self.selector.fs.as_ref(), &candidate, &self.catalog, &flush)?;
+        let through = flush.through();
+        self.prepare_checked_flush(candidate, through, flush.into_verified()?, operation)
+    }
+
+    fn prepare_checked_flush(
+        &mut self,
+        candidate: Root,
+        through: u64,
+        table: VerifiedTable,
+        operation: Option<&Operation>,
+    ) -> MidgeResult<()> {
         let id = candidate.publication;
-        self.publish_catalog(candidate, false, operation, |catalog| {
-            flush.stage(catalog, id)
+        self.publish_catalog(candidate, false, None, operation, |catalog| {
+            catalog.stage(id, vec![], 0, Some(through), vec![table])
         })
     }
 
@@ -606,7 +622,7 @@ impl Journal {
         operation: Option<&Operation>,
     ) -> MidgeResult<()> {
         let id = candidate.publication;
-        self.publish_catalog(candidate, false, operation, |catalog| {
+        self.publish_catalog(candidate, false, None, operation, |catalog| {
             catalog.stage(id, inputs, level, None, outputs)
         })
     }

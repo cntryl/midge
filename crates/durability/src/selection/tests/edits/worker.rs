@@ -8,6 +8,151 @@ use cntryl_midge_core::types::KeyState;
 use local::{CatalogEdit, CatalogOutcome, TableFactory};
 use std::time::Duration;
 
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_allow_wal_progress_when_flush_coverage_is_paused() {
+    assert_flush_crosses_wal_check(3, false);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_refuse_a_flush_when_a_later_append_overlaps_its_captured_cut() {
+    assert_flush_crosses_wal_check(6, false);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_publish_a_flush_when_the_optional_wal_index_cannot_fit() {
+    assert_flush_crosses_wal_check(3, true);
+}
+
+#[cfg(feature = "failpoints")]
+fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
+    const CHECK: &str = "midge::selection::before_flush_wal_check";
+    const WATCHDOG: Duration = Duration::from_secs(5);
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let (writer, handle) = journal(&device)
+        .into_writer_with_catalog(memory.clone())
+        .unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let original = handle.selected(TIMEOUT).unwrap();
+    let replay = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+    let source = replay.memtables[&0].clone();
+    let factory =
+        TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
+    let table = factory.flush(&source, through, &memory).unwrap().id();
+    let (entered, checking) = crossbeam::channel::bounded(1);
+    let (release, resume) = crossbeam::channel::bounded(1);
+    let (hold, charge) = crossbeam::channel::bounded(1);
+    let flush_budget = ResourceBudget::new(memory.limit());
+    let checked_budget = flush_budget.clone();
+    fail::cfg_callback(CHECK, move || {
+        if constrain_index {
+            hold.send(
+                checked_budget
+                    .reserve(checked_budget.limit() - 128, "flush index test pressure")
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        entered.send(()).unwrap();
+        resume.recv_timeout(WATCHDOG).unwrap();
+    })
+    .unwrap();
+
+    // Act
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let (appended, synced, selected) = std::thread::scope(|threads| {
+        let prepare = threads.spawn(|| {
+            gate.run(|| {
+                handle.publish_with_flush_budget(
+                    original.root(),
+                    [10; 16],
+                    CatalogEdit::PrepareFlush {
+                        table,
+                        source,
+                        through,
+                    },
+                    TIMEOUT,
+                    &flush_budget,
+                )
+            })
+        });
+        checking.recv_timeout(WATCHDOG).unwrap();
+        let pressure = constrain_index.then(|| charge.recv_timeout(WATCHDOG).unwrap());
+        let (append_done, append) = crossbeam::channel::bounded(1);
+        let (sync_done, sync) = crossbeam::channel::bounded(1);
+        let writer = &writer;
+        threads.spawn(move || {
+            append_one(writer.as_ref(), 4);
+            append_done.send(()).unwrap_or(());
+            writer.sync_with_timeout(TIMEOUT).unwrap();
+            writer
+                .rotate_selected(writer.selected_prefix().unwrap(), TIMEOUT)
+                .unwrap()
+                .unwrap();
+            sync_done.send(()).unwrap_or(());
+        });
+        let appended = append.recv_timeout(Duration::from_secs(1)).is_ok();
+        let synced = appended && sync.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();
+        let selected = prepare.join().unwrap();
+        drop(pressure);
+        (appended, synced, selected)
+    });
+    fail::remove(CHECK);
+
+    // Assert
+    assert!(appended, "WAL append queued behind flush verification");
+    assert!(
+        synced,
+        "WAL sync or rotation queued behind flush verification"
+    );
+    assert_checked_flush_recovers(&device, writer, &handle, through, selected);
+}
+
+#[cfg(feature = "failpoints")]
+fn assert_checked_flush_recovers(
+    device: &CrashDevice,
+    writer: Box<dyn crate::wal::traits::WalWriter>,
+    handle: &local::CatalogHandle,
+    through: u64,
+    selected: Result<CatalogOutcome, MidgeError>,
+) {
+    if through == 3 {
+        assert_eq!(selected.unwrap(), CatalogOutcome::Published);
+    } else {
+        assert!(matches!(selected, Err(MidgeError::WriteConflict(_))));
+    }
+    let pending = handle.selected(TIMEOUT).unwrap();
+    assert_eq!(pending.catalog().pending([10; 16]), through == 3);
+    if through == 3 {
+        handle
+            .publish(
+                pending.root(),
+                [11; 16],
+                CatalogEdit::CommitIntent([10; 16]),
+                TIMEOUT,
+            )
+            .unwrap();
+    }
+    drop(writer);
+    device.power_loss_with(|_| 0);
+    let (catalog, rows) = recovered(device);
+    if through == 3 {
+        assert_eq!(catalog.family_frontier(0).unwrap(), 3);
+        assert_eq!(rows, [5]);
+    } else {
+        assert_eq!(catalog.family_frontier(0).unwrap(), 0);
+        assert_eq!(rows, [2, 5]);
+    }
+}
+
 #[test]
 fn should_require_the_exact_durable_cut_when_publishing_family_edits() {
     // Arrange

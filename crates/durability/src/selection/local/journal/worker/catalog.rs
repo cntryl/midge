@@ -7,13 +7,44 @@ use super::{
 };
 use crate::lease::LeaderStore;
 use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
-use crate::selection::{local, table::VerifiedTable, Catalog, Identity, Root, MAX_ROOT_BYTES};
+use crate::selection::{
+    history, local, table::VerifiedTable, Catalog, Identity, Root, MAX_ROOT_BYTES,
+};
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod publication;
 use super::super::retirement::Views;
 pub use publication::{CatalogEdit, CatalogOutcome};
+
+/// An append admitted after capture can invalidate a proof that claimed a
+/// cut beyond the selected WAL. Appends never wait for the proof to finish.
+pub(super) struct FlushCheck {
+    through: u64,
+    overlapped: AtomicBool,
+}
+
+impl FlushCheck {
+    pub(super) fn observe_append(&self, first: u64) {
+        if first <= self.through {
+            self.overlapped.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct CheckedFlush {
+    selection: LocalSelection,
+    check: Arc<FlushCheck>,
+    table: VerifiedTable,
+    retirement: history::FlushRetirement,
+}
+
+pub(super) struct PendingFlushRetirement {
+    intent: Identity,
+    prepared: Root,
+    proof: history::FlushRetirement,
+}
 
 /// A verified cut remains immutable across later WAL and catalog publications.
 pub struct LocalSelection {
@@ -156,7 +187,7 @@ pub(super) struct Publication {
     expected: Root,
     id: Identity,
     edit: CatalogEdit,
-    table_memory: ResourceBudget,
+    flush: Option<CheckedFlush>,
     accounting: Option<(Owner, Origin, Medium)>,
     _charge: ResourceReservation,
 }
@@ -173,6 +204,12 @@ pub(super) enum CatalogRequest {
         effect: PendingWriterEffect,
         deadline: OperationDeadline,
         response: Sender<MidgeResult<LocalSelection>>,
+    },
+    ReadFlush {
+        effect: PendingWriterEffect,
+        deadline: OperationDeadline,
+        through: u64,
+        response: Sender<MidgeResult<(LocalSelection, Arc<FlushCheck>)>>,
     },
     Publish {
         effect: PendingWriterEffect,
@@ -240,12 +277,63 @@ impl CatalogHandle {
         edit: CatalogEdit,
         timeout: Duration,
     ) -> MidgeResult<CatalogOutcome> {
+        self.publish_with_flush_budget(expected, id, edit, timeout, &self.memory)
+    }
+
+    /// Use the caller's reserved flush memory for work outside the journal.
+    ///
+    /// # Errors
+    /// Returns the same errors as [Self::publish].
+    #[doc(hidden)]
+    pub fn publish_with_flush_budget(
+        &self,
+        expected: &Root,
+        id: Identity,
+        edit: CatalogEdit,
+        timeout: Duration,
+        flush_memory: &ResourceBudget,
+    ) -> MidgeResult<CatalogOutcome> {
         let deadline = OperationDeadline::from_budget(timeout);
         remaining(deadline)?;
         expected.validate()?;
         if expected.active.is_none() || expected.remote_ancestor.is_some() {
             return Err(invalid("expected a local catalog root"));
         }
+        let flush = match &edit {
+            CatalogEdit::PrepareFlush {
+                table,
+                source,
+                through,
+            } => {
+                let (selection, check) =
+                    self.submit(deadline, |effect, response| CatalogRequest::ReadFlush {
+                        effect,
+                        deadline,
+                        through: *through,
+                        response,
+                    })?;
+                if !edit.matches_selection(expected, selection.root()) {
+                    return Err(MidgeError::WriteConflict("stale catalog selection".into()));
+                }
+                let fs = selection.fs.as_ref();
+                if table.database != selection.root().database
+                    || !selection.catalog().is_live(table.family)
+                {
+                    return Err(invalid("foreign flush output"));
+                }
+                let proof = table.verify_flush(fs, source, *through, flush_memory)?;
+                let retirement =
+                    history::check_flush(fs, selection.root(), selection.catalog(), &proof)?;
+                let table = proof.into_verified()?;
+                Some(CheckedFlush {
+                    selection,
+                    check,
+                    table,
+                    retirement,
+                })
+            }
+            _ => None,
+        };
         let bytes = size_of::<Publication>().saturating_add(edit.retained_bytes());
         let charge = self.memory.reserve(bytes, "queued catalog publication")?;
         self.submit(deadline, |effect, response| CatalogRequest::Publish {
@@ -255,7 +343,7 @@ impl CatalogHandle {
                 expected: expected.clone(),
                 id,
                 edit,
-                table_memory: self.memory.clone(),
+                flush,
                 accounting: self.accounting.clone(),
                 _charge: charge,
             }),
@@ -290,6 +378,32 @@ impl CatalogHandle {
 }
 
 impl Worker {
+    fn read_flush(
+        &mut self,
+        through: u64,
+        deadline: OperationDeadline,
+    ) -> MidgeResult<(LocalSelection, Arc<FlushCheck>)> {
+        if self.flush_check.strong_count() != 0 {
+            return Err(MidgeError::Busy("another flush check is active".into()));
+        }
+        if self
+            .buffered
+            .as_ref()
+            .is_some_and(|pending| pending.first_sequence <= through)
+        {
+            return Err(MidgeError::Busy("catalog requires a WAL barrier".into()));
+        }
+        let selected =
+            LocalSelection::read(self.log.journal(), deadline, self.retirement.views.clone())?;
+        let check = Arc::new(FlushCheck {
+            through,
+            overlapped: AtomicBool::new(false),
+        });
+        self.retirement.pin(&selected.root);
+        self.flush_check = Arc::downgrade(&check);
+        Ok((selected, check))
+    }
+
     fn discard_candidate(
         &self,
         candidate: &VerifiedTable,
@@ -336,6 +450,77 @@ impl Worker {
         failed
     }
 
+    fn apply_publication(
+        &mut self,
+        publication: Publication,
+        deadline: OperationDeadline,
+    ) -> MidgeResult<CatalogOutcome> {
+        remaining(deadline)?;
+        if self
+            .buffered
+            .as_ref()
+            .is_some_and(|pending| !publication.edit.allows_suffix(pending.first_sequence))
+        {
+            return Err(MidgeError::Busy("catalog requires a WAL barrier".into()));
+        }
+        let Log::Local(journal) = &mut self.log else {
+            return Err(invalid("catalog edit requires a local journal"));
+        };
+        let selected = &journal.selector.selected;
+        if !publication
+            .edit
+            .matches_selection(&publication.expected, selected)
+            || publication.flush.as_ref().is_some_and(|flush| {
+                flush.check.overlapped.load(Ordering::Acquire)
+                    || !publication
+                        .edit
+                        .matches_selection(flush.selection.root(), selected)
+            })
+        {
+            return Err(MidgeError::WriteConflict("stale catalog selection".into()));
+        }
+        check_selection(journal, deadline)?;
+        let previous = journal.selector.selected.clone();
+        let retirement = match &publication.edit {
+            CatalogEdit::CommitIntent(id) => self.flush_retirement.as_ref().filter(|pending| {
+                pending.intent == *id
+                    && publication
+                        .edit
+                        .matches_selection(&pending.prepared, &previous)
+            }),
+            _ => None,
+        };
+        journal.prunable = self.retirement.prunable(&journal.catalog);
+        let tables = super::super::retirement::Tables::capture(journal, &publication.edit);
+        let operation = publication
+            .accounting
+            .map(|(owner, origin, medium)| owner.begin(OperationKind::Checkpoint, origin, medium));
+        let result = publication.edit.apply(
+            journal,
+            publication.id,
+            deadline,
+            publication.flush.as_ref(),
+            retirement,
+            operation.as_ref(),
+        );
+        if let Some(operation) = operation {
+            operation.finish(result.is_ok());
+        }
+        let outcome = result?;
+        if let Some(flush) = publication.flush {
+            self.flush_retirement = Some(PendingFlushRetirement {
+                intent: publication.id,
+                prepared: journal.selector.selected.clone(),
+                proof: flush.retirement,
+            });
+        } else if retirement.is_some() {
+            self.flush_retirement = None;
+        }
+        self.retirement.defer(journal, &previous, tables);
+        self.progress.lock().pressure = journal.history_pressure()?;
+        Ok(outcome)
+    }
+
     pub(super) fn catalog(&mut self, request: CatalogRequest) -> bool {
         match request {
             CatalogRequest::Discard {
@@ -366,48 +551,22 @@ impl Worker {
                 }
                 self.catalog_reply(&response, result)
             }
+            CatalogRequest::ReadFlush {
+                effect,
+                deadline,
+                through,
+                response,
+            } => {
+                let result = with_effect(effect, || self.read_flush(through, deadline));
+                self.catalog_reply(&response, result)
+            }
             CatalogRequest::Publish {
                 effect,
                 deadline,
                 publication,
                 response,
             } => {
-                let result = with_effect(effect, || {
-                    remaining(deadline)?;
-                    if self.buffered.as_ref().is_some_and(|pending| {
-                        !publication.edit.allows_suffix(pending.first_sequence)
-                    }) {
-                        return Err(MidgeError::Busy("catalog requires a WAL barrier".into()));
-                    }
-                    let Log::Local(journal) = &mut self.log else {
-                        return Err(invalid("catalog edit requires a local journal"));
-                    };
-                    if !publication.matches_selection(&journal.selector.selected) {
-                        return Err(MidgeError::WriteConflict("stale catalog selection".into()));
-                    }
-                    check_selection(journal, deadline)?;
-                    let previous = journal.selector.selected.clone();
-                    journal.prunable = self.retirement.prunable(&journal.catalog);
-                    let tables =
-                        super::super::retirement::Tables::capture(journal, &publication.edit);
-                    let operation = publication.accounting.map(|(owner, origin, medium)| {
-                        owner.begin(OperationKind::Checkpoint, origin, medium)
-                    });
-                    let result = publication.edit.apply(
-                        journal,
-                        publication.id,
-                        deadline,
-                        &publication.table_memory,
-                        operation.as_ref(),
-                    );
-                    if let Some(operation) = operation {
-                        operation.finish(result.is_ok());
-                    }
-                    let outcome = result?;
-                    self.retirement.defer(journal, &previous, tables);
-                    self.progress.lock().pressure = journal.history_pressure()?;
-                    Ok(outcome)
-                });
+                let result = with_effect(effect, || self.apply_publication(*publication, deadline));
                 self.catalog_reply(&response, result)
             }
         }

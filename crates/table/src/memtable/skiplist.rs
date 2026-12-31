@@ -865,8 +865,8 @@ impl SkipList {
         &self,
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
         mut visit: impl FnMut(
-            &[u8],
-            Option<&[u8]>,
+            &Bytes,
+            Option<&Bytes>,
             u64,
             Option<u64>,
             OpType,
@@ -914,7 +914,7 @@ impl SkipList {
                 (entries, following, charge)
             };
             for (key, value, sequence, _, expiration, operation) in entries {
-                visit(&key, value.as_deref(), sequence, expiration, operation)?;
+                visit(&key, value.as_ref(), sequence, expiration, operation)?;
             }
             current = following;
         }
@@ -1067,7 +1067,13 @@ mod tests {
 
         // Act
         list.visit_versions(&budget, |key, value, seq, exp, op| {
-            actual.push((key.to_vec(), value.map(<[u8]>::to_vec), seq, exp, op));
+            actual.push((
+                key.to_vec(),
+                value.map(|value| value.to_vec()),
+                seq,
+                exp,
+                op,
+            ));
             Ok(())
         })
         .unwrap();
