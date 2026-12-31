@@ -823,14 +823,11 @@ impl Journal {
     /// `replace` checks the predecessor and durably syncs this directory after
     /// replacing ROOT, so Darwin only has to order the WAL before that rename.
     fn ordered_volume(&self) -> Option<u64> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.selector.selected.remote_ancestor.is_none() {
-            return self
-                .selector
-                .fs
-                .ordered_publication_volume(&FsPath::new("."));
+        let selector = &self.selector;
+        if selector.selected.remote_ancestor.is_some() {
+            return None;
         }
-        None
+        selector.fs.ordered_publication_volume(&FsPath::new("."))
     }
 
     /// Hand the barrier and ROOT replacement of `candidate` to another thread.
