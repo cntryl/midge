@@ -105,7 +105,7 @@ impl CloudStores {
                 location.provider(),
                 location.prefix(),
                 opts.storage_io_timeout(),
-                opts.injected_object_store(),
+                OpenOptions::injected_object_store(opts),
                 opts.provider_workers(),
             )
         };

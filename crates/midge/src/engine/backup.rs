@@ -180,7 +180,9 @@ impl Engine {
         artifact: impl AsRef<Path>,
         options: OpenOptions,
     ) -> MidgeResult<BackupManifest> {
-        if options.injected_filesystem().is_some() || options.injected_object_store().is_some() {
+        if OpenOptions::injected_filesystem(&options).is_some()
+            || OpenOptions::injected_object_store(&options).is_some()
+        {
             return Err(MidgeError::NotSupported(
                 "restore writes a host directory, which injected storage would not serve"
                     .to_string(),

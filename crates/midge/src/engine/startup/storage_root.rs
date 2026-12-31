@@ -90,7 +90,7 @@ impl StartupStoragePath {
                 ));
             }
         };
-        let root: Arc<dyn Fs> = if let Some(injected) = opts.injected_filesystem() {
+        let root: Arc<dyn Fs> = if let Some(injected) = OpenOptions::injected_filesystem(opts) {
             if !memory_mode {
                 probe(injected.as_ref(), &db_path)?;
             }
