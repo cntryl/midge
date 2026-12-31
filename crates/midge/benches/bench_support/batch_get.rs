@@ -96,7 +96,7 @@ fn measure_matrix(
             let mut measurements = Measurements::default();
             if let Some(engine) = warm {
                 let tx = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
-                workload.check(&workload.read(&tx, false));
+                workload.check(&workload.read(&tx, batch));
                 let before = counters(engine);
                 for _ in 0..samples {
                     measurements.time(&workload, &tx, batch);

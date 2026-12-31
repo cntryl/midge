@@ -119,23 +119,34 @@ impl Reader<'_> {
         requests: &mut Vec<Request>,
     ) -> MidgeResult<()> {
         let root = self.root_directory(root, directories.kind)?;
+        let mut frames = BatchFrames::new(self, kind);
         for (slot, lookup) in lookups.iter_mut().enumerate() {
             lookup.route.push(Arc::clone(&root), &mut lookup.blocks);
-            if let Some(request) = directories.advance(lookup, slot, snapshot)? {
+            if let Some(request) = directories.advance(lookup, slot, snapshot, &mut frames)? {
                 requests.push(request);
             }
         }
         requests.sort_unstable_by_key(|request| std::cmp::Reverse(request.order()));
-        let mut frames = BatchFrames::new(self, kind);
         while let Some(first) = requests.last().copied() {
             let child = first.child;
             let start = requests.partition_point(|request| request.order() > first.order());
             let data = frames.load(child, &requests[..start])?;
-            self.apply_batch_page(&data, kind, snapshot, &requests[start..], lookups)?;
             let end = child.handle.offset + child.handle.size;
+            frames.release_through(end);
+            self.apply_batch_page(
+                &data,
+                kind,
+                snapshot,
+                &requests[start..],
+                lookups,
+                &mut frames,
+            )?;
+            drop(data);
             while let Some(request) = requests.pop_if(|request| request.child == child) {
                 let lookup = &mut lookups[request.slot];
-                if let Some(next) = directories.advance(lookup, request.slot, snapshot)? {
+                if let Some(next) =
+                    directories.advance(lookup, request.slot, snapshot, &mut frames)?
+                {
                     if next.child.handle.offset < end {
                         return Err(invalid("batch data frame order"));
                     }
@@ -154,26 +165,33 @@ impl Reader<'_> {
         snapshot: u64,
         requests: &[Request],
         lookups: &mut [Lookup<'_>],
+        frames: &mut BatchFrames<'_, '_>,
     ) -> MidgeResult<()> {
         if kind == Kind::Points {
             let layout = DataBlockLayout::read(data)?;
             for request in requests {
                 let lookup = &mut lookups[request.slot];
-                let (_, done) = merge_point_run_in_layout(
-                    data,
-                    &layout,
-                    lookup.key,
-                    snapshot,
-                    &mut lookup.point,
-                    Some(&self.memory),
-                )?;
+                let (point, done) = frames.with_window_relief(|| {
+                    let mut point = lookup.point.clone();
+                    let (_, done) = merge_point_run_in_layout(
+                        data,
+                        &layout,
+                        lookup.key,
+                        snapshot,
+                        &mut point,
+                        Some(&self.memory),
+                    )?;
+                    Ok((point, done))
+                })?;
+                lookup.point = point;
                 if done || request.terminal {
                     lookup.route.clear();
                 }
             }
         } else {
+            let bytes = range_tombstone_memory_bound(data);
             let _charge =
-                self.reserve_walk(range_tombstone_memory_bound(data), "V12 range page")?;
+                frames.with_window_relief(|| self.reserve_walk(bytes, "V12 range page"))?;
             let ranges = decode_range_tombstones(data)?;
             for request in requests {
                 let lookup = &mut lookups[request.slot];

@@ -61,6 +61,29 @@ impl<'r, 'f> BatchFrames<'r, 'f> {
         Ok(page.data.clone())
     }
 
+    pub fn release_through(&mut self, end: u64) {
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.start + window.data.len() as u64 <= end)
+        {
+            self.window = None;
+        }
+    }
+
+    /// Retry one locally refused operation after dropping optional bytes.
+    /// Callers retry before committing any changes to the key's route or state.
+    pub fn with_window_relief<T>(
+        &mut self,
+        mut run: impl FnMut() -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        let result = run();
+        if matches!(result, Err(MidgeError::ResourceLimit(_))) && self.window.take().is_some() {
+            return run();
+        }
+        result
+    }
+
     fn coalesce(&self, first: Child, pending: &[Request]) -> MidgeResult<Option<Window>> {
         let reader = self.reader;
         if !reader.file.prefers_read_ahead() || reader.file.has_read_ahead() || pending.is_empty() {

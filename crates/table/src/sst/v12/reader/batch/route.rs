@@ -1,5 +1,5 @@
 use super::{child_order, route_allocation_error, Arc, Child, Directory, KeyState, Kind, Lookup};
-use super::{invalid, sequence, MidgeResult, Reader, Request};
+use super::{invalid, sequence, BatchFrames, MidgeResult, Reader, Request};
 use crate::sst::v12::directory::{PointFenceScratch, MAX_DEPTH};
 use crate::sst::v12::{reader::bloom_rejection, ResourceReservation};
 
@@ -64,10 +64,13 @@ impl<'r, 'f> Directories<'r, 'f> {
         lookup: &mut Lookup<'_>,
         slot: usize,
         snapshot: u64,
+        frames: &mut BatchFrames<'_, '_>,
     ) -> MidgeResult<Option<Request>> {
         while let Some(level) = lookup.route.last() {
             let step = if self.kind == Kind::PointIndex {
-                level.point(self.reader, lookup.key, snapshot, &lookup.point)?
+                frames.with_window_relief(|| {
+                    level.point(self.reader, lookup.key, snapshot, &lookup.point)
+                })?
             } else {
                 level.range(
                     lookup.key,
@@ -79,7 +82,7 @@ impl<'r, 'f> Directories<'r, 'f> {
                 Step::Stop => lookup.route.clear(),
                 Step::Pop => lookup.route.pop(),
                 Step::Descend(child) => {
-                    let dir = self.child(child, level.dir.depth)?;
+                    let dir = frames.with_window_relief(|| self.child(child, level.dir.depth))?;
                     lookup.route.push(dir, &mut lookup.blocks);
                 }
                 Step::Fetch(child, terminal) => {
