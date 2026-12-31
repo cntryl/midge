@@ -242,6 +242,16 @@ pub trait File: ReadFile {
     ///
     /// Returns an error when the requested durability cannot be reached.
     fn sync(&mut self, dur: Durability) -> FsResult<()>;
+
+    /// Order this file's writes before an atomic rename on the same filesystem.
+    /// The replacement becomes durable only after a durable sync of its parent.
+    /// Backends without an ordering primitive sync the staged file durably.
+    ///
+    /// # Errors
+    /// Returns an error if the write ordering or fallback sync fails.
+    fn sync_before_rename(&mut self) -> FsResult<()> {
+        self.sync(Durability::Durable)
+    }
 }
 
 /// The host path frame used to address a rooted filesystem.

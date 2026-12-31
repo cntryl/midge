@@ -635,6 +635,23 @@ impl File for RealFile {
             Durability::Durable => self.file.sync_all().map_err(|e| io_error("sync_all", &e)),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn sync_before_rename(&mut self) -> FsResult<()> {
+        use std::os::fd::AsRawFd;
+
+        // Darwin orders this file's writes before subsequent filesystem I/O.
+        // SAFETY: The file owns a live descriptor and the command ignores its argument.
+        let result = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY) => self.sync(Durability::Durable),
+            _ => Err(io_error("F_BARRIERFSYNC", &error)),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

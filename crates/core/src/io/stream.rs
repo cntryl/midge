@@ -149,6 +149,27 @@ impl FileWriter {
         self.file.sync(durability).map_err(FsError::into_io)
     }
 
+    /// Order the WAL bytes before a replacement in the given directory.
+    /// A subsequent durable directory sync completes the barrier when the
+    /// file and directory are on the same native volume.
+    ///
+    /// # Errors
+    /// Propagates write and barrier errors.
+    #[cfg(target_os = "macos")]
+    pub fn sync_before_rename(&mut self, directory: &dyn super::ReadFile) -> io::Result<()> {
+        use super::FileIdentity::Native;
+
+        let same_volume = matches!(
+            (self.file.file_identity(), directory.file_identity()),
+            (Ok(Some(Native { volume: file, .. })), Ok(Some(Native { volume: dir, .. }))) if file == dir
+        );
+        if !same_volume {
+            return self.sync(Durability::Durable);
+        }
+        self.write_buffer()?;
+        self.file.sync_before_rename().map_err(FsError::into_io)
+    }
+
     #[must_use]
     pub fn new(file: Box<dyn File>) -> Self {
         Self {

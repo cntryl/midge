@@ -21,6 +21,12 @@ pub enum StagingSyncEvent {
 
 pub type StagingSyncObserver<'a> = &'a dyn Fn(StagingSyncEvent);
 
+#[derive(Clone, Copy, Default)]
+struct StagedSync<'a> {
+    observer: Option<StagingSyncObserver<'a>>,
+    order_before_rename: bool,
+}
+
 fn observe_sync(observer: Option<StagingSyncObserver<'_>>, event: StagingSyncEvent) {
     if let Some(observer) = observer {
         observer(event);
@@ -162,7 +168,7 @@ where
         data,
         before_rename,
         |message, _| map_error(message),
-        None,
+        StagedSync::default(),
     )
 }
 
@@ -192,6 +198,65 @@ pub fn stage_bytes_typed_observed<F>(
 where
     F: FnOnce() -> crate::common::MidgeResult<()>,
 {
+    stage_bytes_typed_with_sync(
+        fs,
+        temp_path,
+        target_path,
+        data,
+        before_rename,
+        StagedSync {
+            observer,
+            ..StagedSync::default()
+        },
+    )
+}
+
+/// Stage a replacement in the target's directory. Order the staged writes
+/// before the rename, then durably sync the directory before returning success.
+///
+/// # Errors
+/// Returns an error if the data cannot be staged, ordered, published, or synced.
+pub fn stage_bytes_typed_ordered<F>(
+    fs: &Arc<dyn Fs>,
+    temp_path: &FsPath,
+    target_path: &FsPath,
+    data: &[u8],
+    before_rename: F,
+    observer: Option<StagingSyncObserver<'_>>,
+) -> crate::common::MidgeResult<()>
+where
+    F: FnOnce() -> crate::common::MidgeResult<()>,
+{
+    if std::path::Path::new(&temp_path.0).parent() != std::path::Path::new(&target_path.0).parent()
+    {
+        return Err(crate::common::MidgeError::InvalidArgument(
+            "ordered staging requires the same parent directory".into(),
+        ));
+    }
+    stage_bytes_typed_with_sync(
+        fs,
+        temp_path,
+        target_path,
+        data,
+        before_rename,
+        StagedSync {
+            observer,
+            order_before_rename: true,
+        },
+    )
+}
+
+fn stage_bytes_typed_with_sync<F>(
+    fs: &Arc<dyn Fs>,
+    temp_path: &FsPath,
+    target_path: &FsPath,
+    data: &[u8],
+    before_rename: F,
+    sync: StagedSync<'_>,
+) -> crate::common::MidgeResult<()>
+where
+    F: FnOnce() -> crate::common::MidgeResult<()>,
+{
     stage_bytes_classified(
         fs,
         temp_path,
@@ -199,7 +264,7 @@ where
         data,
         before_rename,
         |message, cause| classified_error(cause, message),
-        observer,
+        sync,
     )
 }
 
@@ -227,7 +292,7 @@ fn stage_bytes_classified<E, F, M>(
     data: &[u8],
     before_rename: F,
     map_error: M,
-    observer: Option<StagingSyncObserver<'_>>,
+    sync: StagedSync<'_>,
 ) -> Result<(), E>
 where
     F: FnOnce() -> Result<(), E>,
@@ -258,14 +323,19 @@ where
                     Some(&error),
                 )
             })?;
-        observe_sync(observer, StagingSyncEvent::FileAttempt);
-        file.sync(Durability::Durable).map_err(|error| {
+        observe_sync(sync.observer, StagingSyncEvent::FileAttempt);
+        let barrier = if sync.order_before_rename {
+            file.sync_before_rename()
+        } else {
+            file.sync(Durability::Durable)
+        };
+        barrier.map_err(|error| {
             map_error(
                 format!("failed to sync staging file {temp_path:?}: {error:?}"),
                 Some(&error),
             )
         })?;
-        observe_sync(observer, StagingSyncEvent::FileComplete);
+        observe_sync(sync.observer, StagingSyncEvent::FileComplete);
         drop(file);
 
         crate::failpoints::fail_point!("midge::io::staging::before_rename", |_| Err(map_error(
@@ -290,7 +360,7 @@ where
                 || FsPath::new("."),
                 |parent| FsPath::new(parent.to_string_lossy()),
             );
-        observe_sync(observer, StagingSyncEvent::DirectoryAttempt);
+        observe_sync(sync.observer, StagingSyncEvent::DirectoryAttempt);
         crate::failpoints::fail_point!("midge::io::staging::before_directory_sync", |_| Err(
             map_error("staged rename lost its directory sync".to_string(), None)
         ));
@@ -301,7 +371,7 @@ where
                     Some(&error),
                 )
             })?;
-        observe_sync(observer, StagingSyncEvent::DirectoryComplete);
+        observe_sync(sync.observer, StagingSyncEvent::DirectoryComplete);
 
         Ok(())
     })();
@@ -348,6 +418,12 @@ mod tests {
         fn sync(&mut self, durability: Durability) -> FsResult<()> {
             self.inner.sync(durability)?;
             self.events.lock().push("file sync".to_string());
+            Ok(())
+        }
+
+        fn sync_before_rename(&mut self) -> FsResult<()> {
+            self.inner.sync_before_rename()?;
+            self.events.lock().push("file ordering".to_string());
             Ok(())
         }
     }
@@ -455,6 +531,34 @@ mod tests {
             ["write", "file sync", "rename", "directory sync metadata"]
         );
         Ok(())
+    }
+
+    #[test]
+    fn should_order_the_staged_file_before_rename_and_wait_for_the_directory_sync() {
+        // Arrange
+        let fs = Arc::new(RecordingFs::new(false));
+        let events = Arc::clone(&fs.events);
+        let fs: Arc<dyn Fs> = fs;
+        let target = FsPath::new("ROOT");
+
+        // Act
+        stage_bytes_typed_ordered(
+            &fs,
+            &FsPath::new("ROOT.tmp"),
+            &target,
+            b"selection",
+            || Ok(()),
+            None,
+        )
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            *events.lock(),
+            ["write", "file ordering", "rename", "directory sync ."]
+        );
+        let file = fs.open_read(&target).unwrap();
+        assert_eq!(file.read_at(0, 9).unwrap().as_ref(), b"selection");
     }
 
     #[test]

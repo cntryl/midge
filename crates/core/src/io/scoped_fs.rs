@@ -237,6 +237,12 @@ impl File for ScopedFile<'_> {
             self.inner.sync(durability)
         })
     }
+
+    fn sync_before_rename(&mut self) -> FsResult<()> {
+        checked(&self.scope, "filesystem sync before rename", || {
+            self.inner.sync_before_rename()
+        })
+    }
 }
 
 #[cfg(test)]
