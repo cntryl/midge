@@ -74,10 +74,10 @@ fn rows(count: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
 #[test]
 fn should_not_allocate_per_row_when_staging_a_write_only_transaction() {
     // Arrange
+    const ROWS: u32 = 128;
     let _alone = ONE_TEST_AT_A_TIME
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    const ROWS: u32 = 128;
     let engine = Engine::open(OpenOptions::in_memory().build().expect("options")).expect("engine");
     let cf = engine.get_column_family("default").expect("default family");
     let mut transaction = engine

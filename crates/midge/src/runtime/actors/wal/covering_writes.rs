@@ -6,10 +6,18 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-#[derive(Default)]
 pub(super) struct CoveringWrites<K, V> {
     points: BTreeMap<u32, BTreeMap<K, (u64, V)>>,
     ranges: Vec<RangeDelete<K>>,
+}
+
+impl<K, V> Default for CoveringWrites<K, V> {
+    fn default() -> Self {
+        Self {
+            points: BTreeMap::new(),
+            ranges: Vec::new(),
+        }
+    }
 }
 
 struct RangeDelete<K> {

@@ -8,10 +8,14 @@ use super::covering_writes::{CoveringWrites, Latest};
 use super::{PreparedTransactionAppend, TransactionApplyOp};
 use bytes::Bytes;
 
+enum StagedPoint {
+    Put { expiration: Option<u64> },
+    Delete,
+}
+
 #[derive(Default)]
 pub(crate) struct StagedWriteOverlay {
-    /// A point's value is its expiry, or `None` for a delete.
-    writes: CoveringWrites<Bytes, Option<Option<u64>>>,
+    writes: CoveringWrites<Bytes, StagedPoint>,
     /// How many of the group's prepared units are in `mutations`.
     recorded: usize,
 }
@@ -36,14 +40,21 @@ impl StagedWriteOverlay {
                     sequence,
                     expiration,
                     ..
-                } => self
-                    .writes
-                    .point(*cf_id, key.clone(), *sequence, Some(*expiration)),
+                } => self.writes.point(
+                    *cf_id,
+                    key.clone(),
+                    *sequence,
+                    StagedPoint::Put {
+                        expiration: *expiration,
+                    },
+                ),
                 TransactionApplyOp::Delete {
                     cf_id,
                     key,
                     sequence,
-                } => self.writes.point(*cf_id, key.clone(), *sequence, None),
+                } => self
+                    .writes
+                    .point(*cf_id, key.clone(), *sequence, StagedPoint::Delete),
                 TransactionApplyOp::DeleteRange {
                     cf_id,
                     start_key,
@@ -72,10 +83,14 @@ impl StagedWriteOverlay {
     pub(super) fn key_exists(&self, cf_id: u32, key: &[u8], read_time_millis: u64) -> Option<bool> {
         Some(match self.writes.latest(cf_id, key)? {
             Latest::Point {
-                value: Some(expiration),
+                value: StagedPoint::Put { expiration },
                 ..
             } => !cntryl_midge_core::common::time::is_expired_at(*expiration, read_time_millis),
-            Latest::Point { value: None, .. } | Latest::Range { .. } => false,
+            Latest::Point {
+                value: StagedPoint::Delete,
+                ..
+            }
+            | Latest::Range { .. } => false,
         })
     }
 }
