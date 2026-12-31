@@ -87,7 +87,10 @@ struct UnappliedOutcome {
 }
 
 struct TxnWalBatch {
+    /// Moved to the writer thread by a sequenced submission.
     unit: Option<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
+    /// The unit has a WAL record, whether or not it is still held here.
+    logged: bool,
     total_wal_bytes: usize,
     pending_wal_records: usize,
 }

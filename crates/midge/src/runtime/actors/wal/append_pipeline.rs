@@ -22,7 +22,7 @@ impl WalActor {
     pub(crate) fn begin_cloud_group_append(
         &mut self,
         state: &mut RuntimeState,
-        prepared: &[PreparedTransactionAppend],
+        prepared: &mut [PreparedTransactionAppend],
         ticket: &WalAppendTicket,
     ) -> MidgeResult<PendingStrictAppend> {
         if prepared.is_empty()
@@ -58,7 +58,7 @@ impl WalActor {
     pub(super) fn append_journal_group(
         &mut self,
         state: &mut RuntimeState,
-        prepared: &[PreparedTransactionAppend],
+        prepared: &mut [PreparedTransactionAppend],
         root: Option<cntryl_midge_durability::lease::WriterEffectGroup>,
         prevalidated: bool,
     ) -> MidgeResult<Option<cntryl_midge_durability::lease::WriterEffectGroup>> {
@@ -94,7 +94,7 @@ impl WalActor {
     pub(super) fn begin_sequenced_group_append(
         &mut self,
         state: &mut RuntimeState,
-        prepared: &[PreparedTransactionAppend],
+        prepared: &mut [PreparedTransactionAppend],
         operation_id: u64,
         root: Option<cntryl_midge_durability::lease::WriterEffectGroup>,
         authority_prevalidated: bool,
@@ -103,10 +103,13 @@ impl WalActor {
         Self::prepared_append_failpoints(prepared)?;
         #[cfg(not(feature = "failpoints"))]
         Self::prepared_append_failpoints(prepared);
-        let units = prepared
-            .iter()
-            .filter_map(|unit| unit.wal_batch.unit.clone())
-            .collect::<Vec<_>>();
+        // The writer thread takes the units; nothing here reads them again.
+        let mut units = Vec::with_capacity(prepared.len());
+        units.extend(
+            prepared
+                .iter_mut()
+                .filter_map(|unit| unit.wal_batch.unit.take()),
+        );
         let total_wal_bytes = prepared
             .iter()
             .map(|unit| unit.wal_batch.total_wal_bytes)

@@ -258,7 +258,7 @@ impl WalActor {
     pub(crate) fn append_prepared_transaction_group(
         &mut self,
         state: &mut RuntimeState,
-        prepared_transactions: Vec<PreparedTransactionAppend>,
+        mut prepared_transactions: Vec<PreparedTransactionAppend>,
     ) -> MidgeResult<PreparedGroupOutcome> {
         if prepared_transactions.is_empty() {
             return Ok(PreparedGroupOutcome {
@@ -272,7 +272,7 @@ impl WalActor {
         let strict_group = prepared_transactions
             .iter()
             .all(|prepared| matches!(prepared.effective_durability, DurabilityPolicy::Strict));
-        self.append_prepared_group_wal(state, &prepared_transactions, strict_group)?;
+        self.append_prepared_group_wal(state, &mut prepared_transactions, strict_group)?;
         Ok(self.apply_prepared_group(state, prepared_transactions, strict_group))
     }
 
@@ -382,7 +382,7 @@ impl WalActor {
     fn append_prepared_group_wal(
         &mut self,
         state: &mut RuntimeState,
-        prepared: &[PreparedTransactionAppend],
+        prepared: &mut [PreparedTransactionAppend],
         strict: bool,
     ) -> MidgeResult<()> {
         // The selected journal owns its frame reservation until the worker
@@ -409,14 +409,13 @@ impl WalActor {
             None
         };
         let prevalidated = group.is_some() || self.validate_writer_admission(state)?;
-        let group = if state.wal.selected.is_some()
-            && prepared.iter().any(|unit| unit.wal_batch.unit.is_some())
-        {
-            self.append_journal_group(state, prepared, group, prevalidated)?
-        } else {
-            self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
-            group
-        };
+        let group =
+            if state.wal.selected.is_some() && prepared.iter().any(|unit| unit.wal_batch.logged) {
+                self.append_journal_group(state, prepared, group, prevalidated)?
+            } else {
+                self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
+                group
+            };
         if strict {
             let last_sequence = prepared
                 .last()
@@ -471,9 +470,7 @@ impl WalActor {
         unapplied: &[&PreparedTransactionAppend],
         error: MidgeError,
     ) -> MidgeError {
-        let logged = unapplied
-            .iter()
-            .any(|prepared| prepared.wal_batch.unit.is_some());
+        let logged = unapplied.iter().any(|prepared| prepared.wal_batch.logged);
         cntryl_midge_core::common::error::classify_commit_error(error, !logged)
     }
 
@@ -483,9 +480,7 @@ impl WalActor {
         unapplied: &[&PreparedTransactionAppend],
         error: MidgeError,
     ) -> MidgeError {
-        let logged = unapplied
-            .iter()
-            .any(|prepared| prepared.wal_batch.unit.is_some());
+        let logged = unapplied.iter().any(|prepared| prepared.wal_batch.logged);
         let plans = unapplied
             .iter()
             .map(|prepared| &prepared.sequence_plan)
@@ -540,6 +535,18 @@ impl WalActor {
                 )
             })?;
             Self::ensure_no_assertion_conflicts(state, &mut snapshots, assertions, start_sequence)?;
+        }
+
+        if !ops.iter().any(|op| {
+            matches!(
+                op,
+                crate::runtime::TransactionOp::Put {
+                    insert_only: true,
+                    ..
+                }
+            )
+        }) {
+            return Ok(());
         }
 
         let mut intents = Vec::with_capacity(ops.len());
@@ -768,6 +775,7 @@ impl WalActor {
         Ok((
             apply_ops,
             TxnWalBatch {
+                logged: unit.is_some(),
                 unit,
                 total_wal_bytes,
                 pending_wal_records,

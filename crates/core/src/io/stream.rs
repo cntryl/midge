@@ -189,14 +189,19 @@ impl FileWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let bytes = Bytes::from(std::mem::replace(
-            &mut self.buffer,
-            Vec::with_capacity(CHUNK_BYTES),
-        ));
+        let bytes = Bytes::from(std::mem::take(&mut self.buffer));
         let len = bytes.len() as u64;
-        self.file
-            .write_at(self.position, bytes)
-            .map_err(FsError::into_io)?;
+        let written = self.file.write_at(self.position, bytes.clone());
+        // Take the allocation back unless the file kept the bytes.
+        self.buffer = bytes.try_into_mut().map_or_else(
+            |_| Vec::with_capacity(CHUNK_BYTES),
+            |reclaimed| {
+                let mut buffer = Vec::from(reclaimed);
+                buffer.clear();
+                buffer
+            },
+        );
+        written.map_err(FsError::into_io)?;
         self.position += len;
         Ok(())
     }

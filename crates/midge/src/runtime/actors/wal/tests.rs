@@ -865,7 +865,7 @@ fn submit_selected_group(
     let expected = prepared.sequence_plan.commit_seq;
     let ticket = WalSyncTicket::for_test(generation);
     let PendingStrictIo::Append(append) =
-        actor.begin_strict_group_submission(state, &[prepared], &ticket)?
+        actor.begin_strict_group_submission(state, &mut [prepared], &ticket)?
     else {
         panic!("expected a sequenced append");
     };

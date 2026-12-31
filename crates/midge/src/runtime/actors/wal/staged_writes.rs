@@ -10,6 +10,8 @@ use bytes::Bytes;
 #[derive(Default)]
 pub(crate) struct StagedWriteOverlay {
     mutations: Vec<StagedMutation>,
+    /// How many of the group's prepared units are in `mutations`.
+    recorded: usize,
 }
 
 enum StagedMutation {
@@ -29,8 +31,14 @@ enum StagedMutation {
 }
 
 impl StagedWriteOverlay {
-    pub(crate) fn record(&mut self, prepared: &PreparedTransactionAppend) {
-        self.record_ops(&prepared.apply_ops);
+    /// Take in the earlier members of a group, before the next one validates
+    /// against them. A member that checks nothing needs none of this, so a
+    /// group of blind writes never builds it.
+    pub(crate) fn cover(&mut self, earlier: &[PreparedTransactionAppend]) {
+        for prepared in &earlier[self.recorded..] {
+            self.record_ops(&prepared.apply_ops);
+        }
+        self.recorded = earlier.len();
     }
 
     fn record_ops(&mut self, apply_ops: &[TransactionApplyOp]) {
