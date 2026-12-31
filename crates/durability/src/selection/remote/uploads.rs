@@ -95,7 +95,8 @@ impl UploadPlan {
         mode: Stage,
     ) -> MidgeResult<(StagedWal, ResourceReservation)> {
         let bytes = usize::try_from(prefix.end).map_err(|_| invalid("cached WAL extent"))?;
-        let resident = memory.reserve(bytes.saturating_mul(3), "cached WAL upload")?;
+        let resident =
+            memory.reserve_with_capacity_check(bytes.saturating_mul(3), "cached WAL upload")?;
         let path = local::segment_path(prefix.segment);
         let file = fs
             .open_read(&path)

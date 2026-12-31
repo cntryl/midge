@@ -762,6 +762,52 @@ fn settle_cloud_seal(event_loop: &mut EventLoop) {
 }
 
 #[test]
+fn should_publish_the_accepted_cloud_cut_when_upload_memory_returns() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut runtime, sequence) = cloud_loop_with_one_commit()?;
+    let segment = runtime.state.wal.open_segment();
+    let pool = runtime.state.memory.as_ref().unwrap().root.clone();
+    let held = HeldSync::at("midge::cloud::before_wal_upload");
+    let _response = runtime.routing.router.register(97_893, "seal");
+    start_cloud_seal(&mut runtime, 97_893, sequence, Duration::from_secs(30))?;
+    held.reached.recv_timeout(RECEIPT_WATCHDOG).unwrap();
+    settle_cloud_seal(&mut runtime);
+    let pressure = pool.reserve(pool.limit() - pool.used(), "occupied upload memory")?;
+
+    // Act
+    held.release.send(()).unwrap();
+    let deadline = Instant::now() + RECEIPT_WATCHDOG;
+    while !runtime.state.wal.cloud_owner().unwrap().retrying_upload()
+        && !runtime.pipeline.wal_transition.is_fenced()
+    {
+        runtime.progress_selected_publication();
+        assert!(Instant::now() < deadline, "upload never reached admission");
+        std::thread::yield_now();
+    }
+    let pending = runtime.state.wal.frontiers.cloud_durable();
+    drop(pressure);
+    while runtime.pipeline.selected_publication.is_some() {
+        runtime.progress_selected_publication();
+        assert!(Instant::now() < deadline, "upload failed to resume");
+        std::thread::yield_now();
+    }
+
+    // Assert
+    assert!(pending < sequence);
+    assert!(!runtime.pipeline.wal_transition.is_fenced());
+    assert_eq!(runtime.state.wal.open_segment(), segment + 1);
+    assert_eq!(runtime.state.wal.frontiers.cloud_durable(), sequence);
+    let accepted = runtime.routing.router.register(97_894, "ApplyTransaction");
+    runtime.process_one(cloud_write(97_894, b"next"), &crossbeam::channel::never());
+    let next = applied_cut(&mut runtime, &accepted);
+    assert!(next > sequence);
+    runtime.seal_current_cloud_segment()?;
+    assert_eq!(runtime.state.wal.frontiers.cloud_durable(), next);
+    Ok(())
+}
+
+#[test]
 fn should_clear_memory_pressure_when_a_cloud_flush_receipt_precedes_the_probe() -> MidgeResult<()> {
     use crate::runtime::write_admission::PRESSURE_MEMORY;
 

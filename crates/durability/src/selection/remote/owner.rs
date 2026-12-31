@@ -637,7 +637,15 @@ impl Coordinator {
                 retryable_upload = matches!(
                     staged,
                     Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
-                );
+                ) || staged.as_ref().is_err_and(|error| {
+                    // Back off only for a staging refusal that can fit when
+                    // other work releases memory. Bound this separately from
+                    // provider recovery so permanent pressure still surfaces.
+                    matches!(error, MidgeError::ResourceLimit(_))
+                        && !ResourceBudget::is_capacity_refusal(error)
+                        && pending.failures
+                            < cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries
+                });
                 staged
             });
         // An unresolved control change fences the writer. Otherwise nothing
