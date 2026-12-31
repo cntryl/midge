@@ -10,18 +10,24 @@ use std::time::Duration;
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_complete_appends_and_barriers_while_a_flush_checks_wal_coverage() {
-    assert_flush_crosses_wal_check(3);
+fn should_allow_wal_progress_when_flush_coverage_is_paused() {
+    assert_flush_crosses_wal_check(3, false);
 }
 
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_refuse_a_flush_when_a_later_append_overlaps_its_captured_cut() {
-    assert_flush_crosses_wal_check(6);
+    assert_flush_crosses_wal_check(6, false);
 }
 
 #[cfg(feature = "failpoints")]
-fn assert_flush_crosses_wal_check(through: u64) {
+#[test]
+fn should_publish_a_flush_when_the_optional_wal_index_cannot_fit() {
+    assert_flush_crosses_wal_check(3, true);
+}
+
+#[cfg(feature = "failpoints")]
+fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
     const CHECK: &str = "midge::selection::before_flush_wal_check";
     const WATCHDOG: Duration = Duration::from_secs(5);
 
@@ -42,7 +48,18 @@ fn assert_flush_crosses_wal_check(through: u64) {
     let table = factory.flush(&source, through, &memory).unwrap().id();
     let (entered, checking) = crossbeam::channel::bounded(1);
     let (release, resume) = crossbeam::channel::bounded(1);
+    let (hold, charge) = crossbeam::channel::bounded(1);
+    let flush_budget = ResourceBudget::new(memory.limit());
+    let checked_budget = flush_budget.clone();
     fail::cfg_callback(CHECK, move || {
+        if constrain_index {
+            hold.send(
+                checked_budget
+                    .reserve(checked_budget.limit() - 128, "flush index test pressure")
+                    .unwrap(),
+            )
+            .unwrap();
+        }
         entered.send(()).unwrap();
         resume.recv_timeout(WATCHDOG).unwrap();
     })
@@ -53,7 +70,7 @@ fn assert_flush_crosses_wal_check(through: u64) {
     let (appended, synced, selected) = std::thread::scope(|threads| {
         let prepare = threads.spawn(|| {
             gate.run(|| {
-                handle.publish(
+                handle.publish_with_flush_budget(
                     original.root(),
                     [10; 16],
                     CatalogEdit::PrepareFlush {
@@ -62,10 +79,12 @@ fn assert_flush_crosses_wal_check(through: u64) {
                         through,
                     },
                     TIMEOUT,
+                    &flush_budget,
                 )
             })
         });
         checking.recv_timeout(WATCHDOG).unwrap();
+        let pressure = constrain_index.then(|| charge.recv_timeout(WATCHDOG).unwrap());
         let (append_done, append) = crossbeam::channel::bounded(1);
         let (sync_done, sync) = crossbeam::channel::bounded(1);
         let writer = &writer;
@@ -82,7 +101,9 @@ fn assert_flush_crosses_wal_check(through: u64) {
         let appended = append.recv_timeout(Duration::from_secs(1)).is_ok();
         let synced = appended && sync.recv_timeout(Duration::from_secs(1)).is_ok();
         release.send(()).unwrap();
-        (appended, synced, prepare.join().unwrap())
+        let selected = prepare.join().unwrap();
+        drop(pressure);
+        (appended, synced, selected)
     });
     fail::remove(CHECK);
 
