@@ -194,8 +194,8 @@ fn should_offer_the_live_backup_cut_after_closing_the_private_wal() -> MidgeResu
 }
 
 #[test]
-fn should_restore_a_predecessor_backup_when_the_new_owner_retires_inherited_wal() -> MidgeResult<()>
-{
+fn should_refuse_a_predecessor_backup_when_the_new_owner_has_deleted_its_inherited_wal(
+) -> MidgeResult<()> {
     use crate::selection::remote::CloudFlush;
     use cntryl_midge_core::codec::CompressionPolicy;
 
@@ -240,22 +240,22 @@ fn should_restore_a_predecessor_backup_when_the_new_owner_retires_inherited_wal(
         &memory,
         &deadline,
     )?;
+    successor.reclaim_before_close(&deadline);
     drop(worker);
     successor.release(&deadline)?;
     let selected = store.read(&deadline)?;
     assert!(selected.wal.is_none());
     assert_eq!(selected.anchor_sequence, cut.through());
 
-    // Assert: copying after retirement must still read and restore the
-    // original WAL, manifest and intent objects without consulting the SST.
-    let archive = control(&SimulatedObjectStore::versioned(Schedule::Eager), &clock);
+    // Assert: the old cut fails closed and publishes no backup.
+    assert!(!cloud.keys().iter().any(|key| key.starts_with("db/wal/0")));
+    let archive_objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let archive = control(&archive_objects, &clock);
     let target = control(&SimulatedObjectStore::versioned(Schedule::Eager), &clock);
-    let archived = cut.copy_to(&archive, [10; 16], &deadline)?;
-    assert!(archived.wal.is_some());
-    archive.restore(&target, [11; 16], &memory, &deadline)?;
-    let restored = target.recover_memtables(None, &deadline, &memory)?;
-    assert!(restored.memtables[&0].contains_key_sequence(b"key", 2));
-    assert_eq!(restored.through, 3);
+    assert!(cut.copy_to(&archive, [10; 16], &deadline).is_err());
+    assert!(archive
+        .restore(&target, [11; 16], &memory, &deadline)
+        .is_err());
     Ok(())
 }
 

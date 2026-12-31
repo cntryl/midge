@@ -1,6 +1,9 @@
 //! Superseded selection metadata must not accumulate with every commit.
 
-use cntryl_midge::{Engine, MemoryBudget, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge::__internal::simulation::SimulatedClock;
+use cntryl_midge::{
+    Engine, MemoryBudget, MidgeError, MidgeResult, OpenOptions, TransactionMode, WriteOptions,
+};
 use cntryl_midge_storage::object_store::{Schedule, SimulatedObjectStore};
 use std::time::{Duration, Instant};
 
@@ -290,9 +293,13 @@ fn should_remove_superseded_cloud_metadata_when_strict_commits_run_without_a_flu
     engine.shutdown(TIMEOUT)
 }
 
-/// The history pages in a directory-backed simulated bucket.
+/// Objects of one kind in a directory-backed simulated bucket, by a part of
+/// their path. The bucket lives under the engine's own directory.
 #[cfg(feature = "failpoints")]
-fn history_pages(directory: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+fn objects_under(
+    directory: &std::path::Path,
+    part: &str,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
     let mut found = std::collections::BTreeSet::new();
     let mut pending = vec![directory.to_owned()];
     while let Some(next) = pending.pop() {
@@ -301,7 +308,7 @@ fn history_pages(directory: &std::path::Path) -> std::collections::BTreeSet<std:
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if entry.file_name().to_string_lossy().contains("HISTORY-") {
+            } else if path.to_string_lossy().contains(part) {
                 found.insert(path);
             }
         }
@@ -341,11 +348,11 @@ fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> Mid
         let backup = scope.spawn(|| engine.backup_to(&artifact, TIMEOUT));
         let resume = resume;
         pause.recv_timeout(TIMEOUT).expect("copy started");
-        let captured = history_pages(&source);
+        let captured = objects_under(&source, "HISTORY-");
         for key in 10..50 {
             put(&engine, key, WriteOptions::cloud_strict())?;
         }
-        let swept = settles(|| !captured.is_subset(&history_pages(&source)));
+        let swept = settles(|| !captured.is_subset(&objects_under(&source, "HISTORY-")));
         assert!(swept, "no sweep while the copy was paused");
         drop(resume);
         backup.join().expect("backup thread")
@@ -363,4 +370,122 @@ fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> Mid
     assert_rows(&reopened, 10)?;
     reopened.shutdown(TIMEOUT)?;
     engine.shutdown(TIMEOUT)
+}
+
+const LEASE: Duration = Duration::from_mins(10);
+
+/// Writers share one lease clock, so a test can expire a grant at once.
+fn leased(cache: &std::path::Path, clock: &SimulatedClock) -> cntryl_midge::OpenOptionsBuilder {
+    OpenOptions::cloud_simulated(cache, "bucket", "db")
+        .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
+        .lease_ttl(LEASE)
+        .lease_clock_skew_tolerance(Duration::from_millis(100))
+        .background_compaction(false)
+}
+
+fn open_writer(
+    cache: &std::path::Path,
+    objects: &SimulatedObjectStore,
+    clock: &SimulatedClock,
+) -> MidgeResult<Engine> {
+    Engine::open(
+        leased(cache, clock)
+            .object_store_for_testing(std::sync::Arc::new(objects.clone()))
+            .build()?,
+    )
+}
+
+fn flush_default(engine: &Engine) -> MidgeResult<()> {
+    let family = engine.get_column_family("default").expect("default family");
+    engine.flush_cf(&family)
+}
+
+fn keys_under(objects: &SimulatedObjectStore, part: &str) -> Vec<String> {
+    objects
+        .keys()
+        .into_iter()
+        .filter(|name| name.contains(part))
+        .collect()
+}
+
+/// A writer that stops without releasing its grant, after `commits` commits.
+fn crash_after(
+    cache: &std::path::Path,
+    objects: &SimulatedObjectStore,
+    clock: &SimulatedClock,
+    commits: u32,
+) -> MidgeResult<()> {
+    let process = objects.process();
+    let mut engine = open_writer(cache, &process, clock)?;
+    for key in 0..commits {
+        put(&engine, key, WriteOptions::cloud_strict())?;
+    }
+    process.process_crash();
+    let _ = engine.shutdown(Duration::from_millis(200));
+    clock.advance(LEASE * 2);
+    Ok(())
+}
+
+#[test]
+fn should_delete_a_crashed_writers_wal_segments_when_the_successor_flushes_them() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    crash_after(&directory.path().join("first"), &objects, &clock, 5)?;
+    let inherited = keys_under(&objects, "wal/0");
+    assert!(inherited.len() >= 5, "{inherited:#?}");
+
+    // Act
+    let mut engine = open_writer(&directory.path().join("second"), &objects.process(), &clock)?;
+    for key in 5..8 {
+        put(&engine, key, WriteOptions::cloud_strict())?;
+        flush_default(&engine)?;
+    }
+    let deleted = settles(|| {
+        let live = objects.keys();
+        inherited.iter().all(|name| !live.contains(name))
+    });
+
+    // Assert
+    assert!(deleted, "{:#?}", keys_under(&objects, "wal/0"));
+    assert_rows(&engine, 8)?;
+    engine.shutdown(TIMEOUT)?;
+    let mut reopened = open_writer(&directory.path().join("third"), &objects.process(), &clock)?;
+    assert_rows(&reopened, 8)?;
+    reopened.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_fence_a_replaced_writers_reads_when_the_successor_deletes_its_wal() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut first = open_writer(&directory.path().join("first"), &objects.process(), &clock)?;
+    for key in 0..5 {
+        put(&first, key, WriteOptions::cloud_strict())?;
+    }
+    let inherited = keys_under(&objects, "wal/0");
+    clock.advance(LEASE * 2);
+
+    // Act
+    let mut second = open_writer(&directory.path().join("second"), &objects.process(), &clock)?;
+    put(&second, 5, WriteOptions::cloud_strict())?;
+    flush_default(&second)?;
+    let deleted = settles(|| {
+        let live = objects.keys();
+        inherited.iter().all(|name| !live.contains(name))
+    });
+
+    // Assert
+    assert!(deleted, "{:#?}", keys_under(&objects, "wal/0"));
+    let family = first.get_column_family("default").expect("default family");
+    let read = first
+        .begin_tx(family.id(), TransactionMode::ReadOnly)
+        .and_then(|tx| tx.get(&0_u32.to_be_bytes()));
+    assert!(matches!(read, Err(MidgeError::Fenced(_))), "{read:?}");
+    let _ = first.shutdown(Duration::from_millis(200));
+    second.shutdown(TIMEOUT)
 }

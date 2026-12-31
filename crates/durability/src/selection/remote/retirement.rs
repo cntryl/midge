@@ -325,19 +325,18 @@ impl Writer {
                 None => super::history::retire(&io, candidate, catalog, &mut prepare),
             }
         })?;
+        // This includes segments from a predecessor. Its readers are fenced,
+        // and fail on a missing object.
         let mut batch = Vec::new();
         for (prefix, metadata) in covered {
-            // A predecessor may still have readers for its own segments.
-            if prefix.segment > self.segment_floor {
-                if let Some(proof) = self.retirement.prepare(
-                    self.selected.generation,
-                    Tier::Wal,
-                    super::history::key(prefix),
-                    metadata,
-                    prefix.digest,
-                )? {
-                    batch.push(proof);
-                }
+            if let Some(proof) = self.retirement.prepare(
+                self.selected.generation,
+                Tier::Wal,
+                super::history::key(prefix),
+                metadata,
+                prefix.digest,
+            )? {
+                batch.push(proof);
             }
         }
         Ok(pages.map(|pages| WalBatch {
