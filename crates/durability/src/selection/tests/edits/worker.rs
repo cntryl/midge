@@ -808,6 +808,42 @@ fn should_refuse_a_catalog_edit_after_another_writer_takes_the_lease() {
 }
 
 #[test]
+fn should_rotate_a_selected_wal_prefix_without_syncing_it_again() {
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(4 * 1024 * 1024);
+    let (writer, _) = journal(&device).into_writer_with_catalog(memory).unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let selected = writer.selected_prefix().unwrap();
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(selected.segment_id).0,
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let rotated = writer.rotate_selected(selected, TIMEOUT).unwrap();
+    drop(writer);
+    device.power_loss_with(|_| 0);
+    let mut rows = Vec::new();
+    let root = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record.seq);
+        Ok(())
+    })
+    .unwrap();
+
+    // Assert
+    assert!(!device.fired(fault));
+    let successor = rotated.unwrap();
+    assert_eq!(successor.through, selected.through);
+    assert_eq!(root.active.unwrap().segment, successor.segment_id);
+    assert_eq!(rows, [2]);
+}
+
+#[test]
 fn should_name_the_blocking_family_when_the_sealed_history_fills() {
     // Arrange: family 0 pins the first segment. Family 1 has nothing to flush.
     let device = CrashDevice::new();

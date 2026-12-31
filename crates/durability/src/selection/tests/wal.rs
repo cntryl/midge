@@ -579,6 +579,40 @@ fn should_replay_once_when_the_entire_rotated_chain_is_intact() {
 }
 
 #[test]
+fn should_retain_the_selected_root_when_rotation_cannot_sync_an_appended_suffix() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    let selected = log.sync_group([7; 16]).unwrap().clone();
+    log.append(batch(4, 1), [Ok([row(5)])]).unwrap();
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: local::segment_path(selected.active.unwrap().segment).0,
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let rotated = log.rotate([8; 16]).map(drop);
+    drop(log);
+    device.power_loss_with(|_| 0);
+    let mut rows = Vec::new();
+    let recovered = local::replay(&device.fs(), DATABASE, |_, record| {
+        rows.push(record);
+        Ok(())
+    })
+    .unwrap();
+
+    // Assert
+    assert!(device.fired(fault));
+    assert!(rotated.is_err());
+    assert_eq!(recovered, selected);
+    assert_eq!(rows, [row(2)]);
+}
+
+#[test]
 fn should_recover_the_previous_selection_when_a_new_segment_cannot_be_synced() {
     // Arrange
     let device = CrashDevice::new();
