@@ -95,14 +95,15 @@ fn should_ignore_a_torn_unselected_root_when_reopening_after_publication() {
     let db_path = cloud_db_path(&opts);
     let engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
     let old = selected_cloud_root(&db_path);
-    put_default(&engine, b"committed", b"kept", WriteOptions::cloud_strict());
-    shutdown_test_engine(engine);
-    let selected = selected_cloud_root(&db_path);
-    assert!(selected.generation > old.generation);
     let superseded = db_path
         .join("cloud_store/roots")
         .join(hex::encode(old.identity().unwrap()));
     let mut bytes = fs::read(&superseded).expect("old root");
+    put_default(&engine, b"committed", b"kept", WriteOptions::cloud_strict());
+    shutdown_test_engine(engine);
+    let selected = selected_cloud_root(&db_path);
+    assert!(selected.generation > old.generation);
+    // A writer that stopped before deleting it could leave a torn copy.
     bytes.pop().unwrap();
     fs::write(&superseded, &bytes).unwrap();
     reset_dir(&db_path.join("cache"));
@@ -204,17 +205,17 @@ fn should_retire_remote_wal_when_a_cloud_table_covers_the_last_write() {
     let [pinned] = segments.as_slice() else {
         panic!("expected one strict WAL segment, found {segments:?}");
     };
-    let original = fs::read(pinned).expect("read predecessor WAL");
     let before = selected_cloud_root(&db_path);
     assert!(before.wal.is_some());
 
-    // Act. A new owner can retire the covered WAL from ROOT but cannot
-    // exclude readers holding the predecessor's selection.
+    // Act. The predecessor is fenced, so the new owner retires the covered
+    // WAL from ROOT and then deletes it.
     let mut engine = Engine::open(options.clone()).expect("take over cloud engine");
     let sequence = engine.cloud_durable_sequence().unwrap();
     let default_cf = default_cf(&engine);
     engine.flush_cf(&default_cf).expect("flush default cf");
     wait_for_retirement(&db_path, sequence);
+    wait_until_deleted(pinned);
     let after = selected_cloud_root(&db_path);
     assert!(after.epoch > before.epoch);
     assert_ne!(after.owner, before.owner);
@@ -226,10 +227,6 @@ fn should_retire_remote_wal_when_a_cloud_table_covers_the_last_write() {
     let reopened = Engine::open(options).expect("reopen cloud engine");
 
     // Assert
-    assert_eq!(
-        fs::read(pinned).expect("preserve predecessor WAL"),
-        original
-    );
     assert!(selected_cloud_root(&db_path).retired >= after.retired);
     assert_eq!(
         get_default(&reopened, b"strict-remote-key"),
@@ -671,6 +668,14 @@ fn wait_for_retirement(directory: &Path, sequence: u64) {
             Instant::now() < deadline,
             "no retirement through {sequence}: {root:?}"
         );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_until_deleted(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while path.exists() {
+        assert!(Instant::now() < deadline, "{path:?} was not deleted");
         thread::sleep(Duration::from_millis(25));
     }
 }
