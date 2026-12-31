@@ -57,7 +57,7 @@ pub(super) struct CacheAuthority {
     pub fs: Arc<dyn Fs>,
     pub worker: OnceLock<CacheHandle>,
     pub storage: OnceLock<cntryl_midge_storage::LocalStorageBudget>,
-    progress: Mutex<Progress>,
+    progress: Arc<Mutex<Progress>>,
 }
 
 /// Immutable private selection from one ordered worker barrier. This receipt
@@ -108,23 +108,27 @@ pub(super) struct Progress {
     preparing: Option<(u32, u64)>,
 }
 
-pub(super) struct FamilyPin<'a> {
-    progress: &'a Mutex<Progress>,
+pub(super) struct FamilyPin {
+    progress: Arc<Mutex<Progress>>,
+    active: bool,
 }
 
-impl FamilyPin<'_> {
-    pub fn commit(self) {
+impl FamilyPin {
+    pub fn commit(mut self) {
         let mut progress = self.progress.lock();
         if let Some((family, through)) = progress.preparing.take() {
             let limit = progress.floors.entry(family).or_default();
             *limit = (*limit).max(through);
         }
+        self.active = false;
     }
 }
 
-impl Drop for FamilyPin<'_> {
+impl Drop for FamilyPin {
     fn drop(&mut self) {
-        self.progress.lock().preparing = None;
+        if self.active {
+            self.progress.lock().preparing = None;
+        }
     }
 }
 
@@ -155,7 +159,7 @@ impl CacheAuthority {
             closed: Mutex::new(None),
             worker: OnceLock::new(),
             storage: OnceLock::new(),
-            progress: Mutex::default(),
+            progress: Arc::default(),
         })
     }
 
@@ -199,7 +203,7 @@ impl CacheAuthority {
         family: u32,
         through: u64,
         deadline: &OperationDeadline,
-    ) -> MidgeResult<FamilyPin<'_>> {
+    ) -> MidgeResult<FamilyPin> {
         self.check()?;
         let mut progress = self
             .progress
@@ -214,7 +218,8 @@ impl CacheAuthority {
         }
         progress.preparing = Some((family, through));
         Ok(FamilyPin {
-            progress: &self.progress,
+            progress: self.progress.clone(),
+            active: true,
         })
     }
 

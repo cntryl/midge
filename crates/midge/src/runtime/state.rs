@@ -67,6 +67,7 @@ pub(crate) enum ImmutableFlushPhase {
     Building,
     Publishing,
     RetryPending,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -90,6 +91,7 @@ pub(crate) struct ImmutableFlush {
     /// Commits in `memtable` that only this flush can make durable.
     unlogged: Arc<unlogged::UnloggedCommits>,
     pub phase: ImmutableFlushPhase,
+    pub permanent_error: Option<Arc<MidgeError>>,
     pub waiting_for_staging: Option<u64>,
     pub failures: u32,
     pub retry: crate::runtime::retry_schedule::RetrySchedule,

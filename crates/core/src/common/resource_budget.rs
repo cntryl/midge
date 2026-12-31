@@ -184,11 +184,17 @@ impl ResourceBudget {
             pool = parent;
         }
         if bytes > capacity {
-            return Err(MidgeError::ResourceLimit(format!(
-                "{resource} requires {bytes} bytes with effective capacity {capacity}{CAPACITY_MARKER}"
-            )));
+            return Err(Self::capacity_refusal(resource, bytes, capacity));
         }
         self.reserve(bytes, resource)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn capacity_refusal(resource: &str, bytes: usize, capacity: usize) -> MidgeError {
+        MidgeError::ResourceLimit(format!(
+            "{resource} requires {bytes} bytes with effective capacity {capacity}{CAPACITY_MARKER}"
+        ))
     }
 
     /// Carries the admission result across the worker boundary on this error

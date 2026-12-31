@@ -1,18 +1,24 @@
 //! Build and upload on the flush worker. Only the control worker can turn
 //! the verified generation into a selected table.
+use super::super::{cache::PrivateFlushRead, history::CheckedWal, ControlStore};
 use super::{
     tables::TableHandle, Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult,
     OperationDeadline, ResourceBudget, Writer,
 };
 use crate::selection::{
+    cache_authority::FamilyPin,
     invalid,
     local::TableFactory,
-    table::{FrozenFlush, TableId, VerifiedTable},
+    table::{
+        remote::flush_output_limit, FlushRows, FrozenFlush, PartitionedFlush, TableId,
+        VerifiedTable,
+    },
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::{codec::CompressionPolicy, common::DeadlineScope, io::FsPath};
 use cntryl_midge_storage::FlushStaging;
 use cntryl_midge_table::memtable::SkipListMemtable;
+use std::cell::{Cell, RefCell};
 
 pub struct CloudFlush {
     pub installed: Arc<CloudSelection>,
@@ -32,9 +38,32 @@ pub struct CloudFlushHandle {
     earlier: Vec<Arc<SkipListMemtable>>,
 }
 
-pub(super) struct Staged {
+struct Staged {
     installed: Arc<CloudSelection>,
     proofs: Vec<FrozenFlush<'static>>,
+    deadline: OperationDeadline,
+    charge: ResourceReservation,
+}
+
+pub(super) struct ReadRequest {
+    installed: Arc<CloudSelection>,
+    family: u32,
+    through: u64,
+    deadline: OperationDeadline,
+}
+
+pub(super) struct Read {
+    selected: Arc<CloudSelection>,
+    store: ControlStore,
+    private: Option<PrivateFlushRead>,
+    pin: FamilyPin,
+}
+
+pub(super) struct Checked {
+    read: Read,
+    wal: CheckedWal,
+    through: u64,
+    outputs: Vec<VerifiedTable>,
     deadline: OperationDeadline,
     _charge: ResourceReservation,
 }
@@ -45,17 +74,25 @@ pub(super) type Receipt = (Arc<CloudSelection>, TableId);
 /// Release their reservation only after confirming the path is gone.
 struct ScratchCharge<'a> {
     fs: &'a dyn Fs,
-    candidate: Option<TableId>,
-    reservation: Option<FlushStaging>,
+    candidate: Cell<Option<TableId>>,
+    reservation: RefCell<Option<FlushStaging>>,
 }
 
 impl Drop for ScratchCharge<'_> {
     fn drop(&mut self) {
-        let (Some(id), Some(reservation)) = (self.candidate, self.reservation.as_mut()) else {
-            return;
-        };
-        if !matches!(self.fs.exists(&FsPath::new(id.name())), Ok(false)) {
-            reservation.retain();
+        self.retain_candidate();
+    }
+}
+
+impl ScratchCharge<'_> {
+    fn retain_candidate(&self) {
+        if let (Some(id), Some(reservation)) = (
+            self.candidate.take(),
+            self.reservation.borrow_mut().as_mut(),
+        ) {
+            if !matches!(self.fs.exists(&FsPath::new(id.name())), Ok(false)) {
+                reservation.retain();
+            }
         }
     }
 }
@@ -87,6 +124,7 @@ impl CloudFlushHandle {
         self
     }
 
+    /// Minimum number of outputs. A frozen source may need several SSTs.
     #[must_use]
     pub fn output_count(&self) -> usize {
         self.earlier.len() + 1
@@ -130,13 +168,98 @@ impl CloudFlushHandle {
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
         }
+        let first = staged
+            .proofs
+            .first()
+            .ok_or_else(|| invalid("empty flush"))?;
+        let request = ReadRequest {
+            installed: staged.installed.clone(),
+            family: first.id().family,
+            through: first.through(),
+            deadline: *deadline,
+        };
+        let read = self.control.request(
+            deadline,
+            |reply| Command::ReadFlush(Box::new(request), reply),
+            || MidgeError::Timeout("cloud flush coverage cut unavailable".into()),
+        )?;
+        let checked = staged.check(read, memory)?;
+        if let Some(scope) = &self.scope {
+            scope.check("recovery checkpoint publication")?;
+        }
         let receipt = self
             .control
-            .submit(deadline, |reply| Command::Flush(Box::new(staged), reply))?;
+            .submit(deadline, |reply| Command::Flush(Box::new(checked), reply))?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::flush_worker::after_control_metadata_publication"
         );
         Ok(receipt)
+    }
+}
+
+impl Staged {
+    fn check(self, read: Read, memory: &ResourceBudget) -> MidgeResult<Checked> {
+        let first = self.proofs.first().ok_or_else(|| invalid("empty flush"))?;
+        let family = first.id().family;
+        let through = first.through();
+        let maxima: Vec<_> = self.proofs.iter().map(FrozenFlush::max_sequence).collect();
+        if self
+            .proofs
+            .iter()
+            .any(|part| part.id().family != family || part.through() != through)
+            || maxima.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid("inconsistent flush partitions"));
+        }
+        let io = read.store.io(&self.deadline);
+        let catalog = read.selected.catalog();
+        let wal = {
+            let indexes = self
+                .proofs
+                .iter()
+                .map(|part| match FlushRows::new(part) {
+                    Ok(rows) => Ok(Some(rows)),
+                    Err(MidgeError::ResourceLimit(_)) => Ok(None),
+                    Err(error) => Err(error),
+                })
+                .collect::<MidgeResult<Vec<_>>>()?;
+            let covered = |txn, row: &crate::wal::encoding::TxnBatchRecord| {
+                let slot = maxima
+                    .partition_point(|max| *max < row.seq)
+                    .min(self.proofs.len() - 1);
+                match &indexes[slot] {
+                    Some(rows) => rows.check(catalog, txn, row),
+                    None => self.proofs[slot].check(catalog, txn, row),
+                }
+            };
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::selection::before_cloud_flush_wal_check"
+            );
+            let wal = CheckedWal::read(
+                &io.wal,
+                read.selected.root(),
+                catalog,
+                memory,
+                |txn, row| covered(txn, &row),
+            )?;
+            if let Some(private) = &read.private {
+                private.check(&io, read.selected.root(), catalog, family, through, covered)?;
+            }
+            wal
+        };
+        let count = self.proofs.iter().map(|part| part.tables().count()).sum();
+        let mut outputs = Vec::with_capacity(count);
+        for part in self.proofs {
+            outputs.extend(part.into_tables()?);
+        }
+        Ok(Checked {
+            read,
+            wal,
+            through,
+            outputs,
+            deadline: self.deadline,
+            _charge: self.charge,
+        })
     }
 }
 
@@ -160,16 +283,14 @@ impl CloudFlush {
         let mut charge = memory.reserve(count.saturating_mul(proof_bytes), "cloud flush proofs")?;
         let mut proofs = Vec::with_capacity(count);
         for source in owner.earlier.iter().chain(std::iter::once(&self.memtable)) {
-            let proof = self.stage_part(&factory, source, memory, owner, deadline)?;
-            let pins = proof.verified().remote_pin_bytes().saturating_mul(2);
-            charge.resize(charge.bytes().saturating_add(pins), "cloud flush proofs")?;
+            let proof = self.stage_part(&factory, source, memory, owner, deadline, &mut charge)?;
             proofs.push(proof);
         }
         Ok(Staged {
             installed: self.installed,
             proofs,
             deadline: *deadline,
-            _charge: charge,
+            charge,
         })
     }
 
@@ -180,27 +301,53 @@ impl CloudFlush {
         memory: &ResourceBudget,
         owner: &CloudFlushHandle,
         deadline: &OperationDeadline,
+        charge: &mut ResourceReservation,
     ) -> MidgeResult<FrozenFlush<'static>> {
         if deadline.is_expired() {
             return Err(MidgeError::Timeout("cloud flush staging expired".into()));
         }
-        let reservation = owner
-            .storage
-            .as_ref()
-            .map(|budget| {
-                let bytes = cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
-                    source.encoded_size_upper_bound(),
-                );
-                budget.reserve_flush_staging(bytes)
-            })
-            .transpose()?;
-        let mut scratch = ScratchCharge {
-            fs: self.fs.as_ref(),
-            candidate: None,
-            reservation,
+        let reserve = || {
+            owner
+                .storage
+                .as_ref()
+                .map(|budget| {
+                    let bytes = cntryl_midge_table::memtable::size_bound::flush_staging_bytes(
+                        source.encoded_size_upper_bound(),
+                    );
+                    budget.reserve_flush_staging(bytes)
+                })
+                .transpose()
         };
+        let scratch = ScratchCharge {
+            fs: self.fs.as_ref(),
+            candidate: Cell::new(None),
+            reservation: RefCell::new(reserve()?),
+        };
+        let limit = flush_output_limit(&self.installed.stores.sst, memory.limit());
+        if source.encoded_size_upper_bound() > limit {
+            let build = PartitionedFlush {
+                factory,
+                fs: self.fs.as_ref(),
+                budget: memory,
+                through: self.through,
+                limit,
+            };
+            return build.build(
+                source.clone(),
+                |id| {
+                    owner.control.check_selection(&self.installed, &self.fs)?;
+                    let mut reservation = scratch.reservation.borrow_mut();
+                    if reservation.is_none() {
+                        *reservation = reserve()?;
+                    }
+                    scratch.candidate.set(Some(id));
+                    Ok(())
+                },
+                |table| self.upload_partition(table, &scratch, owner, &build, deadline, charge),
+            );
+        }
         let flush = factory.flush_observed(source, self.through, memory, |id| {
-            scratch.candidate = Some(id);
+            scratch.candidate.set(Some(id));
         })?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
         let candidate = flush.verified().clone();
@@ -217,41 +364,136 @@ impl CloudFlush {
             .discard_staging(&self.fs, &self.installed, &candidate)
             .is_ok()
         {
-            scratch.candidate = None;
+            scratch.candidate.set(None);
         }
         drop(scratch);
         let proof = proof?;
+        charge_output(charge, proof.verified())?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
         Ok(proof)
     }
+
+    fn upload_partition(
+        &self,
+        table: VerifiedTable,
+        scratch: &ScratchCharge<'_>,
+        owner: &CloudFlushHandle,
+        build: &PartitionedFlush<'_, '_>,
+        deadline: &OperationDeadline,
+        charge: &mut ResourceReservation,
+    ) -> MidgeResult<VerifiedTable> {
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
+        let size = usize::try_from(table.length()).unwrap_or(usize::MAX);
+        let candidate = table.clone();
+        let result = if size > build.limit {
+            Err(ResourceBudget::capacity_refusal(
+                "single cloud flush record",
+                size,
+                build.limit,
+            ))
+        } else {
+            table.upload_and_bind(
+                self.fs.as_ref(),
+                &self.installed.stores.sst,
+                deadline,
+                build.budget,
+            )
+        };
+        // If the candidate cannot be unlinked, keep its charge and require a
+        // fresh staging reservation before building the next partition.
+        let removed = owner
+            .control
+            .discard_staging(&self.fs, &self.installed, &candidate);
+        if removed.is_ok() {
+            scratch.candidate.set(None);
+        } else {
+            scratch.retain_candidate();
+            scratch.reservation.borrow_mut().take();
+        }
+        let table = result?;
+        charge_output(charge, &table)?;
+        cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
+        Ok(table)
+    }
+}
+
+fn charge_output(charge: &mut ResourceReservation, table: &VerifiedTable) -> MidgeResult<()> {
+    let additional = size_of::<VerifiedTable>()
+        .saturating_add(table.remote_pin_bytes())
+        .saturating_mul(4);
+    charge.resize(
+        charge.bytes().saturating_add(additional),
+        "cloud flush proofs",
+    )
 }
 
 impl Writer {
+    pub(super) fn read_flush(
+        &mut self,
+        request: &ReadRequest,
+        timeout: OperationDeadline,
+    ) -> MidgeResult<Read> {
+        let deadline = timeout.earlier(request.deadline);
+        self.check_table_edit(&request.installed, &deadline)?;
+        let selected = self.read_selection()?;
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| invalid("missing private cache"))?;
+        let pin = cache.pin_family(request.family, request.through, &deadline)?;
+        // Transactions after the shared tip are strictly ordered. Only a
+        // cut beyond it can overlap selected private rows.
+        let private = if request.through > selected.wal_through() {
+            Some(PrivateFlushRead::capture(cache, selected.root(), self.tip)?)
+        } else {
+            None
+        };
+        Ok(Read {
+            selected,
+            store: self.store.clone(),
+            private,
+            pin,
+        })
+    }
+
     pub(super) fn publish_flush(
         &mut self,
-        staged: Staged,
+        staged: Checked,
         timeout: OperationDeadline,
     ) -> MidgeResult<Receipt> {
         let deadline = timeout.earlier(staged.deadline);
-        let last = staged.proofs.last().ok_or_else(|| invalid("empty flush"))?;
-        let id = last.id();
-        let through = last.through();
-        let outputs: Vec<_> = staged
-            .proofs
-            .iter()
-            .map(|part| part.verified().clone())
-            .collect();
-        // Only the WAL walk and the private family pin can prove the logged
-        // subset. Unlogged writes and grant gaps may exceed the shared tip.
+        let id = staged
+            .outputs
+            .last()
+            .ok_or_else(|| invalid("empty flush"))?
+            .id();
+        let through = staged.through;
+        if staged
+            .read
+            .private
+            .as_ref()
+            .is_some_and(|private| private.tip != self.tip)
+        {
+            return Err(MidgeError::WriteConflict(
+                "private WAL advanced during flush verification".into(),
+            ));
+        }
         let selected = self.publish_table_edit(
-            &staged.installed,
+            &staged.read.selected,
             &deadline,
-            |writer, intent| writer.prepare_flush_parts(intent, staged.proofs, &deadline),
+            Some(&staged.wal),
+            |writer, intent| {
+                writer.edit_catalog(intent, &deadline, |catalog| {
+                    catalog.stage(intent, vec![], 0, Some(through), staged.outputs.clone())
+                })?;
+                staged.read.pin.commit();
+                Ok(())
+            },
             |selected| {
                 if selected.catalog().family_frontier(id.family)? != through {
                     return Err(invalid("cloud flush receipt mismatch"));
                 }
-                for output in &outputs {
+                for output in &staged.outputs {
                     if selected.catalog().live_table(output.id())? != output {
                         return Err(invalid("cloud flush output generation mismatch"));
                     }

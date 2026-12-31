@@ -195,28 +195,31 @@ impl EventLoop {
                 "unexpected selected flush frontier".into(),
             ));
         }
-        let bytes = catalog
+        let selected_bytes = catalog
             .tables()
             .find(|(level, table)| *level == 0 && table.id() == output)
             .ok_or_else(|| MidgeError::Fenced("unselected flush output".into()))?
             .1
             .length();
-        match selected {
+        let bytes = match selected {
             FlushSelection::Local(cut, _) => {
                 let budget = self.state.local_view_budget()?;
                 self.state.install_local_views(cut, &budget)?;
+                selected_bytes
             }
             FlushSelection::Cloud(receipt) => {
                 let retired = receipt.selected().root().retired
                     > self.state.cloud_selection()?.root().retired;
+                let bytes = receipt.output_bytes;
                 self.state.install_cloud_view(receipt.view)?;
                 if retired {
                     cntryl_midge_core::failpoints::fail_point!(
                         "midge::cloud::after_selected_wal_retirement"
                     );
                 }
+                bytes
             }
-        }
+        };
         self.record_published_flush(identity.flush_id, bytes);
         self.settle_installed_flush(identity, &output.name(), bytes);
         Ok(output)

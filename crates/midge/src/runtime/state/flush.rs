@@ -64,6 +64,7 @@ impl RuntimeState {
             sequence,
             unlogged: Arc::new(std::mem::take(&mut cf_state.unlogged)),
             phase: ImmutableFlushPhase::Queued,
+            permanent_error: None,
             waiting_for_staging: None,
             failures: 0,
             retry: crate::runtime::retry_schedule::RetrySchedule::new(INITIAL_FLUSH_RETRY_BACKOFF),
@@ -108,7 +109,11 @@ impl RuntimeState {
             .immutable_flushes
             .iter_mut()
             .find(|flush| flush.flush_id == flush_id)?;
-        if flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready() {
+        if !matches!(
+            flush.phase,
+            ImmutableFlushPhase::Queued | ImmutableFlushPhase::RetryPending
+        ) || (flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready())
+        {
             return None;
         }
         flush.phase = if flush.local_output.is_some() {
@@ -166,6 +171,18 @@ impl RuntimeState {
         flush.retry.defer_for(delay);
         self.flush_metrics.failures_total = self.flush_metrics.failures_total.saturating_add(1);
         Some(delay)
+    }
+
+    pub(crate) fn retain_failed_flush(
+        &mut self,
+        flush_id: u64,
+        error: &cntryl_midge_core::MidgeError,
+    ) {
+        if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
+            flush.phase = ImmutableFlushPhase::Failed;
+            flush.permanent_error = Some(Arc::new(error.replay()));
+            self.flush_metrics.failures_total = self.flush_metrics.failures_total.saturating_add(1);
+        }
     }
 
     pub(crate) fn defer_flush_until_staging_available(&mut self, flush_id: u64, bytes: u64) {

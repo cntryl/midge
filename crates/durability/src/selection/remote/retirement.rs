@@ -291,15 +291,20 @@ impl Writer {
         candidate: &mut super::Root,
         catalog: &Catalog,
         deadline: &OperationDeadline,
+        checked: Option<&super::history::CheckedWal>,
     ) -> MidgeResult<Option<WalBatch>> {
         let store = self.store.clone();
         let mut covered = Vec::new();
         let pages = self.while_renewing(|| {
             let io = store.io(deadline).wal;
-            super::history::retire(&io, candidate, catalog, |prefix, metadata| {
+            let mut prepare = |prefix, metadata: &ObjectMetadata| {
                 covered.push((prefix, metadata.clone()));
                 Ok(())
-            })
+            };
+            match checked {
+                Some(proof) => proof.retire(&io, candidate, catalog, &mut prepare),
+                None => super::history::retire(&io, candidate, catalog, &mut prepare),
+            }
         })?;
         let mut batch = Vec::new();
         for (prefix, metadata) in covered {

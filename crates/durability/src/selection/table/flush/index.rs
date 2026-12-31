@@ -3,6 +3,11 @@ use crate::wal::{encoding::TxnBatchRecord, types::WalOpRole};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::selection) static POINT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Point {
     value: Option<Bytes>,
     expiration: Option<u64>,
@@ -37,6 +42,8 @@ impl<'a> FlushRows<'a> {
         flush.source.get().visit_frozen_version_handles(
             budget,
             |key, value, sequence, expiration, _| {
+                #[cfg(test)]
+                POINT_WORK.set(POINT_WORK.get() + 1);
                 if points.len() == points.capacity() {
                     let additional = points.len().max(1);
                     points_charge.resize(
@@ -92,6 +99,8 @@ impl<'a> FlushRows<'a> {
         }
         let covered = match row.op.role() {
             WalOpRole::ValueWrite => {
+                #[cfg(test)]
+                POINT_WORK.set(POINT_WORK.get() + 1);
                 self.points
                     .get(&(row.seq, row.key.clone()))
                     .is_some_and(|point| {

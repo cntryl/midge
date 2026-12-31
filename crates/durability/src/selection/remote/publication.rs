@@ -118,7 +118,7 @@ impl Writer {
         let io = store.io(deadline);
         let catalog = Catalog::read_cloud(&io.control, &io.sst, &self.selected)?;
         self.check_staging(deadline)?;
-        if let Some(wal) = self.stage_wal_retirement(&mut candidate, &catalog, deadline)? {
+        if let Some(wal) = self.stage_wal_retirement(&mut candidate, &catalog, deadline, None)? {
             let previous_generation = self.selected.generation;
             self.publish_verified(candidate, deadline)?;
             self.retirement.defer_wal(previous_generation, wal);

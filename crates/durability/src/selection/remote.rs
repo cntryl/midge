@@ -58,6 +58,13 @@ pub(super) use uploads::{CacheUpload, StagedCacheWal};
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
 const MAGIC: [u8; 8] = *b"MDGECL12";
 
+#[derive(Clone, Copy)]
+enum WalRetirement<'a> {
+    Keep,
+    Scan,
+    Checked(&'a history::CheckedWal),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Selected {
     digest: Fingerprint,
@@ -890,14 +897,14 @@ impl Writer {
         deadline: &OperationDeadline,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        self.publish_catalog(publication, deadline, false, edit)
+        self.publish_catalog(publication, deadline, WalRetirement::Keep, edit)
     }
 
     fn publish_catalog<T>(
         &mut self,
         publication: Identity,
         deadline: &OperationDeadline,
-        retire_covered: bool,
+        retirement: WalRetirement<'_>,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let mut candidate = self.proposal(publication)?;
@@ -926,10 +933,15 @@ impl Writer {
         )?;
         self.check_staging(deadline)?;
         let versions = catalog.stage_cloud_edit(&io.control, &self.catalog, &mut candidate)?;
-        let retired = if retire_covered && candidate.wal.is_some() {
-            self.stage_wal_retirement(&mut candidate, &catalog, deadline)?
-        } else {
-            None
+        let retired = match retirement {
+            _ if candidate.wal.is_none() => None,
+            WalRetirement::Keep => None,
+            WalRetirement::Scan => {
+                self.stage_wal_retirement(&mut candidate, &catalog, deadline, None)?
+            }
+            WalRetirement::Checked(checked) => {
+                self.stage_wal_retirement(&mut candidate, &catalog, deadline, Some(checked))?
+            }
         };
         history::check_extent(&io.wal, &candidate)?;
         cntryl_midge_core::failpoints::fail_point!(

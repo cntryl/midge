@@ -47,7 +47,8 @@ enum Command {
     ),
     Backup(Box<BackupCapture>, Sender<MidgeResult<CloudBackupCut>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
-    Flush(Box<flush::Staged>, Sender<MidgeResult<flush::Receipt>>),
+    ReadFlush(Box<flush::ReadRequest>, Sender<MidgeResult<flush::Read>>),
+    Flush(Box<flush::Checked>, Sender<MidgeResult<flush::Receipt>>),
     Compact(
         Box<compaction::Staged>,
         Sender<MidgeResult<Arc<CloudSelection>>>,
@@ -438,9 +439,10 @@ impl Command {
     fn during_retry(self) -> Option<Self> {
         let busy = MidgeError::Busy("waiting for a private WAL upload".into());
         match self {
-            work @ (Self::Flush(..) | Self::Compact(..) | Self::Reserve { .. }) => {
-                return Some(work)
-            }
+            work @ (Self::ReadFlush(..)
+            | Self::Flush(..)
+            | Self::Compact(..)
+            | Self::Reserve { .. }) => return Some(work),
             Self::Seal(_, reply) => {
                 let _ = reply.send(Err(busy));
             }
@@ -518,6 +520,10 @@ impl Coordinator {
                 Command::Family(edit, reply) => {
                     let deadline = deadline.earlier(edit.deadline);
                     let result = self.writer.edit_family(&edit, &deadline);
+                    let _ = reply.send(result);
+                }
+                Command::ReadFlush(request, reply) => {
+                    let result = self.writer.read_flush(&request, deadline);
                     let _ = reply.send(result);
                 }
                 Command::Flush(staged, reply) => {

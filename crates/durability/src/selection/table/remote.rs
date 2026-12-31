@@ -33,6 +33,20 @@ pub(in crate::selection) fn output_limit(cloud: &CloudStorage, pool: usize) -> u
     (pool.saturating_sub(REQUEST_WORKSPACE) / (WHOLE_BODY_COPIES * 4)).max(1)
 }
 
+/// Leave room for the frozen inputs, writer workspace, and other activity
+/// sharing the engine budget. A whole body needs up to three copies.
+pub(in crate::selection) fn flush_output_limit(cloud: &CloudStorage, pool: usize) -> usize {
+    if cloud.supports_file_upload() && pool >= part_workspace(cloud).saturating_mul(2) {
+        return usize::MAX;
+    }
+    let whole = (pool / (WHOLE_BODY_COPIES * 4)).max(1);
+    if cloud.supports_file_upload() {
+        whole.min(FILE_UPLOAD_PART_BYTES)
+    } else {
+        whole
+    }
+}
+
 /// The local read, the request body and a possible receipt readback.
 const WHOLE_BODY_COPIES: usize = 3;
 

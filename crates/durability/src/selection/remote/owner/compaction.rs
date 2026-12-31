@@ -304,6 +304,7 @@ impl Writer {
         self.publish_table_edit(
             &staged.installed,
             &deadline,
+            None,
             |writer, intent| {
                 cntryl_midge_core::failpoints::fail_point!(
                     "midge::intent::inject_no_space_on_save",

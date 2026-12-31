@@ -506,6 +506,15 @@ impl EventLoop {
             // the shared claim or waiting out an unusable retry deadline.
             if self.state.wal.cloud_owner().is_some() && !self.actors.flush_actor.is_inflight() {
                 self.state.ensure_metadata_current()?;
+                if let Some(error) = self
+                    .state
+                    .column_families
+                    .values()
+                    .flat_map(|family| &family.immutable_flushes)
+                    .find_map(|flush| flush.permanent_error.as_ref())
+                {
+                    return Err(error.replay());
+                }
             }
             if deadline.is_expired() {
                 return Err(MidgeError::Timeout(format!(

@@ -144,6 +144,12 @@ After confirming an endpoint rejects a PUT whose body does not match that
 header, enable receipts with `S3CompatibleConfig::with_checksum_receipts(true)`
 or `OciObjectStorageConfig::with_checksum_receipts(true)`.
 
+When the provider requires a whole-object upload, Midge can split one memtable
+flush across several SSTs so each upload fits its memory allowance. If a single
+record exceeds that allowance, the flush reports `ResourceLimit` and retains
+its source. For already logged data, reopen with a larger memory budget or
+enable multipart checksum receipts on a provider that supports them.
+
 A writer stops when its lease window ends by its own clock. The conditional
 replacement of the control object rejects a writer that another one superseded.
 
