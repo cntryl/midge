@@ -256,3 +256,111 @@ fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> Midge
     drop(tx);
     engine.shutdown(TIMEOUT)
 }
+
+fn cloud_options(
+    cache: &std::path::Path,
+    objects: &SimulatedObjectStore,
+) -> MidgeResult<OpenOptions> {
+    OpenOptions::cloud_simulated(cache, "bucket", "db")
+        .object_store_for_testing(std::sync::Arc::new(objects.process()))
+        .background_compaction(false)
+        .build()
+}
+
+#[test]
+fn should_remove_superseded_cloud_metadata_when_strict_commits_run_without_a_flush(
+) -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let mut engine = Engine::open(cloud_options(directory.path(), &objects)?)?;
+
+    // Act: nothing flushes, so the view installed at open stays pinned.
+    for key in 0..120 {
+        put(&engine, key, WriteOptions::cloud_strict())?;
+    }
+    let settled = settles(|| {
+        let names = objects.keys();
+        starting_with(&names, "roots/") <= 40 && starting_with(&names, "HISTORY-") <= 40
+    });
+
+    // Assert
+    assert!(settled, "{:#?}", objects.keys());
+    assert_rows(&engine, 120)?;
+    engine.shutdown(TIMEOUT)
+}
+
+/// The history pages in a directory-backed simulated bucket.
+#[cfg(feature = "failpoints")]
+fn history_pages(directory: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut pending = vec![directory.to_owned()];
+    while let Some(next) = pending.pop() {
+        // A sweep can remove a file while this walk runs.
+        for entry in std::fs::read_dir(next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if entry.file_name().to_string_lossy().contains("HISTORY-") {
+                found.insert(path);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> MidgeResult<()> {
+    use std::sync::{mpsc, Mutex};
+
+    // Arrange: fewer pages than one sweep batch are retired before the capture.
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("db");
+    let open = |cache: std::path::PathBuf| {
+        Engine::open(OpenOptions::cloud_simulated(cache, "bucket", "db").build()?)
+    };
+    let mut engine = open(source.join("cache"))?;
+    for key in 0..10 {
+        put(&engine, key, WriteOptions::cloud_strict())?;
+    }
+    let (paused, pause) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let resumed = Mutex::new(resumed);
+    fail::cfg_callback("midge::backup::before_cloud_copy", move || {
+        paused.send(()).expect("test waits");
+        // A dropped sender also releases the copy.
+        let _ = resumed.lock().expect("resume").recv_timeout(TIMEOUT);
+    })
+    .expect("pause the copy");
+    let artifact = directory.path().join("backup");
+
+    // Act
+    let backup = std::thread::scope(|scope| {
+        let backup = scope.spawn(|| engine.backup_to(&artifact, TIMEOUT));
+        let resume = resume;
+        pause.recv_timeout(TIMEOUT).expect("copy started");
+        let captured = history_pages(&source);
+        for key in 10..50 {
+            put(&engine, key, WriteOptions::cloud_strict())?;
+        }
+        let swept = settles(|| !captured.is_subset(&history_pages(&source)));
+        assert!(swept, "no sweep while the copy was paused");
+        drop(resume);
+        backup.join().expect("backup thread")
+    });
+    fail::remove("midge::backup::before_cloud_copy");
+
+    // Assert
+    backup.expect("backup of the captured history");
+    let restored = directory.path().join("restored").join("cache");
+    Engine::restore_backup(
+        &artifact,
+        OpenOptions::cloud_simulated(&restored, "bucket", "db").build()?,
+    )?;
+    let mut reopened = open(restored)?;
+    assert_rows(&reopened, 10)?;
+    reopened.shutdown(TIMEOUT)?;
+    engine.shutdown(TIMEOUT)
+}

@@ -1,6 +1,6 @@
 //! Build and upload on the flush worker. Only the control worker can turn
 //! the verified generation into a selected table.
-use super::super::{cache::PrivateFlushRead, history::CheckedWal, ControlStore};
+use super::super::{cache::PrivateFlushRead, history::CheckedWal, retirement::Cut, ControlStore};
 use super::{
     tables::TableHandle, Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult,
     OperationDeadline, ResourceBudget, Writer,
@@ -55,7 +55,7 @@ pub(super) struct ReadRequest {
 pub(super) struct Read {
     selected: Arc<CloudSelection>,
     store: ControlStore,
-    private: Option<PrivateFlushRead>,
+    private: Option<(PrivateFlushRead, Arc<Cut>)>,
     pin: FamilyPin,
 }
 
@@ -269,7 +269,7 @@ impl Staged {
             memory,
             |txn, row| covered(txn, &row),
         )?;
-        if let Some(private) = &read.private {
+        if let Some((private, _)) = &read.private {
             if !private.check(&io, read.selected.root(), catalog, family, through, covered)? {
                 return Ok(None);
             }
@@ -482,7 +482,7 @@ impl Writer {
     ) -> MidgeResult<Read> {
         let deadline = timeout.earlier(request.deadline);
         self.check_table_edit(&request.installed, &deadline)?;
-        let selected = self.read_selection()?;
+        let selected = self.read_history_selection()?;
         let cache = self
             .cache
             .as_ref()
@@ -491,7 +491,12 @@ impl Writer {
         // Transactions after the shared tip are strictly ordered. Only a
         // cut beyond it can overlap selected private rows.
         let private = if request.through > selected.wal_through() {
-            Some(PrivateFlushRead::capture(cache, selected.root(), self.tip)?)
+            // The check walks back to the cache's ancestor, which can be
+            // older than the captured root.
+            Some((
+                PrivateFlushRead::capture(cache, selected.root(), self.tip)?,
+                self.retirement.pin(self.cache_generation, true)?,
+            ))
         } else {
             None
         };

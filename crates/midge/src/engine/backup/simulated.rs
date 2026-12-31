@@ -85,6 +85,7 @@ pub(super) fn capture(
     let scratch = tempfile::tempdir_in(parent)?;
     let (provider, cloud) = archive(scratch.path(), deadline.remaining(), true)?;
     let attempt = *uuid::Uuid::new_v4().as_bytes();
+    cntryl_midge_core::failpoints::fail_point!("midge::backup::before_cloud_copy");
     let selected = cut.copy_to_store(
         cloud,
         &existing_host_root(scratch.path())?,

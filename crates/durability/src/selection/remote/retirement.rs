@@ -29,7 +29,17 @@ pub(super) struct WalBatch {
 
 pub(super) struct Cut {
     generation: u64,
+    /// The holder reads this root or walks its history. Table views read
+    /// neither, so they must not keep replaced roots and pages.
+    history: bool,
     _charge: ResourceReservation,
+}
+
+/// The oldest generations that any live holder still needs.
+#[derive(Clone, Copy)]
+struct Oldest {
+    all: u64,
+    history: u64,
 }
 
 #[derive(Clone)]
@@ -52,12 +62,12 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn ready(&self, oldest: u64) -> bool {
-        self.previous < oldest
-            && match &self.tier {
-                Tier::Table(_, readers) => readers.strong_count() == 0,
-                _ => true,
-            }
+    fn ready(&self, oldest: Oldest) -> bool {
+        match &self.tier {
+            Tier::Root | Tier::History => self.previous < oldest.history,
+            Tier::Table(_, readers) => self.previous < oldest.all && readers.strong_count() == 0,
+            Tier::Wal | Tier::Control => self.previous < oldest.all,
+        }
     }
 
     fn is_chain(&self) -> bool {
@@ -98,13 +108,14 @@ impl Retirement {
         }
     }
 
-    pub(super) fn pin(&self, generation: u64) -> MidgeResult<Arc<Cut>> {
+    pub(super) fn pin(&self, generation: u64, history: bool) -> MidgeResult<Arc<Cut>> {
         let charge = self.memory.reserve(
             size_of::<Cut>() + 4 * size_of::<usize>(),
             "cloud catalog pin",
         )?;
         let cut = Arc::new(Cut {
             generation,
+            history,
             _charge: charge,
         });
         let mut cuts = self.cuts.lock();
@@ -246,23 +257,31 @@ impl Retirement {
         self.pending.len() >= CHAIN_BATCH || self.pending.iter().any(|entry| !entry.is_chain())
     }
 
-    fn oldest_cut(&mut self) -> u64 {
-        self.cuts
-            .get_mut()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|cut| cut.generation)
-            .min()
-            .unwrap_or(u64::MAX)
+    fn oldest_cut(&mut self) -> Oldest {
+        let mut oldest = Oldest {
+            all: u64::MAX,
+            history: u64::MAX,
+        };
+        for cut in self.cuts.get_mut().iter().filter_map(Weak::upgrade) {
+            oldest.all = oldest.all.min(cut.generation);
+            if cut.history {
+                oldest.history = oldest.history.min(cut.generation);
+            }
+        }
+        oldest
     }
 
     /// Take the objects that no reader, cache or current root can need.
     fn take_ready(&mut self, limit: u64) -> Vec<Candidate> {
-        let limit = self.oldest_cut().min(limit);
+        let oldest = self.oldest_cut();
+        let oldest = Oldest {
+            all: oldest.all.min(limit),
+            history: oldest.history.min(limit),
+        };
         let mut ready = Vec::new();
         let mut index = 0;
         while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
-            if self.pending[index].ready(limit) {
+            if self.pending[index].ready(oldest) {
                 ready.push(self.pending.swap_remove(index));
             } else {
                 index += 1;
