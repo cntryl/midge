@@ -454,8 +454,16 @@ impl Journal {
         if current.remote_ancestor.is_none() && current.segment_limit - next < SEGMENTS / 2 {
             candidate.extend(0, SEGMENTS)?;
         }
+        let prefix = candidate
+            .active
+            .ok_or_else(|| invalid("missing WAL prefix before rotation"))?;
+        // The local ROOT already proves the exact bytes of a selected prefix.
+        // Rotation still syncs any new suffix before publishing its successor.
+        let requires_sync = current.remote_ancestor.is_some() || current.active != Some(prefix);
         self.selector.fenced = true;
-        let prefix = sync_wal(&mut self.log, &self.counters)?;
+        if requires_sync {
+            sync_wal(&mut self.log, &self.counters)?;
+        }
         self.log = install(
             &mut self.selector,
             &self.counters,
