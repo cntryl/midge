@@ -95,6 +95,15 @@ impl ScratchCharge<'_> {
             }
         }
     }
+
+    fn finish_candidate(&self, removed: bool) {
+        if removed {
+            self.candidate.set(None);
+        } else {
+            self.retain_candidate();
+            self.reservation.borrow_mut().take();
+        }
+    }
 }
 
 impl CacheOwner {
@@ -346,31 +355,52 @@ impl CloudFlush {
             reservation: RefCell::new(reserve()?),
         };
         let limit = flush_output_limit(&self.installed.stores.sst, memory.limit());
-        if source.encoded_size_upper_bound() > limit {
-            let build = PartitionedFlush {
-                factory,
-                fs: self.fs.as_ref(),
-                budget: memory,
-                through: self.through,
-                limit,
-            };
-            return build.build(
-                source.clone(),
-                |id| {
-                    owner.control.check_selection(&self.installed, &self.fs)?;
-                    let mut reservation = scratch.reservation.borrow_mut();
-                    if reservation.is_none() {
-                        *reservation = reserve()?;
-                    }
-                    scratch.candidate.set(Some(id));
-                    Ok(())
-                },
-                |table| self.upload_partition(table, &scratch, owner, &build, deadline, charge),
-            );
-        }
+        // The encoded upper bound covers uncompressed rows. Large but
+        // compressible memtables may still produce a single upload-safe SST.
         let flush = factory.flush_observed(source, self.through, memory, |id| {
             scratch.candidate.set(Some(id));
-        })?;
+        });
+        match flush {
+            Ok(flush) if flush.verified().length() <= limit as u64 => {
+                return self.upload_single(flush, source, &scratch, owner, deadline, charge);
+            }
+            Ok(flush) => self.discard_staging(flush.verified(), &scratch, owner),
+            Err(MidgeError::ResourceLimit(_)) if source.encoded_size_upper_bound() > limit => {
+                scratch.finish_candidate(false);
+            }
+            Err(error) => return Err(error),
+        }
+        let build = PartitionedFlush {
+            factory,
+            fs: self.fs.as_ref(),
+            budget: memory,
+            through: self.through,
+            limit,
+        };
+        build.build(
+            source.clone(),
+            |id| {
+                owner.control.check_selection(&self.installed, &self.fs)?;
+                let mut reservation = scratch.reservation.borrow_mut();
+                if reservation.is_none() {
+                    *reservation = reserve()?;
+                }
+                scratch.candidate.set(Some(id));
+                Ok(())
+            },
+            |table| self.upload_partition(table, &scratch, owner, &build, deadline, charge),
+        )
+    }
+
+    fn upload_single(
+        &self,
+        flush: FrozenFlush<'_>,
+        source: &Arc<SkipListMemtable>,
+        scratch: &ScratchCharge<'_>,
+        owner: &CloudFlushHandle,
+        deadline: &OperationDeadline,
+        charge: &mut ResourceReservation,
+    ) -> MidgeResult<FrozenFlush<'static>> {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
         let candidate = flush.verified().clone();
         let proof = flush.upload(
@@ -379,16 +409,7 @@ impl CloudFlush {
             &self.installed.stores.sst,
             deadline,
         );
-        // Upload may have raced replacement or a lost cache lease. Remove only
-        // this worker's exact local bytes, leaving remote objects untouched.
-        if owner
-            .control
-            .discard_staging(&self.fs, &self.installed, &candidate)
-            .is_ok()
-        {
-            scratch.candidate.set(None);
-        }
-        drop(scratch);
+        self.discard_staging(&candidate, scratch, owner);
         let proof = proof?;
         charge_output(charge, proof.verified())?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
@@ -421,21 +442,25 @@ impl CloudFlush {
                 build.budget,
             )
         };
-        // If the candidate cannot be unlinked, keep its charge and require a
-        // fresh staging reservation before building the next partition.
-        let removed = owner
-            .control
-            .discard_staging(&self.fs, &self.installed, &candidate);
-        if removed.is_ok() {
-            scratch.candidate.set(None);
-        } else {
-            scratch.retain_candidate();
-            scratch.reservation.borrow_mut().take();
-        }
+        self.discard_staging(&candidate, scratch, owner);
         let table = result?;
         charge_output(charge, &table)?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
         Ok(table)
+    }
+
+    fn discard_staging(
+        &self,
+        candidate: &VerifiedTable,
+        scratch: &ScratchCharge<'_>,
+        owner: &CloudFlushHandle,
+    ) {
+        // Removal checks the exact local bytes and writer's lease. When it
+        // fails, keep the file charged independently of the next partition.
+        let removed = owner
+            .control
+            .discard_staging(&self.fs, &self.installed, candidate);
+        scratch.finish_candidate(removed.is_ok());
     }
 }
 
