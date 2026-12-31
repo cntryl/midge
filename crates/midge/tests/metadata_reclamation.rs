@@ -575,3 +575,47 @@ fn should_delete_inherited_selection_metadata_when_each_successor_replaces_it() 
     assert_rows(&reopened, 6)?;
     reopened.shutdown(TIMEOUT)
 }
+
+/// A successor deletes the WAL it has flushed once the first writer's lease
+/// has lapsed. The durability tests cover that deletion; here the files are
+/// removed directly, because two engines cannot share a directory bucket.
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_report_a_fenced_writer_when_its_backup_loses_files_after_its_lease_lapsed(
+) -> MidgeResult<()> {
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("db");
+    let clock = SimulatedClock::new();
+    let mut engine = Engine::open(leased(&source, &clock).build()?)?;
+    for key in 0..5 {
+        put(&engine, key, WriteOptions::cloud_strict())?;
+    }
+    let captured = objects_under(&source, "cloud_store/wal/0");
+    assert!(!captured.is_empty(), "no WAL objects to capture");
+    let lapsed = clock.clone();
+    fail::cfg_callback("midge::backup::before_cloud_copy", move || {
+        lapsed.advance(LEASE * 2);
+        for segment in &captured {
+            std::fs::remove_file(segment).expect("delete captured WAL");
+        }
+    })
+    .expect("replace the writer");
+    let artifact = directory.path().join("backup");
+
+    // Act
+    let backup = engine.backup_to(&artifact, TIMEOUT);
+    fail::remove("midge::backup::before_cloud_copy");
+
+    // Assert: the caller learns why, and there is nothing to restore.
+    assert!(matches!(backup, Err(MidgeError::Fenced(_))), "{backup:?}");
+    assert!(!artifact.exists());
+    assert!(Engine::restore_backup(
+        &artifact,
+        OpenOptions::cloud_simulated(directory.path().join("restored"), "bucket", "db").build()?,
+    )
+    .is_err());
+    let _ = engine.shutdown(Duration::from_millis(200));
+    Ok(())
+}

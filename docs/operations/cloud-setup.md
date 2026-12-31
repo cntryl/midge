@@ -224,9 +224,14 @@ publishes a root without the segment, and deletes it later. It deletes only
 the exact object version that it retired, after a check of the digest and of its
 own lease. Whenever a check fails or gets no answer, the object stays.
 
-This includes the segments of an earlier writer, which the writer that replaced
-it deletes after it flushes their rows. The replaced writer is fenced, so a
-backup or other read of its that needs a deleted object fails.
+This includes what an earlier writer left: the segments, tables and selection
+metadata that the writer which replaced it no longer needs. The replaced writer
+is fenced, so its reads fail with `MidgeError::Fenced`.
+
+A backup that was still copying when another writer took over can fail for this
+reason. It returns `MidgeError::Fenced` and publishes no backup at the
+destination. The database is not damaged: run the backup again from the new
+writer.
 
 A writer remembers only in memory what it has still to delete. Segments that
 were retired just before it crashed can remain in the bucket. Midge never
