@@ -113,6 +113,17 @@ fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
         synced,
         "WAL sync or rotation queued behind flush verification"
     );
+    assert_checked_flush_recovers(&device, writer, &handle, through, selected);
+}
+
+#[cfg(feature = "failpoints")]
+fn assert_checked_flush_recovers(
+    device: &CrashDevice,
+    writer: Box<dyn crate::wal::traits::WalWriter>,
+    handle: &local::CatalogHandle,
+    through: u64,
+    selected: Result<CatalogOutcome, MidgeError>,
+) {
     if through == 3 {
         assert_eq!(selected.unwrap(), CatalogOutcome::Published);
     } else {
@@ -132,7 +143,7 @@ fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
     }
     drop(writer);
     device.power_loss_with(|_| 0);
-    let (catalog, rows) = recovered(&device);
+    let (catalog, rows) = recovered(device);
     if through == 3 {
         assert_eq!(catalog.family_frontier(0).unwrap(), 3);
         assert_eq!(rows, [5]);
