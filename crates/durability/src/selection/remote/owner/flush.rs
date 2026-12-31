@@ -165,25 +165,7 @@ impl CloudFlushHandle {
         let staged = task.stage(self, memory, deadline)?;
         on_staged();
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
-        if let Some(scope) = &self.scope {
-            scope.check("recovery checkpoint publication")?;
-        }
-        let first = staged
-            .proofs
-            .first()
-            .ok_or_else(|| invalid("empty flush"))?;
-        let request = ReadRequest {
-            installed: staged.installed.clone(),
-            family: first.id().family,
-            through: first.through(),
-            deadline: *deadline,
-        };
-        let read = self.control.request(
-            deadline,
-            |reply| Command::ReadFlush(Box::new(request), reply),
-            || MidgeError::Timeout("cloud flush coverage cut unavailable".into()),
-        )?;
-        let checked = staged.check(read, memory)?;
+        let checked = self.check_staged(staged, memory, deadline)?;
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
         }
@@ -195,13 +177,50 @@ impl CloudFlushHandle {
         );
         Ok(receipt)
     }
+
+    fn check_staged(
+        &self,
+        staged: Staged,
+        memory: &ResourceBudget,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Checked> {
+        let first = staged
+            .proofs
+            .first()
+            .ok_or_else(|| invalid("empty flush"))?;
+        let (family, through) = (first.id().family, first.through());
+        loop {
+            if let Some(scope) = &self.scope {
+                scope.check("recovery checkpoint publication")?;
+            }
+            let request = ReadRequest {
+                installed: staged.installed.clone(),
+                family,
+                through,
+                deadline: *deadline,
+            };
+            let read = self.control.request(
+                deadline,
+                |reply| Command::ReadFlush(Box::new(request), reply),
+                || MidgeError::Timeout("cloud flush coverage cut unavailable".into()),
+            )?;
+            if let Some(wal) = staged.check(&read, family, through, memory)? {
+                return staged.finish(read, wal, through);
+            }
+            // Drop the old family pin before asking the coordinator again.
+            // The uploaded SSTs are unchanged and can be reused.
+        }
+    }
 }
 
 impl Staged {
-    fn check(self, read: Read, memory: &ResourceBudget) -> MidgeResult<Checked> {
-        let first = self.proofs.first().ok_or_else(|| invalid("empty flush"))?;
-        let family = first.id().family;
-        let through = first.through();
+    fn check(
+        &self,
+        read: &Read,
+        family: u32,
+        through: u64,
+        memory: &ResourceBudget,
+    ) -> MidgeResult<Option<CheckedWal>> {
         let maxima: Vec<_> = self.proofs.iter().map(FrozenFlush::max_sequence).collect();
         if self
             .proofs
@@ -213,40 +232,43 @@ impl Staged {
         }
         let io = read.store.io(&self.deadline);
         let catalog = read.selected.catalog();
-        let wal = {
-            let indexes = self
-                .proofs
-                .iter()
-                .map(|part| match FlushRows::new(part) {
-                    Ok(rows) => Ok(Some(rows)),
-                    Err(MidgeError::ResourceLimit(_)) => Ok(None),
-                    Err(error) => Err(error),
-                })
-                .collect::<MidgeResult<Vec<_>>>()?;
-            let covered = |txn, row: &crate::wal::encoding::TxnBatchRecord| {
-                let slot = maxima
-                    .partition_point(|max| *max < row.seq)
-                    .min(self.proofs.len() - 1);
-                match &indexes[slot] {
-                    Some(rows) => rows.check(catalog, txn, row),
-                    None => self.proofs[slot].check(catalog, txn, row),
-                }
-            };
-            cntryl_midge_core::failpoints::fail_point!(
-                "midge::selection::before_cloud_flush_wal_check"
-            );
-            let wal = CheckedWal::read(
-                &io.wal,
-                read.selected.root(),
-                catalog,
-                memory,
-                |txn, row| covered(txn, &row),
-            )?;
-            if let Some(private) = &read.private {
-                private.check(&io, read.selected.root(), catalog, family, through, covered)?;
+        let indexes = self
+            .proofs
+            .iter()
+            .map(|part| match FlushRows::new(part) {
+                Ok(rows) => Ok(Some(rows)),
+                Err(MidgeError::ResourceLimit(_)) => Ok(None),
+                Err(error) => Err(error),
+            })
+            .collect::<MidgeResult<Vec<_>>>()?;
+        let covered = |txn, row: &crate::wal::encoding::TxnBatchRecord| {
+            let slot = maxima
+                .partition_point(|max| *max < row.seq)
+                .min(self.proofs.len() - 1);
+            match &indexes[slot] {
+                Some(rows) => rows.check(catalog, txn, row),
+                None => self.proofs[slot].check(catalog, txn, row),
             }
-            wal
         };
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::selection::before_cloud_flush_wal_check"
+        );
+        let wal = CheckedWal::read(
+            &io.wal,
+            read.selected.root(),
+            catalog,
+            memory,
+            |txn, row| covered(txn, &row),
+        )?;
+        if let Some(private) = &read.private {
+            if !private.check(&io, read.selected.root(), catalog, family, through, covered)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(wal))
+    }
+
+    fn finish(self, read: Read, wal: CheckedWal, through: u64) -> MidgeResult<Checked> {
         let count = self.proofs.iter().map(|part| part.tables().count()).sum();
         let mut outputs = Vec::with_capacity(count);
         for part in self.proofs {
@@ -468,16 +490,9 @@ impl Writer {
             .ok_or_else(|| invalid("empty flush"))?
             .id();
         let through = staged.through;
-        if staged
-            .read
-            .private
-            .as_ref()
-            .is_some_and(|private| private.tip != self.tip)
-        {
-            return Err(MidgeError::WriteConflict(
-                "private WAL advanced during flush verification".into(),
-            ));
-        }
+        // The verified private snapshot had no unpublished transactions for
+        // this family through the cut. The live pin excludes new ones until
+        // prepare selects the frontier. A later seal may extend the WAL.
         let selected = self.publish_table_edit(
             &staged.read.selected,
             &deadline,

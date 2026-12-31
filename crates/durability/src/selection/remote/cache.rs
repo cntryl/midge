@@ -127,7 +127,7 @@ impl Writer {
     ) -> MidgeResult<FamilyPin> {
         let pin = cache.pin_family(family, through, deadline)?;
         let io = self.store.io(deadline);
-        PrivateFlushRead::capture(cache, &self.selected, self.tip)?.check(
+        PrivateFlushRead::capture(cache, &self.selected, self.tip)?.verify(
             &io,
             &self.selected,
             &self.catalog,
@@ -142,7 +142,7 @@ impl Writer {
 pub(super) struct PrivateFlushRead {
     fs: Arc<dyn Fs>,
     root: Root,
-    pub tip: Option<super::Link>,
+    tip: Option<super::Link>,
 }
 
 impl PrivateFlushRead {
@@ -166,19 +166,19 @@ impl PrivateFlushRead {
         family: u32,
         through: u64,
         check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
-    ) -> MidgeResult<()> {
-        self.verify(io, selected, catalog, family, through, check)
-            .map_err(|error| {
-                // A concurrent seal may have unlinked the files from this
-                // private snapshot after advancing ROOT. Retry on a new cut.
+    ) -> MidgeResult<bool> {
+        match self.verify(io, selected, catalog, family, through, check) {
+            Ok(()) => Ok(true),
+            // A concurrent seal may have removed files from this snapshot.
+            // Capture the new cut before deciding whether the flush is safe.
+            Err(_)
                 if local::read(self.fs.as_ref(), selected.database)
-                    .is_ok_and(|current| current != self.root)
-                {
-                    MidgeError::Busy("private WAL changed during flush verification".into())
-                } else {
-                    error
-                }
-            })
+                    .is_ok_and(|current| current != self.root) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn verify(
