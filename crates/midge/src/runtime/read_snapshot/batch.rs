@@ -5,17 +5,18 @@ use cntryl_midge_table::sst::read_memory::ReadMemory;
 
 pub(crate) const BATCH_GET_CHUNK: usize = 128;
 
-struct Lookup<'a> {
+struct Lookup {
     walk: PointReadWalk,
-    candidates: Vec<&'a FileMeta>,
+    /// This key's range of the batch's shared candidate list.
     next: usize,
+    end: usize,
 }
 
-impl<'a> Lookup<'a> {
-    fn next_table(&self) -> Option<&'a FileMeta> {
+impl Lookup {
+    fn next_table<'a>(&self, candidates: &[&'a FileMeta]) -> Option<&'a FileMeta> {
         // Every later candidate has a bound at most this one's. Strictness
         // keeps equal-sequence candidates in the normal conflict check.
-        self.candidates
+        candidates[..self.end]
             .get(self.next)
             .copied()
             .filter(|file| !self.walk.skips(file))
@@ -51,7 +52,7 @@ impl ReadSnapshot {
         values: &mut [Option<Bytes>],
         memory: &ReadMemory,
     ) -> MidgeResult<bool> {
-        let bytes = keys.len() * size_of::<Lookup<'_>>()
+        let bytes = keys.len() * size_of::<Lookup>()
             + BATCH_GET_CHUNK * (size_of::<&[u8]>() + size_of::<usize>());
         let Ok(mut charge) = memory.reserve_spare(bytes, "batch SST candidates") else {
             return Ok(false);
@@ -60,37 +61,35 @@ impl ReadSnapshot {
         if lookups.try_reserve_exact(keys.len()).is_err() {
             return Ok(false);
         }
+        let mut total = 0;
         for key in keys {
             let mut walk = PointReadWalk::new(seq, Observe::Reads);
             walk.visit_memtable(&self.memtable, key)?;
             for imm in self.immutable_memtables.iter().rev() {
                 walk.visit_memtable(imm, key)?;
             }
-            let candidates = || {
-                self.sst_view
-                    .point_candidate_refs(key)
-                    .map(AsRef::as_ref)
-                    .filter(|file| !walk.skips(file))
-            };
-            let count = candidates().count();
-            let bytes = charge
-                .bytes()
-                .saturating_add(count.saturating_mul(size_of::<&FileMeta>()));
-            let mut files = Vec::new();
-            if charge.resize(bytes, "batch SST candidates").is_err()
-                || files.try_reserve_exact(count).is_err()
-            {
-                return Ok(false);
-            }
-            files.extend(candidates());
-            files.sort_unstable_by_key(|file| selected_candidate_order(file));
+            let count = self.batch_candidates(key, &walk).count();
             lookups.push(Lookup {
                 walk,
-                candidates: files,
-                next: 0,
+                next: total,
+                end: total + count,
             });
+            total += count;
         }
-        match self.walk_batch_tables(keys, seq, &mut lookups) {
+        let bytes = charge
+            .bytes()
+            .saturating_add(total.saturating_mul(size_of::<&FileMeta>()));
+        let mut candidates = Vec::new();
+        if charge.resize(bytes, "batch SST candidates").is_err()
+            || candidates.try_reserve_exact(total).is_err()
+        {
+            return Ok(false);
+        }
+        for (key, lookup) in keys.iter().zip(&lookups) {
+            candidates.extend(self.batch_candidates(key, &lookup.walk));
+            candidates[lookup.next..].sort_unstable_by_key(|file| selected_candidate_order(file));
+        }
+        match self.walk_batch_tables(keys, seq, &candidates, &mut lookups) {
             Ok(true) => (),
             Ok(false) | Err(MidgeError::ResourceLimit(_)) => return Ok(false),
             Err(error) => return Err(error),
@@ -102,11 +101,24 @@ impl ReadSnapshot {
         Ok(true)
     }
 
+    /// The files that may still hold a newer version than the memtables did.
+    fn batch_candidates<'a: 'w, 'w>(
+        &'a self,
+        key: &'a [u8],
+        walk: &'w PointReadWalk,
+    ) -> impl Iterator<Item = &'a FileMeta> + 'w {
+        self.sst_view
+            .point_candidate_refs(key)
+            .map(AsRef::as_ref)
+            .filter(|file| !walk.skips(file))
+    }
+
     fn walk_batch_tables(
         &self,
         keys: &[&[u8]],
         seq: u64,
-        lookups: &mut [Lookup<'_>],
+        candidates: &[&FileMeta],
+        lookups: &mut [Lookup],
     ) -> MidgeResult<bool> {
         let mut group_keys = [b"".as_slice(); BATCH_GET_CHUNK];
         let mut group_slots = [0; BATCH_GET_CHUNK];
@@ -114,13 +126,13 @@ impl ReadSnapshot {
         // most once, with only the keys that still need data from it.
         while let Some(table) = lookups
             .iter()
-            .filter_map(Lookup::next_table)
+            .filter_map(|lookup| lookup.next_table(candidates))
             .min_by_key(|table| selected_candidate_order(table))
         {
             let mut count = 0;
             for (slot, lookup) in lookups.iter_mut().enumerate() {
                 if lookup
-                    .next_table()
+                    .next_table(candidates)
                     .is_some_and(|next| std::ptr::eq(next, table))
                 {
                     group_keys[count] = keys[slot];
