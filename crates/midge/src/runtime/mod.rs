@@ -57,7 +57,8 @@ pub(crate) use protocol::next_request_id;
 #[cfg(test)]
 pub use protocol::CompactionPlan;
 pub(crate) use protocol::{
-    CloudHandoff, SpilledTransactionSubmission, TransactionSubmission, VerificationBarrierAction,
+    CloudHandoff, LocalCapture, SpilledTransactionSubmission, TransactionSubmission,
+    VerificationBarrierAction,
 };
 pub use protocol::{KeyAssertion, RuntimeMsg, RuntimeResponse, TestRuntimeMsg, TransactionOp};
 pub(crate) use router::ResponseRouter;

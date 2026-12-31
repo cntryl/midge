@@ -10389,6 +10389,47 @@ mod storage_verification_hardening {
     }
 
     #[test]
+    fn should_verify_a_healthy_local_store_when_a_buffered_commit_syncs_inside_the_barrier() {
+        // Arrange
+        let _guard = FAILPOINT_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine =
+            Engine::open(OpenOptions::local(directory.path()).build().unwrap()).unwrap();
+        let root = directory.path().join("ROOT");
+        let timeout = Duration::from_secs(10);
+        let (entered, hold) = hold_verification("midge::verification::after_barrier_acquired");
+        let verifier = engine.storage_verifier();
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        tx.put(b"healthy".to_vec(), b"value".to_vec(), None)
+            .unwrap();
+        let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
+
+        // Act
+        let caller = std::thread::spawn(move || verifier.verify_storage(timeout));
+        entered.recv_timeout(timeout).unwrap();
+        let captured = std::fs::read(&root).unwrap();
+        let deadline = Instant::now() + timeout;
+        while std::fs::read(&root).unwrap() == captured {
+            assert!(Instant::now() < deadline, "buffered WAL never reached ROOT");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        hold.release();
+        drop(hold);
+        let verified = caller.join().unwrap();
+        scenario.teardown();
+
+        // Assert
+        let report = verified.expect("same-owner WAL sync should allow online verification");
+        assert!(report.authoritative);
+        assert_eq!(report.wal_boundary, Some(sequence));
+        engine.shutdown(timeout).unwrap();
+    }
+
+    #[test]
     fn should_retain_verification_barrier_when_online_verification_times_out() {
         // Arrange
         let _guard = FAILPOINT_TEST_LOCK

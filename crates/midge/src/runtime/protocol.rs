@@ -664,6 +664,7 @@ impl TestRuntimeMsg {
 pub struct LocalCapture {
     pub(super) catalog: cntryl_midge_durability::selection::local::CatalogHandle,
     pub(super) prefix: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+    pub(super) allow_synced_tail: bool,
     pub(crate) memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
 }
 
@@ -678,7 +679,9 @@ impl LocalCapture {
         if root.epoch != prefix.writer_epoch
             || root.sequence_limit != prefix.sequence_limit
             || !root.active.is_some_and(|active| {
-                active.segment == prefix.segment_id && active.end == prefix.end_offset
+                active.segment == prefix.segment_id
+                    && (active.end == prefix.end_offset
+                        || (self.allow_synced_tail && active.end > prefix.end_offset))
             })
         {
             return Err(MidgeError::Fenced(

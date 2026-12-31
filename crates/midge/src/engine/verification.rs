@@ -131,7 +131,7 @@ fn verification_health(
 }
 
 pub(crate) enum CapturedSelection {
-    Local(Box<LocalSelection>, ResourceBudget),
+    Local(Box<LocalSelection>, Box<crate::runtime::LocalCapture>),
     Cloud(Box<CloudBackupCut>),
     Inspection(Box<CloudInspection>),
 }
@@ -271,7 +271,7 @@ impl VerificationBarrierGuard {
                     pending_barrier.health = health;
                     pending_barrier.sequence = sequence;
                     pending_barrier.selected =
-                        Some(CapturedSelection::Local(Box::new(selected), capture.memory));
+                        Some(CapturedSelection::Local(Box::new(selected), capture));
                     return Ok(pending_barrier);
                 }
                 Some(crate::runtime::RuntimeResponse::StorageVerificationBarrier {
@@ -366,6 +366,40 @@ fn release_abandoned_barrier(runtime_handle: &crate::runtime::RuntimeHandle, tok
     }
 }
 
+// A buffered suffix can become durable once while the barrier defers new
+// writes. Reacquire from the owning journal and verify the complete successor
+// under the original deadline. Offline inspection and backup stay exact.
+fn inspect_local(
+    selected: &LocalSelection,
+    capture: &crate::runtime::LocalCapture,
+    deadline: cntryl_midge_core::common::OperationDeadline,
+) -> MidgeResult<local::Inspection> {
+    let error = match selected.inspect(&capture.memory, deadline) {
+        Err(error @ MidgeError::Fenced(_)) => error,
+        other => return other,
+    };
+    let next = capture.selected(deadline.remaining())?;
+    let before = selected.root();
+    let after = next.root();
+    if !before
+        .active
+        .zip(after.active)
+        .is_some_and(|(old, new)| old.segment == new.segment && old.end < new.end)
+    {
+        return Err(error);
+    }
+    after.validate_after(before)?;
+    let mut expected = before.clone();
+    expected.active = after.active;
+    expected.generation = after.generation;
+    expected.predecessor = after.predecessor;
+    expected.publication = after.publication;
+    if after != &expected {
+        return Err(error);
+    }
+    next.inspect(&capture.memory, deadline)
+}
+
 pub(super) fn verify_storage_online(
     runtime_handle: &crate::runtime::RuntimeHandle,
     root: Arc<dyn Fs>,
@@ -407,9 +441,10 @@ pub(super) fn verify_storage_online(
                 {
                     Err(MidgeError::Fenced("foreign local verification cut".into()))
                 }
-                Some(CapturedSelection::Local(selection, memory)) => selection
-                    .inspect(memory, deadline)
-                    .map(|cut| selected_report(&cut, Some(runtime_health))),
+                Some(CapturedSelection::Local(selection, capture)) => {
+                    inspect_local(selection, capture, deadline)
+                        .map(|cut| selected_report(&cut, Some(runtime_health)))
+                }
                 None => Err(MidgeError::Fenced(format!(
                     "verification requires a selected FORMAT 12 cut for '{}'",
                     db_path.display()
