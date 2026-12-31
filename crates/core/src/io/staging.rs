@@ -534,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn should_order_the_staged_file_before_rename_and_wait_for_the_directory_sync() {
+    fn should_durably_publish_a_replacement_using_ordered_staging() {
         // Arrange
         let fs = Arc::new(RecordingFs::new(false));
         let events = Arc::clone(&fs.events);
