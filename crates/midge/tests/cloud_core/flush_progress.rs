@@ -209,8 +209,12 @@ fn should_acknowledge_a_later_strict_commit_while_cloud_flush_verifies_hot_key_v
     // Assert
     sealed.expect("later WAL must seal before releasing coverage verification")?;
     flushed?;
+    // Recover only the remote state left by this flush. A clean shutdown
+    // would flush the later write and could hide a wrongly retired WAL suffix.
+    let published = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
     engine.shutdown(Duration::from_secs(30))?;
-    let reopened = Engine::open(options(fresh.path(), &store, &clock, 32 * MIB).build()?)?;
+    clock.advance(Duration::from_secs(90));
+    let reopened = Engine::open(options(fresh.path(), &published, &clock, 32 * MIB).build()?)?;
     let read = reopened.begin_tx(
         reopened
             .get_column_family("default")
