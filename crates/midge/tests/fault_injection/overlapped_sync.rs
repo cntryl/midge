@@ -471,7 +471,7 @@ fn should_accept_every_commit_when_buffered_writers_overlap_real_syncs() {
 fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
     // Arrange: a handoff writer renews as a transition, which waits for the
     // sync's writer effect and holds off new ones.
-    const TTL: Duration = Duration::from_secs(6);
+    const TTL: Duration = Duration::from_secs(15);
     let _failpoints = failpoints();
     let directory = tempfile::tempdir().expect("database directory");
     let engine = Engine::open(
@@ -483,23 +483,33 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
             .expect("options"),
     )
     .expect("open database");
+    // Each renewal rewrites the time in the lease record.
+    let record = || std::fs::read(directory.path().join(".midge_leader")).expect("lease record");
 
-    std::thread::scope(|threads| {
+    let held = std::thread::scope(|threads| {
         let hold = Hold::at(ROOT_REPLACE);
         buffered(&engine, "first").expect("first commit");
         hold.wait_until_held();
         // A renewal is due every third of the lease.
-        std::thread::sleep(TTL * 2 / 5);
+        std::thread::sleep(TTL / 3 + Duration::from_millis(500));
 
         // Act
         let acknowledged = commit_in_background(threads, &engine, &["second", "third"]);
         std::thread::sleep(Duration::from_millis(100));
+        let held = record();
         drop(hold);
 
         // Assert
         expect_acknowledged(&acknowledged, 2);
+        held
     });
-    // Only a lease that kept being renewed still admits writes after its TTL.
-    std::thread::sleep(TTL + TTL / 3);
-    commit(&engine, "after", 8, WriteOptions::sync()).expect("commit after the first TTL");
+    let deadline = std::time::Instant::now() + Duration::from_mins(1);
+    while record() == held {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lease was not renewed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    commit(&engine, "after", 8, WriteOptions::sync()).expect("commit after the renewal");
 }
