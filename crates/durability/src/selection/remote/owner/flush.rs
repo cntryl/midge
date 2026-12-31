@@ -151,11 +151,13 @@ impl CloudFlushHandle {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Arc<CloudSelection>, TableId)> {
-        self.publish_observed(task, memory, deadline, || {})
+        self.publish_observed(task, memory, deadline, || *deadline)
     }
 
     /// Signal the transition from building verified remote objects to
     /// publishing their immutable proofs through the control worker.
+    /// `deadline` bounds staging; `on_staged` returns the deadline for the
+    /// coverage check and publication that follow it.
     ///
     /// # Errors
     /// Propagates the same staging and publication failures as [`Self::publish`].
@@ -164,23 +166,24 @@ impl CloudFlushHandle {
         task: CloudFlush,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
-        on_staged: impl FnOnce(),
+        on_staged: impl FnOnce() -> OperationDeadline,
     ) -> MidgeResult<(Arc<CloudSelection>, TableId)> {
         self.control.check(&task.installed, &task.fs, deadline)?;
         if task.installed.catalog().family_frontier(task.family)? >= task.through {
             return Err(MidgeError::WriteConflict("stale cloud flush cut".into()));
         }
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
-        let staged = task.stage(self, memory, deadline)?;
-        on_staged();
+        let mut staged = task.stage(self, memory, deadline)?;
+        staged.deadline = on_staged();
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
-        let checked = self.check_staged(staged, memory, deadline)?;
+        let publication = staged.deadline;
+        let checked = self.check_staged(staged, memory, &publication)?;
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
         }
-        let receipt = self
-            .control
-            .submit(deadline, |reply| Command::Flush(Box::new(checked), reply))?;
+        let receipt = self.control.submit(&publication, |reply| {
+            Command::Flush(Box::new(checked), reply)
+        })?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::flush_worker::after_control_metadata_publication"
         );

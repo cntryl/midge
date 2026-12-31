@@ -21,6 +21,9 @@ pub(crate) struct CloudFlushTask {
     pub flush: CloudFlush,
     pub previous: Arc<SstReadView>,
     pub timeout: Duration,
+    /// A fresh budget for proving and publishing what was staged. Without
+    /// one, `timeout` covers the whole flush.
+    pub publish_budget: Option<Duration>,
     pub memory: EngineMemory,
 }
 
@@ -85,9 +88,19 @@ impl CloudFlushTask {
         }
         let installed = Arc::clone(&self.flush.installed);
         let fs = Arc::clone(&self.flush.fs);
-        let (selected, table) = self
-            .handle
-            .publish_observed(self.flush, budget, deadline, on_staged)?;
+        let publish_budget = self.publish_budget;
+        let mut publication = *deadline;
+        let (selected, table) =
+            self.handle
+                .publish_observed(self.flush, budget, deadline, || {
+                    on_staged();
+                    // Build and upload grow with the output. What follows must
+                    // not be left with whatever they did not use.
+                    if let Some(budget) = publish_budget {
+                        publication = OperationDeadline::from_budget(budget);
+                    }
+                    publication
+                })?;
         // The remote edit is durable. A failed open must keep the source
         // frozen and force reconciliation, never a second publication.
         check_flush_delta(&installed, &selected, table, self.identity)
@@ -99,7 +112,7 @@ impl CloudFlushTask {
                     &self.previous,
                     &fs,
                     &self.memory,
-                    deadline,
+                    &publication,
                 )?;
                 Ok(CloudFlushReceipt {
                     table,
