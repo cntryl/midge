@@ -106,10 +106,10 @@ impl Page {
         Ok(())
     }
 
-    fn append(mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
+    fn append(&mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
         self.entries.push(entry);
         if self.entries.len() <= PAGE_ENTRIES {
-            if let Ok(bytes) = wire::encode(MAGIC, &self) {
+            if let Ok(bytes) = wire::encode(MAGIC, self) {
                 return Ok(bytes);
             }
         }
@@ -120,7 +120,7 @@ impl Page {
         self.previous = old;
         let newest = self.entries.pop().ok_or_else(|| invalid("empty history"))?;
         self.entries = vec![newest];
-        wire::encode(MAGIC, &self)
+        wire::encode(MAGIC, self)
     }
 }
 

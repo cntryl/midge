@@ -2,7 +2,7 @@
 //! the only membership proof. A completed upload by itself is invisible.
 use super::{
     invalid, load_pages, wal, Kind, Link, MidgeResult, Page, Prefix, Reference, Root, Sealed,
-    Summary, Transaction, TxnBatchRecord, MAGIC, MAX_ROOT_BYTES,
+    Summary, Transaction, TxnBatchRecord, MAGIC, MAX_CONTROL_BYTES, MAX_ROOT_BYTES,
 };
 use crate::selection::{objects, Catalog};
 use crate::wal::frame::WAL_MAX_RECORD_LEN;
@@ -178,22 +178,49 @@ pub(in crate::selection) fn verify_upload(
 ) -> MidgeResult<UploadProof> {
     let head = identity(io, prefix)?;
     let version = objects::version(&head)?;
+    prove(version, floor, |visit| {
+        scan(io, root, prefix, previous, head, ScanLimits::DEFAULT, visit)
+    })
+}
+
+/// Prove a segment from the bytes that the caller has just uploaded and the
+/// provider has confirmed it holds, without downloading them again.
+pub(in crate::selection) fn prove_uploaded(
+    io: &BlockingCloud<'_>,
+    root: &Root,
+    prefix: Prefix,
+    previous: Option<Link>,
+    floor: u64,
+    mut bytes: &[u8],
+) -> MidgeResult<UploadProof> {
+    let version = objects::version(&identity(io, prefix)?)?;
+    prove(version, floor, |visit| {
+        wal::scan_stream(
+            &mut bytes,
+            root,
+            prefix,
+            previous,
+            ScanLimits::DEFAULT.max_frame_bytes,
+            visit,
+        )
+    })
+}
+
+type Visit<'a> = &'a mut dyn FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>;
+
+fn prove(
+    version: String,
+    floor: u64,
+    scan: impl FnOnce(Visit<'_>) -> MidgeResult<Summary>,
+) -> MidgeResult<UploadProof> {
     let mut first = std::collections::BTreeMap::new();
-    let summary = scan(
-        io,
-        root,
-        prefix,
-        previous,
-        head,
-        ScanLimits::DEFAULT,
-        |txn, _| {
-            if txn.begin <= floor {
-                return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
-            }
-            first.entry(txn.family).or_insert(txn);
-            Ok(())
-        },
-    )?;
+    let summary = scan(&mut |txn, _| {
+        if txn.begin <= floor {
+            return Err(invalid("WAL uses a sequence reserved by an earlier writer"));
+        }
+        first.entry(txn.family).or_insert(txn);
+        Ok(())
+    })?;
     Ok(UploadProof {
         summary,
         version,
@@ -209,20 +236,35 @@ pub(in crate::selection) struct Pages {
     pub chain: Vec<Reference>,
 }
 
+/// The head page that this writer stored, with the chain it verified. It saves
+/// reading them again while the candidate still names that exact page.
+pub(in crate::selection) struct Head {
+    page: Page,
+    /// Newest first; the first entry names `page`.
+    chain: Vec<Reference>,
+}
+
+/// Link a sealed segment into the candidate's chain. `head` is consumed, and
+/// the returned one describes the new chain: keep it only once the candidate
+/// is known to be selected.
 pub(in crate::selection) fn extend(
     io: &BlockingCloud<'_>,
+    head: Option<Head>,
     candidate: &mut Root,
     prefix: Prefix,
     link: Link,
     version: String,
-) -> MidgeResult<Pages> {
+) -> MidgeResult<(Pages, Head)> {
     if objects::version(&identity(io, prefix)?)? != version {
         return Err(invalid("staged WAL changed before publication"));
     }
     let id = candidate.publication;
-    let mut page = match &candidate.wal {
-        Some(old) => read_page(io, candidate, old)?,
-        None => Page {
+    let known = head.filter(|head| head.chain.first() == candidate.wal.as_ref());
+    let (known, older) = known.map(|head| (head.page, head.chain)).unzip();
+    let mut page = match (known, &candidate.wal) {
+        (Some(page), _) => page,
+        (None, Some(old)) => read_page(io, candidate, old)?,
+        (None, None) => Page {
             database: candidate.database,
             id,
             depth: 1,
@@ -230,6 +272,7 @@ pub(in crate::selection) fn extend(
             entries: vec![],
         },
     };
+    let depth = page.depth;
     page.id = id;
     let entry = Sealed {
         end: prefix.end,
@@ -241,11 +284,34 @@ pub(in crate::selection) fn extend(
     let (reference, head) = objects::store_with_identity(io, Kind::WalHistory, id, &bytes)?;
     candidate.wal = Some(reference.clone());
     candidate.validate()?;
-    Ok(Pages {
+    let chain = match older {
+        // A new depth links the old head; otherwise the new page replaces it.
+        Some(older) => {
+            let replaced = usize::from(page.depth == depth);
+            let chain: Vec<_> = std::iter::once(reference.clone())
+                .chain(older.into_iter().skip(replaced))
+                .collect();
+            check_budget(candidate, &chain)?;
+            chain
+        }
+        None => check_extent(io, candidate)?,
+    };
+    let pages = Pages {
         previous,
         stored: vec![(reference, head)],
-        chain: check_extent(io, candidate)?,
-    })
+        chain: chain.clone(),
+    };
+    Ok((pages, Head { page, chain }))
+}
+
+/// The size limit of [`load_pages`], for a chain that is already verified.
+fn check_budget(root: &Root, chain: &[Reference]) -> MidgeResult<()> {
+    let fixed = root.manifest.length + root.intents.length;
+    let extent = chain.iter().fold(fixed, |sum, page| sum + page.length);
+    if extent > MAX_CONTROL_BYTES {
+        return Err(invalid("WAL history exceeds recovery budget"));
+    }
+    Ok(())
 }
 
 /// The newest sealed link, without reading any segment body.
