@@ -428,17 +428,9 @@ impl EventLoop {
             let _ = self.drain_pending_writes(msg_rx, MAX_DRAIN_WRITES_BEFORE_SYNC);
         }
 
-        if self.wal_group_in_flight() {
-            return;
-        }
-        // Empty physical prefixes still need the synchronous generation
-        // barrier to complete their waiters.
-        let result = if self.can_pipeline_buffered_sync() {
-            self.start_buffered_sync()
-        } else {
-            self.sync_wal_generation(CompletionSource::WalSync)
-        };
-        if let Err(error) = result {
+        // Always sync: the paired operation advances the generation even with
+        // zero bytes and completes every waiter sealed into the old generation.
+        if let Err(error) = self.sync_wal_generation(CompletionSource::WalSync) {
             tracing::warn!(%error, "failed to sync batched WAL");
         }
     }

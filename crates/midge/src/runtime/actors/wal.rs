@@ -185,17 +185,6 @@ impl PendingStrictAppend {
 }
 
 impl PendingStrictSync {
-    pub(crate) fn deadline(&self) -> cntryl_midge_core::common::OperationDeadline {
-        self.deadline
-    }
-
-    pub(crate) fn register_receipt<'a>(
-        &'a self,
-        select: &mut crossbeam::channel::Select<'a>,
-    ) -> usize {
-        self.physical.register_receipt(select)
-    }
-
     pub(crate) fn poll(
         &self,
     ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::WalSyncCompletion>> {
@@ -349,7 +338,6 @@ impl WalRotationReceipt {
 /// Actor handling WAL operations
 pub struct WalActor {
     io: WalIoState,
-    buffered_preparation: Option<transaction::BufferedPreparation>,
     /// Logical fencing cannot detach or synchronously join an admitted worker
     /// while the runtime still needs to service completion/control messages.
     fenced_writer: Option<Box<dyn WalWriter>>,
@@ -784,7 +772,6 @@ impl WalActor {
             leader_store: None,
             leader_holder_id: String::new(),
             sync_authority_prevalidated: false,
-            buffered_preparation: None,
             max_replayable_txn_bytes: None,
         };
 

@@ -9,7 +9,6 @@ use super::{
     TXN_APPEND_BATCH_NO_SPACE_FAILPOINT_DISABLED_REQUEST_ID,
     TXN_APPEND_BATCH_NO_SPACE_FAILPOINT_REQUEST_ID,
 };
-use crate::runtime::memory::MemtableGrowthBound;
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
@@ -30,39 +29,7 @@ struct TransactionValidation<'a> {
     conflict_policy: crate::runtime::ConflictPolicy,
 }
 
-/// Read-only work reusable when the same immutable request reaches admission.
-/// The family and current memtable still have to be checked at that point.
-pub(super) struct BufferedPreparation {
-    request_id: u64,
-    family: u32,
-    growth: MemtableGrowthBound,
-}
-
 impl WalActor {
-    pub(crate) fn prepare_buffered_transaction(
-        &mut self,
-        request_id: u64,
-        ops: &[crate::runtime::TransactionOp],
-        policy: Option<DurabilityPolicy>,
-    ) {
-        if ops.is_empty() || policy.unwrap_or(self.durability_policy) != DurabilityPolicy::Batched {
-            return;
-        }
-        let mut growth = MemtableGrowthBound::default();
-        let families = ops.iter().map(|op| {
-            growth.add(op);
-            crate::runtime::transaction_spill::op_cf_id(op)
-        });
-        if let Ok(family) = Self::transaction_family(families) {
-            self.buffered_preparation = Some(BufferedPreparation {
-                request_id,
-                family,
-                growth,
-            });
-            cntryl_midge_core::failpoints::fail_point!("midge::wal::after_buffered_preparation");
-        }
-    }
-
     /// Apply a transaction's operations to the WAL as a single atomic unit.
     ///
     /// This method:
@@ -199,11 +166,22 @@ impl WalActor {
         let effective_durability = durability_policy.unwrap_or(self.durability_policy);
         self.ensure_write_durability_available(state, effective_durability)?;
 
-        let preparation = self
-            .buffered_preparation
-            .take()
-            .filter(|prepared| prepared.request_id == request_id);
-        let cf_id = Self::admit_transaction_family(state, &ops, preparation.as_ref())?;
+        for op in &ops {
+            let cf_id = match op {
+                crate::runtime::TransactionOp::Put { cf_id, .. }
+                | crate::runtime::TransactionOp::Delete { cf_id, .. }
+                | crate::runtime::TransactionOp::DeleteRange { cf_id, .. } => *cf_id,
+            };
+            if !state.column_families.contains_key(&cf_id) {
+                return Err(MidgeError::InvalidArgument(format!(
+                    "column family {cf_id} does not exist"
+                )));
+            }
+        }
+
+        let cf_id =
+            Self::transaction_family(ops.iter().map(crate::runtime::transaction_spill::op_cf_id))?;
+        Self::ensure_family_accepts_writes(state, cf_id)?;
         Self::validate_transaction_preconditions(
             state,
             self.read_diagnostics.clone(),
@@ -217,16 +195,10 @@ impl WalActor {
             proof,
         )?;
         let memory_growth = if state.memory.is_some() {
-            let growth = preparation.map_or_else(
-                || {
-                    let mut growth = MemtableGrowthBound::default();
-                    for operation in &ops {
-                        growth.add(operation);
-                    }
-                    growth
-                },
-                |prepared| prepared.growth,
-            );
+            let mut growth = crate::runtime::memory::MemtableGrowthBound::default();
+            for operation in &ops {
+                growth.add(operation);
+            }
             growth.reserve(state, cf_id)?
         } else {
             None
@@ -643,34 +615,6 @@ impl WalActor {
             }
         }
         Ok(())
-    }
-
-    fn admit_transaction_family(
-        state: &RuntimeState,
-        ops: &[crate::runtime::TransactionOp],
-        preparation: Option<&BufferedPreparation>,
-    ) -> MidgeResult<u32> {
-        use crate::runtime::transaction_spill::op_cf_id;
-        let ensure_exists = |cf_id| {
-            if state.column_families.contains_key(&cf_id) {
-                Ok(())
-            } else {
-                Err(MidgeError::InvalidArgument(format!(
-                    "column family {cf_id} does not exist"
-                )))
-            }
-        };
-        let family = if let Some(prepared) = preparation {
-            ensure_exists(prepared.family)?;
-            prepared.family
-        } else {
-            for op in ops {
-                ensure_exists(op_cf_id(op))?;
-            }
-            Self::transaction_family(ops.iter().map(op_cf_id))?
-        };
-        Self::ensure_family_accepts_writes(state, family)?;
-        Ok(family)
     }
 
     /// The one column family a transaction's operations write. A transaction
