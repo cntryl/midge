@@ -10,6 +10,7 @@ const HEAD: u32 = 4;
 struct RemoteObject {
     object: Object,
     retained: Option<mpsc::Sender<Arc<ResourceReservation>>>,
+    on_read: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
 }
 
 impl ReadFile for RemoteObject {
@@ -37,6 +38,9 @@ impl ReadFile for RemoteObject {
                 let _ = retained.send(reservation);
             }
         }
+        if let Some(on_read) = &self.on_read {
+            on_read(offset, len);
+        }
         self.object.read_at(offset, len)
     }
 }
@@ -47,7 +51,11 @@ fn remote_cursor(
     retained: Option<mpsc::Sender<Arc<ResourceReservation>>>,
 ) -> MidgeResult<CompactionCursors> {
     Reader::open(
-        Box::new(RemoteObject { object, retained }),
+        Box::new(RemoteObject {
+            object,
+            retained,
+            on_read: None,
+        }),
         [1; 16],
         4,
         pool.clone().into(),
@@ -111,6 +119,80 @@ fn should_reclaim_only_idle_compaction_bytes_when_a_sibling_needs_memory() -> Mi
         assert!(cursor.next().is_none());
     }
     drop((first, second));
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_keep_sharing_range_decodes_when_a_fetched_window_blocks_range_scratch() -> MidgeResult<()>
+{
+    // Arrange: each large tombstone gets its own frame. The first two
+    // requested keys share a frame and the third needs the adjacent frame.
+    let ranges: Vec<_> = (0..32_u8)
+        .map(|index| {
+            let mut start = vec![0; 1600];
+            let mut end = vec![0; 1600];
+            start[0] = index * 2;
+            end[0] = index * 2 + 1;
+            RangeTombstone::new(start, end, u64::from(index) + 1)
+        })
+        .collect();
+    let object = table([], &ranges);
+    let pool = ResourceBudget::new(1024 * 1024);
+    let pressure = Arc::new(parking_lot::Mutex::new(None));
+    let on_read = {
+        let pool = pool.clone();
+        let pressure = Arc::clone(&pressure);
+        move |offset, length| {
+            if offset == 0 && length > 4096 {
+                let mut held = pressure.lock();
+                assert!(held.is_none());
+                // Leave room for one decoded frame while the merged bytes
+                // are held. Copying the range bounds needs additional space.
+                let one_frame = usize::try_from(length / 2).unwrap();
+                *held = Some(
+                    pool.reserve(pool.limit() - pool.used() - one_frame, "concurrent read")
+                        .unwrap(),
+                );
+            }
+        }
+    };
+    let reader = Reader::open(
+        Box::new(RemoteObject {
+            object,
+            retained: None,
+            on_read: Some(Box::new(on_read)),
+        }),
+        [1; 16],
+        4,
+        pool.clone().into(),
+    )?
+    .without_cache();
+    let mut covers = Vec::new();
+
+    // Act
+    let shared = reader.try_batch_raw_states(
+        &[&[0, 1], &[0, 2], &[2, 1]],
+        u64::MAX,
+        |_, point, cover, _| {
+            assert_eq!(point, KeyState::Absent);
+            covers.push(cover);
+            Ok(())
+        },
+    )?;
+
+    // Assert
+    assert!(
+        pressure.lock().is_some(),
+        "the first read must have been coalesced"
+    );
+    assert!(
+        shared,
+        "dropping the window must let the grouped read finish"
+    );
+    assert_eq!(covers, [Some(1), Some(1), Some(2)]);
+    assert_eq!(reader.read_counts().1, 2);
+    drop((reader, pressure));
     assert_eq!(pool.used(), 0);
     Ok(())
 }

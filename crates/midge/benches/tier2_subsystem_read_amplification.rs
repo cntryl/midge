@@ -3,6 +3,8 @@
 //! Each sample opens a local Engine with three overlapping L0 SSTs. Fixture
 //! construction and metric snapshots are outside the timed read workload.
 
+#[path = "./bench_support/batch_get.rs"]
+mod batch_get;
 #[path = "./bench_support/read_amp.rs"]
 mod read_amp;
 
@@ -256,6 +258,70 @@ fn long_scan(ctx: &mut StressContext) {
         ObservationUnit::Count,
         ObservationDirection::Informational,
     );
+}
+
+fn batch_get_on_disk(ctx: &mut StressContext, cloud: bool, scattered: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let (profile, builder) = if cloud {
+        (
+            "simulated_cloud_cold",
+            cntryl_midge::OpenOptions::cloud_simulated(directory.path(), "bench", "batch-get"),
+        )
+    } else {
+        (
+            "local_warm",
+            cntryl_midge::OpenOptions::local(directory.path()),
+        )
+    };
+    batch_get::run(ctx, profile, builder, scattered);
+}
+
+#[stress(
+    tier = 2,
+    role = "diagnostic",
+    metadata(
+        component = "engine_read_amplification",
+        scenario = "batch_get_local_clustered"
+    )
+)]
+fn batch_get_local_clustered(ctx: &mut StressContext) {
+    batch_get_on_disk(ctx, false, false);
+}
+
+#[stress(
+    tier = 2,
+    role = "diagnostic",
+    metadata(
+        component = "engine_read_amplification",
+        scenario = "batch_get_local_scattered"
+    )
+)]
+fn batch_get_local_scattered(ctx: &mut StressContext) {
+    batch_get_on_disk(ctx, false, true);
+}
+
+#[stress(
+    tier = 2,
+    role = "diagnostic",
+    metadata(
+        component = "engine_read_amplification",
+        scenario = "batch_get_cloud_clustered"
+    )
+)]
+fn batch_get_cloud_clustered(ctx: &mut StressContext) {
+    batch_get_on_disk(ctx, true, false);
+}
+
+#[stress(
+    tier = 2,
+    role = "diagnostic",
+    metadata(
+        component = "engine_read_amplification",
+        scenario = "batch_get_cloud_scattered"
+    )
+)]
+fn batch_get_cloud_scattered(ctx: &mut StressContext) {
+    batch_get_on_disk(ctx, true, true);
 }
 
 stress_main!();

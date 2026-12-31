@@ -67,7 +67,7 @@ pub(super) struct PointReadWalk {
 }
 
 impl PointReadWalk {
-    fn new(snapshot_seq: u64, observe: Observe) -> Self {
+    pub(super) fn new(snapshot_seq: u64, observe: Observe) -> Self {
         Self {
             snapshot_seq,
             observe,
@@ -94,7 +94,11 @@ impl PointReadWalk {
         state_seq.max(self.covering_tombstone_seq)
     }
 
-    fn visit_memtable(&mut self, memtable: &SkipListMemtable, key: &[u8]) -> MidgeResult<()> {
+    pub(super) fn visit_memtable(
+        &mut self,
+        memtable: &SkipListMemtable,
+        key: &[u8],
+    ) -> MidgeResult<()> {
         let state = memtable.get_raw_key_state_at(key, self.snapshot_seq);
         ReadSnapshot::merge_best_state(&mut self.best_state, state)?;
         self.covering_tombstone_seq = self
@@ -109,6 +113,13 @@ impl PointReadWalk {
         file_meta: &FileMeta,
         key: &[u8],
     ) -> MidgeResult<()> {
+        self.record_sst_candidate(snapshot, file_meta);
+        let reader = snapshot.scan_reader(file_meta)?;
+        let (state, covered, blocks) = reader.raw_state_at_with_stats(key, self.snapshot_seq)?;
+        self.merge_sst(snapshot, file_meta, state, covered, blocks)
+    }
+
+    pub(super) fn record_sst_candidate(&self, snapshot: &ReadSnapshot, file_meta: &FileMeta) {
         if self.observe == Observe::Reads {
             file_meta.record_read();
             snapshot
@@ -116,8 +127,16 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
         }
-        let reader = snapshot.scan_reader(file_meta)?;
-        let (state, covered, blocks) = reader.raw_state_at_with_stats(key, self.snapshot_seq)?;
+    }
+
+    pub(super) fn merge_sst(
+        &mut self,
+        snapshot: &ReadSnapshot,
+        file_meta: &FileMeta,
+        state: KeyState,
+        covered: Option<u64>,
+        blocks: u64,
+    ) -> MidgeResult<()> {
         self.ssts_touched = self.ssts_touched.saturating_add(1);
         if file_meta.level == 0 {
             self.l0_ssts_touched = self.l0_ssts_touched.saturating_add(1);
@@ -133,6 +152,12 @@ impl PointReadWalk {
         }
         self.covering_tombstone_seq = self.covering_tombstone_seq.max(covered);
         Ok(())
+    }
+
+    pub(super) fn skips(&self, file: &FileMeta) -> bool {
+        file.largest_seq
+            .zip(self.decided_sequence())
+            .is_some_and(|(max, best)| best > max)
     }
 
     /// The visible value, or `None` when the newest version is a tombstone,
@@ -155,6 +180,13 @@ impl PointReadWalk {
             _ => None,
         }
     }
+}
+
+pub(super) fn selected_candidate_order(file: &FileMeta) -> (std::cmp::Reverse<u64>, &str) {
+    (
+        std::cmp::Reverse(file.largest_seq.unwrap_or(u64::MAX)),
+        &file.name,
+    )
 }
 
 /// End (exclusive) of the group that starts at `candidates[start]`.
@@ -256,16 +288,11 @@ impl ReadSnapshot {
         if self.sst_view.selected.is_some() {
             // The verified upper bound includes both points and ranges.
             // Ties must participate in equal-sequence conflict detection.
-            candidates.sort_unstable_by_key(|file| {
-                std::cmp::Reverse(file.largest_seq.unwrap_or(u64::MAX))
+            candidates.sort_unstable_by(|left, right| {
+                selected_candidate_order(left).cmp(&selected_candidate_order(right))
             });
             for file in &candidates {
-                if extent == Extent::FirstHit
-                    && file
-                        .largest_seq
-                        .zip(walk.decided_sequence())
-                        .is_some_and(|(max, best)| best > max)
-                {
+                if extent == Extent::FirstHit && walk.skips(file) {
                     break;
                 }
                 walk.visit_sst(self, file, key)?;

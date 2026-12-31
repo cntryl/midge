@@ -21,7 +21,7 @@ mod tests;
 pub(super) const MAX_DEPTH: u32 = 4;
 pub(super) const PARTITION: usize = 32 * 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Child {
     pub handle: BlockHandle,
     pub ordinal: u32,
@@ -161,12 +161,24 @@ pub(super) struct PointProbe<'a> {
     pub record: PointRecord<'a>,
 }
 
+impl PointProbe<'_> {
+    pub fn continuation(&self, key: &[u8]) -> Option<u64> {
+        (self.upper == key).then_some(self.record.sequence)
+    }
+}
+
 pub(super) struct RangeRecord<'a> {
     pub start: &'a [u8],
     pub end: &'a [u8],
     pub min: u64,
     pub max: u64,
     pub child: Child,
+}
+
+impl RangeRecord<'_> {
+    pub fn can_cover(&self, key: &[u8], snapshot: u64, deciding_sequence: u64) -> bool {
+        self.end > key && self.min <= snapshot && self.max >= deciding_sequence
+    }
 }
 
 impl Directory {
@@ -417,6 +429,19 @@ impl Directory {
             return Ok(search.probe(&self.filters, index));
         }
         self.next_probe(index, scratch)
+    }
+
+    pub fn point_at_for_lookup<'a>(
+        &'a self,
+        index: usize,
+        scratch: &'a mut PointFenceScratch<'_>,
+    ) -> MidgeResult<PointProbe<'a>> {
+        if self.point_search.is_none() && self.depth == 0 {
+            for i in index - index % RESTART_INTERVAL..index {
+                self.extend_fence(i, scratch)?;
+            }
+        }
+        self.next_point_for_lookup(index, scratch)
     }
 
     /// Find the first (key ascending, sequence descending) fence at or

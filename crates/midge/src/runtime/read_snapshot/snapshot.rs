@@ -1,4 +1,4 @@
-use super::point_read::{Extent, Observe};
+use super::point_read::{Extent, Observe, PointReadWalk};
 #[cfg(test)]
 use super::BTreeMap;
 #[cfg(test)]
@@ -113,6 +113,13 @@ impl ReadSnapshot {
     /// hold only older versions. `read_amp_metrics` counts the SSTs touched.
     pub fn get_bytes(&self, key: &[u8], seq: u64) -> MidgeResult<Option<bytes::Bytes>> {
         let walk = self.walk_point(key, seq, Observe::Reads, Extent::FirstHit)?;
+        self.record_point_walk(&walk);
+        #[cfg(any(test, feature = "internal-testing"))]
+        self.audit_point_walk(key, seq, &walk)?;
+        Ok(walk.resolve(self.read_time_millis))
+    }
+
+    pub(super) fn record_point_walk(&self, walk: &PointReadWalk) {
         self.diagnostics.read_amp_metrics().record_read(
             walk.ssts_touched,
             walk.l0_ssts_touched,
@@ -126,9 +133,6 @@ impl ReadSnapshot {
                 .engine_counters()
                 .record_read_sst_probes(walk.ssts_touched);
         }
-        #[cfg(any(test, feature = "internal-testing"))]
-        self.audit_point_walk(key, seq, &walk)?;
-        Ok(walk.resolve(self.read_time_millis))
     }
 
     /// Perform a point read on this snapshot.

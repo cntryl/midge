@@ -28,17 +28,23 @@ fn should_detect_range_conflict_from_newer_range_tombstone_in_sst() -> MidgeResu
 fn should_reject_conflicting_equal_sequence_ssts_across_reads() {
     // Arrange
     let mut database = Database::new();
-    database.publish(0, &[put(b"key", b"value", 5)], &[]);
+    database.publish(
+        0,
+        &[put(b"key", b"value", 5), put(b"neighbor", b"value", 4)],
+        &[],
+    );
     database.publish(0, &[(b"key", None, 5, None)], &[]);
     let snapshot = database.snapshot();
 
     // Act
     let point = snapshot.get(b"key", u64::MAX);
+    let batch = snapshot.batch_get_bytes(&[b"key", b"neighbor"], u64::MAX, &mut [None, None]);
     let range = snapshot.range_scan(b"", b"", u64::MAX);
     let first = snapshot.state_scan(None, None, false, u64::MAX).next();
 
     // Assert
     assert!(matches!(point, Err(MidgeError::Corruption(_))));
+    assert!(matches!(batch, Err(MidgeError::Corruption(_))));
     assert!(matches!(range, Err(MidgeError::Corruption(_))));
     assert!(matches!(first, Some(Err(MidgeError::Corruption(_)))));
 }
