@@ -9,8 +9,26 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Changed
+
+- Buffered local commits continue while a batched WAL sync runs (#1554). Until
+  that sync completes, a crash can also lose up to 4 MiB of later buffered
+  writes, plus the transaction that crosses the limit. `sync()` is unchanged.
+- A backup on a replaced cloud writer can fail with `Fenced`, because the new
+  writer may delete WAL that the backup still needs (#1548).
+- Shutdown can wait for a running cloud flush for about twice
+  `storage_io_timeout`, within the caller's own budget (#1561).
+
 ### Fixed
 
+- Cloud writers delete replaced roots and WAL history without waiting for a
+  flush, and delete what an earlier writer left behind (#1547, #1548).
+- Cloud flush publication has its own storage budget, and an SST above the
+  upload limit is no longer built in full first (#1561).
+- A strict cloud commit no longer downloads the segment that it uploaded.
+- Finished SSTs and retired WAL segments are hashed on worker threads (#1551).
+- A commit is not refused for memory that only its own snapshot holds (#1536).
+- Point reads, commits and SST writes make fewer allocations (#1489).
 - Cloud WAL seals can complete while a flush verifies its frozen rows (#1549).
 - Whole-object cloud uploads use bounded SST partitions so a large memtable
   can flush within the upload budget (#1546).
