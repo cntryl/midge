@@ -7,6 +7,7 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::propertylist::{create_with_data, kCFPropertyListImmutable, CFPropertyList};
 use core_foundation::string::CFString;
 use core_foundation::ConcreteCFType;
+use std::ffi::c_void;
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::Read;
@@ -98,13 +99,8 @@ fn verify_data_mount() -> Option<VerifiedMount> {
     let identity = data_mount(&directory)?;
     let volume = disk_info(&identity.device)?;
     let physical = sole_physical_store(&volume, &identity.device)?;
-    let properties = disk_info(&physical)?;
-    let whole_disk = string_field(&properties, "ParentWholeDisk")?;
-    if !whole_disk.strip_prefix("disk").is_some_and(is_digits)
-        || !internal_apple_media(&properties, &physical)
-    {
-        return None;
-    }
+    let inventory = diskutil_properties(&["list", "-plist", "internal", "physical", &physical])?;
+    let whole_disk = internal_physical_disk(&inventory, &physical)?;
     let whole = disk_info(&whole_disk)?;
     if !internal_apple_media(&whole, &whole_disk)
         || !field::<CFBoolean>(&whole, "WholeDisk").is_some_and(bool::from)
@@ -131,10 +127,43 @@ fn sole_physical_store(volume: &CFDictionary, device: &str) -> Option<String> {
     if stores.len() != 1 {
         return None;
     }
-    // SAFETY: The value belongs to the retained property-list array.
-    let store = unsafe { CFType::wrap_under_get_rule(*stores.get(0)?) };
-    let device = string_field(&store.downcast::<CFDictionary>()?, "APFSPhysicalStore")?;
+    let store = property_dictionary(*stores.get(0)?)?;
+    let device = string_field(&store, "APFSPhysicalStore")?;
     is_disk_identifier(&device).then_some(device)
+}
+
+fn internal_physical_disk(inventory: &CFDictionary, partition: &str) -> Option<String> {
+    let whole_disks = field::<CFArray>(inventory, "WholeDisks")?;
+    if whole_disks.len() != 1 {
+        return None;
+    }
+    // SAFETY: The value belongs to the retained property-list array.
+    let disk = unsafe { CFType::wrap_under_get_rule(*whole_disks.get(0)?) };
+    let whole = disk.downcast::<CFString>()?.to_string();
+    if !whole.strip_prefix("disk").is_some_and(is_digits) {
+        return None;
+    }
+    let disks = field::<CFArray>(inventory, "AllDisksAndPartitions")?;
+    let listed = disks
+        .iter()
+        .filter_map(|disk| property_dictionary(*disk))
+        .any(|disk| {
+            string_field(&disk, "DeviceIdentifier").as_deref() == Some(whole.as_str())
+                && field::<CFArray>(&disk, "Partitions").is_some_and(|partitions| {
+                    partitions
+                        .iter()
+                        .filter_map(|entry| property_dictionary(*entry))
+                        .any(|entry| {
+                            string_field(&entry, "DeviceIdentifier").as_deref() == Some(partition)
+                        })
+                })
+        });
+    listed.then_some(whole)
+}
+
+fn property_dictionary(value: *const c_void) -> Option<CFDictionary> {
+    // SAFETY: Callers obtain the value from a retained property-list array.
+    unsafe { CFType::wrap_under_get_rule(value) }.downcast()
 }
 
 fn internal_apple_media(properties: &CFDictionary, device: &str) -> bool {
@@ -166,8 +195,12 @@ fn field<T: ConcreteCFType>(dict: &CFDictionary, key: &str) -> Option<T> {
 }
 
 fn disk_info(device: &str) -> Option<CFDictionary> {
+    diskutil_properties(&["info", "-plist", device])
+}
+
+fn diskutil_properties(arguments: &[&str]) -> Option<CFDictionary> {
     let mut child = Command::new("/usr/sbin/diskutil")
-        .args(["info", "-plist", device])
+        .args(arguments)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -245,5 +278,29 @@ mod tests {
         // Assert
         assert_eq!(supported.as_deref(), Some("disk0s2"));
         assert_eq!(unsupported, None);
+    }
+
+    #[test]
+    fn should_reject_backing_absent_from_the_internal_physical_inventory() {
+        // Arrange
+        let inventory = parse_properties(
+            br#"<plist version="1.0"><dict>
+                <key>WholeDisks</key><array><string>disk0</string></array>
+                <key>AllDisksAndPartitions</key><array><dict>
+                <key>DeviceIdentifier</key><string>disk0</string>
+                <key>Partitions</key><array><dict>
+                    <key>DeviceIdentifier</key><string>disk0s2</string>
+                </dict></array>
+            </dict></array></dict></plist>"#,
+        )
+        .unwrap();
+
+        // Act
+        let listed = internal_physical_disk(&inventory, "disk0s2");
+        let unlisted = internal_physical_disk(&inventory, "disk3s2");
+
+        // Assert
+        assert_eq!(listed.as_deref(), Some("disk0"));
+        assert_eq!(unlisted, None);
     }
 }

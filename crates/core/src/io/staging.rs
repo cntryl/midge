@@ -401,7 +401,7 @@ mod tests {
     struct RecordingFile<'a> {
         inner: Box<dyn File + 'a>,
         events: Arc<Mutex<Vec<String>>>,
-        volume: Option<u64>,
+        volume: u64,
     }
 
     impl crate::io::ReadFile for RecordingFile<'_> {
@@ -414,9 +414,10 @@ mod tests {
         }
 
         fn file_identity(&self) -> FsResult<Option<FileIdentity>> {
-            Ok(self
-                .volume
-                .map(|volume| FileIdentity::Native { volume, file: 1 }))
+            Ok(Some(FileIdentity::Native {
+                volume: self.volume,
+                file: 1,
+            }))
         }
     }
 
@@ -449,6 +450,7 @@ mod tests {
         events: Arc<Mutex<Vec<String>>>,
         fail_directory_sync: bool,
         ordered_volume: Option<u64>,
+        file_volume: u64,
     }
 
     impl RecordingFs {
@@ -458,6 +460,7 @@ mod tests {
                 events: Arc::new(Mutex::new(Vec::new())),
                 fail_directory_sync,
                 ordered_volume: None,
+                file_volume: 41,
             }
         }
     }
@@ -493,7 +496,7 @@ mod tests {
             Ok(Box::new(RecordingFile {
                 inner: self.inner.open(path, options)?,
                 events: Arc::clone(&self.events),
-                volume: self.ordered_volume,
+                volume: self.file_volume,
             }))
         }
 
@@ -590,6 +593,33 @@ mod tests {
     fn should_sync_staged_bytes_durably_when_the_backend_cannot_prove_ordering() {
         // Arrange
         let fs = Arc::new(RecordingFs::new(false));
+        let events = Arc::clone(&fs.events);
+        let fs: Arc<dyn Fs> = fs;
+
+        // Act
+        stage_bytes_typed_ordered(
+            &fs,
+            &FsPath::new("ROOT.tmp"),
+            &FsPath::new("ROOT"),
+            b"selection",
+            || Ok(()),
+            None,
+        )
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            *events.lock(),
+            ["write", "file sync", "rename", "directory sync ."]
+        );
+    }
+
+    #[test]
+    fn should_sync_staged_bytes_durably_when_the_volume_differs() {
+        // Arrange
+        let mut fs = RecordingFs::new(false);
+        fs.ordered_volume = Some(40);
+        let fs = Arc::new(fs);
         let events = Arc::clone(&fs.events);
         let fs: Arc<dyn Fs> = fs;
 
