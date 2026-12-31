@@ -30,6 +30,56 @@ fn inventory(path: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
+fn should_restore_the_surviving_family_when_the_last_writer_was_dropped_before_reopen() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    let artifact = directory.path().join("backup");
+    let restored = directory.path().join("restored");
+    let timeout = Duration::from_secs(10);
+    let mut engine = open(&source);
+    let keep = engine.get_column_family("default").unwrap();
+    let retired = engine.create_column_family("retired").unwrap();
+    let mut frontier = 0;
+    for family in [&keep, &retired] {
+        let mut write = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .unwrap();
+        write.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
+        frontier = write.commit_with_sequence(WriteOptions::sync()).unwrap();
+        engine.flush_cf(family).unwrap();
+    }
+    engine.drop_column_family(retired.id()).unwrap();
+    engine.shutdown(timeout).unwrap();
+    drop(engine);
+
+    // Act
+    let mut reopened = open(&source);
+    let backup = reopened.backup_to(&artifact, timeout).unwrap();
+    reopened.shutdown(timeout).unwrap();
+    let restored_cut = Engine::restore_backup(
+        &artifact,
+        OpenOptions::local(restored.clone()).build().unwrap(),
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(backup.durability_frontier, frontier);
+    assert_eq!(restored_cut.durability_frontier, frontier);
+    let mut reader = open(&restored);
+    assert!(reader.get_column_family("retired").is_none());
+    let read = reader
+        .begin_tx(keep.id(), TransactionMode::ReadOnly)
+        .unwrap();
+    assert_eq!(
+        read.get(b"key").unwrap().as_deref(),
+        Some(b"value".as_slice())
+    );
+    drop(read);
+    reader.shutdown(timeout).unwrap();
+}
+
+#[test]
 fn should_reject_backup_overlap_before_mutation() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();

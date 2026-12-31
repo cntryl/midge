@@ -17,7 +17,8 @@ pub struct RecoveredWal {
     /// Age of each active family in the verified shared chain at takeover.
     /// Local replay has no shared segment pressure.
     pub sealed_segments: HashMap<u32, u64>,
-    /// Highest commit represented by replayed rows. The root's reservation
+    /// Highest commit represented by recovery. Local writer startup also
+    /// includes verified commits filtered out of replay. The reservation
     /// separately bounds the next writer's starting sequence.
     pub through: u64,
 }

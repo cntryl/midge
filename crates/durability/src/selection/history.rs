@@ -674,8 +674,18 @@ impl Checkpoint {
 pub fn replay(
     fs: &dyn ReadFs,
     database: Identity,
-    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
 ) -> MidgeResult<Root> {
+    replay_with_frontier(fs, database, visit).map(|(root, _)| root)
+}
+
+// The verified link includes the retired anchor and transactions that are
+// no longer replayed because their family was flushed or dropped.
+pub(super) fn replay_with_frontier(
+    fs: &dyn ReadFs,
+    database: Identity,
+    mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<(Root, u64)> {
     let root = read(fs, database)?;
     if !Namespace::read_local(fs)?.is_some_and(|n| n.matches_local(database, false)) {
         return Err(invalid("wrong journal namespace"));
@@ -685,13 +695,13 @@ pub fn replay(
     walk(fs, &root, &chain, |txn, _| {
         catalog.needs_replay(txn).map(|_| ())
     })?;
-    walk(fs, &root, &chain, |txn, record| {
+    let verified = walk(fs, &root, &chain, |txn, record| {
         if catalog.needs_replay(txn)? {
             visit(txn, record)?;
         }
         Ok(())
     })?;
-    Ok(root)
+    Ok((root, verified.link.last_sequence))
 }
 
 #[cfg(test)]

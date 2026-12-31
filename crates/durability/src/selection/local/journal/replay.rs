@@ -3,6 +3,7 @@
 use super::{invalid, Arc, Fs, Identity, Journal, MidgeError, MidgeResult, ResourceBudget, Root};
 use crate::selection::{
     checkpoints::{Batch, Publish},
+    history::replay_with_frontier,
     local::{replay, TableFactory},
     recovery::materialize_bounded,
     RecoveredWal,
@@ -39,9 +40,17 @@ impl LocalReplay {
         limits: Option<StreamingReplayLimits>,
     ) -> MidgeResult<Self> {
         let target = limits.map_or(usize::MAX, |l| l.target_memtable_encoded_bytes);
-        let attempt = materialize_bounded(memory, target, |visit| replay(fs, database, visit));
+        let mut frontier = 0;
+        let attempt = materialize_bounded(memory, target, |visit| {
+            let (root, through) = replay_with_frontier(fs, database, visit)?;
+            frontier = through;
+            Ok(root)
+        });
         let mut limits = match (attempt, limits) {
-            (Ok(rows), _) => return Ok(Self::resident(rows)),
+            (Ok(mut rows), _) => {
+                rows.through = frontier;
+                return Ok(Self::resident(rows));
+            }
             (Err(MidgeError::ResourceLimit(_)), Some(limits)) => limits,
             (Err(error), _) => return Err(error),
         };
@@ -50,7 +59,7 @@ impl LocalReplay {
         limits.max_memtable_encoded_bytes = limits.max_memtable_encoded_bytes.max(memory.limit());
         // Discard each partition immediately. Any corrupt or over-budget
         // transaction must fail before the claim changes the durable cut.
-        let rows = stream(fs, database, memory, limits, &mut |_, _, _, _| Ok(()))?;
+        let (rows, _) = stream(fs, database, memory, limits, &mut |_, _, _, _| Ok(()))?;
         Ok(Self {
             rows,
             limits: Some(limits),
@@ -81,7 +90,7 @@ impl LocalReplay {
             return Err(MidgeError::Fenced("local recovery catalog changed".into()));
         }
         let fs = journal.selector.fs.clone();
-        let mut rows = stream(
+        let (mut rows, verified_through) = stream(
             fs.as_ref(),
             initial.database,
             memory,
@@ -102,6 +111,9 @@ impl LocalReplay {
                 "checkpoint replay differs from verified local history",
             ));
         }
+        // Compare the work actually replayed before carrying forward the
+        // complete verified commit frontier, including dropped families.
+        rows.through = verified_through;
         rows.root = journal.selector.selected.clone();
         Ok(rows)
     }
@@ -113,19 +125,20 @@ fn stream(
     memory: &ResourceBudget,
     limits: StreamingReplayLimits,
     publish: &mut Publish<'_>,
-) -> MidgeResult<RecoveredWal> {
+) -> MidgeResult<(RecoveredWal, u64)> {
     let mut batch = Batch::default();
-    let root = replay(fs, database, |txn, row| {
+    let (root, through) = replay_with_frontier(fs, database, |txn, row| {
         batch.visit(txn, row, memory, limits, publish)
     })?;
     batch.finish(publish)?;
-    Ok(RecoveredWal {
+    let rows = RecoveredWal {
         root,
         through: batch.through,
         stats: batch.stats,
         memtables: std::collections::HashMap::new(),
         sealed_segments: std::collections::HashMap::new(),
-    })
+    };
+    Ok((rows, through))
 }
 
 impl Journal {
