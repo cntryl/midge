@@ -160,7 +160,9 @@ fn should_acknowledge_a_later_strict_commit_while_cloud_flush_verifies_hot_key_v
 #[test]
 fn should_publish_a_cloud_flush_when_staging_leaves_no_budget_for_coverage() -> MidgeResult<()> {
     use cntryl_midge_core::failpoints::test_failpoint_guard;
-    const BUDGET: Duration = Duration::from_secs(2);
+    // Open, commit and publication do real local fsyncs, so only the
+    // injected delay may be able to use up a budget.
+    const BUDGET: Duration = Duration::from_secs(10);
 
     // Arrange
     let _guard = test_failpoint_guard();
