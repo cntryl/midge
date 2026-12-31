@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod publication;
 use super::super::retirement::Views;
+use publication::Proofs;
 pub use publication::{CatalogEdit, CatalogOutcome};
 
 /// An append admitted after capture can invalidate a proof that claimed a
@@ -289,7 +290,7 @@ impl CatalogHandle {
     /// Use the caller's reserved flush memory for work outside the journal.
     ///
     /// # Errors
-    /// Returns the same errors as [Self::publish].
+    /// Returns the same errors as [`Self::publish`].
     #[doc(hidden)]
     pub fn publish_with_flush_budget(
         &self,
@@ -305,7 +306,7 @@ impl CatalogHandle {
     /// Sync and check new outputs on the calling thread.
     ///
     /// # Errors
-    /// Returns the errors of [VerifiedTable::make_durable].
+    /// Returns the errors of [`VerifiedTable::make_durable`].
     pub fn make_durable<'a>(
         &self,
         outputs: impl IntoIterator<Item = &'a VerifiedTable>,
@@ -320,7 +321,7 @@ impl CatalogHandle {
     /// Every other output is synced and checked on this thread.
     ///
     /// # Errors
-    /// Returns the same errors as [Self::publish].
+    /// Returns the same errors as [`Self::publish`].
     pub fn publish_proven(
         &self,
         expected: &Root,
@@ -551,9 +552,11 @@ impl Worker {
             journal,
             publication.id,
             deadline,
-            publication.flush.as_ref(),
-            retirement,
-            &publication.proven,
+            Proofs {
+                flush: publication.flush.as_ref(),
+                retirement,
+                outputs: &publication.proven,
+            },
             operation.as_ref(),
         );
         if let Some(operation) = operation {
