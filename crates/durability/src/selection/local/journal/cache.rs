@@ -268,6 +268,7 @@ impl CacheJournal {
                 log,
                 sequence_floor,
                 selected_through: sequence_floor,
+                frame: Vec::new(),
             },
         })
     }

@@ -87,7 +87,10 @@ struct UnappliedOutcome {
 }
 
 struct TxnWalBatch {
+    /// Moved to the writer thread by a sequenced submission.
     unit: Option<cntryl_midge_durability::wal::sequenced::SequencedWalUnit>,
+    /// The unit has a WAL record, whether or not it is still held here.
+    logged: bool,
     total_wal_bytes: usize,
     pending_wal_records: usize,
 }
@@ -226,19 +229,6 @@ impl PendingStrictIo {
             Self::Sync(sync) => sync.physical.register_receipt(select),
         }
     }
-}
-
-enum TransactionIntent<'a> {
-    Point {
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        key: &'a [u8],
-        exists: bool,
-    },
-    Range {
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        start: &'a [u8],
-        end: &'a [u8],
-    },
 }
 use std::time::{Duration, Instant};
 
@@ -392,6 +382,7 @@ mod authority;
 mod durability;
 mod memtable_apply;
 pub(crate) use memtable_apply::{MemtableApplyAuthority, MemtableApplyJob, MemtableApplyPlan};
+mod covering_writes;
 mod rotation;
 mod spill;
 mod spill_validation;

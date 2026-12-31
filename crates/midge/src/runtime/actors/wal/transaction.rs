@@ -1,5 +1,5 @@
 // Responsibilities for this WAL actor slice stay within the actor namespace.
-use super::TransactionIntent;
+use super::covering_writes::{CoveringWrites, Latest};
 use super::{
     PreparedGroupOutcome, PreparedTransactionAppend, TransactionAppendParams,
     TransactionAppendResult, TransactionApplyOp, TxnSequencePlan, TxnWalBatch, WalActor,
@@ -258,7 +258,7 @@ impl WalActor {
     pub(crate) fn append_prepared_transaction_group(
         &mut self,
         state: &mut RuntimeState,
-        prepared_transactions: Vec<PreparedTransactionAppend>,
+        mut prepared_transactions: Vec<PreparedTransactionAppend>,
     ) -> MidgeResult<PreparedGroupOutcome> {
         if prepared_transactions.is_empty() {
             return Ok(PreparedGroupOutcome {
@@ -272,7 +272,7 @@ impl WalActor {
         let strict_group = prepared_transactions
             .iter()
             .all(|prepared| matches!(prepared.effective_durability, DurabilityPolicy::Strict));
-        self.append_prepared_group_wal(state, &prepared_transactions, strict_group)?;
+        self.append_prepared_group_wal(state, &mut prepared_transactions, strict_group)?;
         Ok(self.apply_prepared_group(state, prepared_transactions, strict_group))
     }
 
@@ -382,7 +382,7 @@ impl WalActor {
     fn append_prepared_group_wal(
         &mut self,
         state: &mut RuntimeState,
-        prepared: &[PreparedTransactionAppend],
+        prepared: &mut [PreparedTransactionAppend],
         strict: bool,
     ) -> MidgeResult<()> {
         // The selected journal owns its frame reservation until the worker
@@ -409,14 +409,13 @@ impl WalActor {
             None
         };
         let prevalidated = group.is_some() || self.validate_writer_admission(state)?;
-        let group = if state.wal.selected.is_some()
-            && prepared.iter().any(|unit| unit.wal_batch.unit.is_some())
-        {
-            self.append_journal_group(state, prepared, group, prevalidated)?
-        } else {
-            self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
-            group
-        };
+        let group =
+            if state.wal.selected.is_some() && prepared.iter().any(|unit| unit.wal_batch.logged) {
+                self.append_journal_group(state, prepared, group, prevalidated)?
+            } else {
+                self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
+                group
+            };
         if strict {
             let last_sequence = prepared
                 .last()
@@ -471,9 +470,7 @@ impl WalActor {
         unapplied: &[&PreparedTransactionAppend],
         error: MidgeError,
     ) -> MidgeError {
-        let logged = unapplied
-            .iter()
-            .any(|prepared| prepared.wal_batch.unit.is_some());
+        let logged = unapplied.iter().any(|prepared| prepared.wal_batch.logged);
         cntryl_midge_core::common::error::classify_commit_error(error, !logged)
     }
 
@@ -483,9 +480,7 @@ impl WalActor {
         unapplied: &[&PreparedTransactionAppend],
         error: MidgeError,
     ) -> MidgeError {
-        let logged = unapplied
-            .iter()
-            .any(|prepared| prepared.wal_batch.unit.is_some());
+        let logged = unapplied.iter().any(|prepared| prepared.wal_batch.logged);
         let plans = unapplied
             .iter()
             .map(|prepared| &prepared.sequence_plan)
@@ -542,76 +537,55 @@ impl WalActor {
             Self::ensure_no_assertion_conflicts(state, &mut snapshots, assertions, start_sequence)?;
         }
 
-        let mut intents = Vec::with_capacity(ops.len());
-        let mut key_exists_after_intents =
-            |cf_id: cntryl_midge_core::types::ColumnFamilyId,
-             key: &[u8],
-             intents: &[TransactionIntent<'_>]| {
-                for intent in intents.iter().rev() {
-                    match intent {
-                        TransactionIntent::Point {
-                            cf_id: intent_cf,
-                            key: intent_key,
-                            exists,
-                        } if *intent_cf == cf_id && *intent_key == key => return Ok(*exists),
-                        TransactionIntent::Range {
-                            cf_id: intent_cf,
-                            start,
-                            end,
-                        } if *intent_cf == cf_id && *start <= key && key < *end => {
-                            return Ok(false)
-                        }
-                        _ => {}
-                    }
-                }
-                Self::key_exists(&mut snapshots, cf_id, key)
-            };
+        Self::ensure_inserts_are_new(&mut snapshots, ops)
+    }
 
-        for op in ops {
-            match op {
+    /// An insert must not find its key in the database, as changed by the
+    /// operations staged before it.
+    fn ensure_inserts_are_new(
+        snapshots: &mut super::transaction_state::ValidationSnapshots<'_>,
+        ops: &[crate::runtime::TransactionOp],
+    ) -> MidgeResult<()> {
+        let inserts = |op: &crate::runtime::TransactionOp| {
+            matches!(
+                op,
                 crate::runtime::TransactionOp::Put {
-                    cf_id,
-                    key,
-                    insert_only: false,
+                    insert_only: true,
                     ..
-                } => intents.push(TransactionIntent::Point {
-                    cf_id: *cf_id,
-                    key: key.as_ref(),
-                    exists: true,
-                }),
+                }
+            )
+        };
+        // Only inserts read what came before them.
+        if !ops.iter().any(inserts) {
+            return Ok(());
+        }
+        // A point's value is whether its key exists afterwards.
+        let mut staged = CoveringWrites::<&[u8], bool>::default();
+        for (order, op) in (0_u64..).zip(ops) {
+            match op {
+                crate::runtime::TransactionOp::Put { cf_id, key, .. } => {
+                    if inserts(op) {
+                        let exists = match staged.latest(*cf_id, key) {
+                            Some(Latest::Point { value, .. }) => *value,
+                            Some(Latest::Range { .. }) => false,
+                            None => Self::key_exists(snapshots, *cf_id, key)?,
+                        };
+                        if exists {
+                            return Err(MidgeError::InvalidArgument(
+                                "key already exists".to_string(),
+                            ));
+                        }
+                    }
+                    staged.point(*cf_id, key, order, true);
+                }
                 crate::runtime::TransactionOp::Delete { cf_id, key } => {
-                    intents.push(TransactionIntent::Point {
-                        cf_id: *cf_id,
-                        key: key.as_ref(),
-                        exists: false,
-                    });
+                    staged.point(*cf_id, key, order, false);
                 }
                 crate::runtime::TransactionOp::DeleteRange {
                     cf_id,
                     start_key,
                     end_key,
-                } => intents.push(TransactionIntent::Range {
-                    cf_id: *cf_id,
-                    start: start_key.as_ref(),
-                    end: end_key.as_ref(),
-                }),
-                crate::runtime::TransactionOp::Put {
-                    cf_id,
-                    key,
-                    insert_only: true,
-                    ..
-                } => {
-                    if key_exists_after_intents(*cf_id, key, &intents)? {
-                        return Err(MidgeError::InvalidArgument(
-                            "key already exists".to_string(),
-                        ));
-                    }
-                    intents.push(TransactionIntent::Point {
-                        cf_id: *cf_id,
-                        key: key.as_ref(),
-                        exists: true,
-                    });
-                }
+                } => staged.range(*cf_id, start_key, end_key, order),
             }
         }
         Ok(())
@@ -768,6 +742,7 @@ impl WalActor {
         Ok((
             apply_ops,
             TxnWalBatch {
+                logged: unit.is_some(),
                 unit,
                 total_wal_bytes,
                 pending_wal_records,

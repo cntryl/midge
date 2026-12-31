@@ -141,6 +141,9 @@ pub struct Journal {
     counters: CounterSink,
     sequence_floor: u64,
     selected_through: u64,
+    /// Encoding buffer kept between groups, so a commit does not allocate its
+    /// frame again. Bounded by `RETAINED_FRAME_BYTES`.
+    frame: Vec<u8>,
 }
 
 /// Segment IDs reserved at a time by a local writer.
@@ -278,6 +281,7 @@ impl Journal {
             counters: CounterSink::default(),
             sequence_floor: 0,
             selected_through: 0,
+            frame: Vec::new(),
         })
     }
 
@@ -338,6 +342,7 @@ impl Journal {
             counters,
             sequence_floor,
             selected_through: sequence_floor,
+            frame: Vec::new(),
         })
     }
 

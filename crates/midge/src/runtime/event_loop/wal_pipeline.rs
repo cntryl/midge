@@ -438,12 +438,12 @@ impl EventLoop {
 
     pub(super) fn start_wal_pipeline_batch(
         &mut self,
-        batch: CoalescedTransactionBatch,
+        mut batch: CoalescedTransactionBatch,
         retained: usize,
         policy: DurabilityPolicy,
     ) -> usize {
         let handled = batch.accepted_request_count();
-        let result = self.start_wal_pipeline_io(&batch, retained, policy);
+        let result = self.start_wal_pipeline_io(&mut batch, retained, policy);
         match result {
             Ok(StartedGroup {
                 io,
@@ -582,7 +582,7 @@ impl EventLoop {
 
     fn start_wal_pipeline_io(
         &mut self,
-        batch: &CoalescedTransactionBatch,
+        batch: &mut CoalescedTransactionBatch,
         retained: usize,
         policy: DurabilityPolicy,
     ) -> MidgeResult<StartedGroup> {
@@ -598,7 +598,7 @@ impl EventLoop {
                 .begin_append(self.state.wal.open_segment())?;
             return match self.actors.wal_actor.begin_cloud_group_append(
                 &mut self.state,
-                &batch.prepared,
+                &mut batch.prepared,
                 &ticket,
             ) {
                 Ok(append) => Ok(StartedGroup {
@@ -621,7 +621,7 @@ impl EventLoop {
         let ticket = self.pipeline.wal_transition.begin_sync(generation)?;
         match self.actors.wal_actor.begin_strict_group_submission(
             &mut self.state,
-            &batch.prepared,
+            &mut batch.prepared,
             &ticket,
         ) {
             Ok(io) => Ok(StartedGroup {

@@ -558,6 +558,7 @@ impl WalActor {
     ) -> MidgeResult<u64> {
         let plan = context.sequence_plan;
         let mut bytes = 0_u64;
+        let mut previous = state.applied_sequence;
         context
             .source
             .for_each_bounded(context.memory, |ordinal, op| {
@@ -581,7 +582,8 @@ impl WalActor {
                         bytes = Self::add_spilled_frame(bytes, &op.wal_record(plan.txn_id))?;
                     }
                 }
-                Self::preflight_point(state, &op).map(|_| ())
+                previous = Self::preflight_op(state, &op, previous)?;
+                Ok(())
             })?;
         Ok(bytes)
     }
