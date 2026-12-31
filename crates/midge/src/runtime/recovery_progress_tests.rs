@@ -2,8 +2,8 @@
 //! custom watchdog executable or clock is involved.
 
 use crate::runtime::recovery_progress_fixture::{
-    prepare_recovery_progress_fixture, PreparedRecoveryProgressFixture,
-    RecoveryProgressFixtureMode, RecoveryProgressFixtureResult,
+    prepare_inventory_progress_fixture, prepare_recovery_progress_fixture,
+    PreparedRecoveryProgressFixture, RecoveryProgressFixtureMode, RecoveryProgressFixtureResult,
 };
 use cntryl_midge_core::common::MidgeResult;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,7 +96,9 @@ fn should_report_completed_work_when_actual_inventory_validates_authoritative_he
 ) -> MidgeResult<()> {
     // Arrange
     let root = tempfile::tempdir()?;
-    let fixture = prepared(root.path(), RecoveryProgressFixtureMode::MetadataInventory)?;
+    // This test counts completed HEADs. The transport's simulated latency
+    // would only consume the first request's deadline before it is awaited.
+    let fixture = prepare_inventory_progress_fixture(root.path(), 16, Duration::ZERO)?;
     let completed = Arc::new(AtomicU64::new(0));
     let phase = Arc::new(AtomicU64::new(1));
 
