@@ -45,6 +45,47 @@ impl CloudRestart {
     }
 }
 
+#[test]
+fn should_recover_across_many_timely_requests_when_open_has_no_deadline() -> MidgeResult<()> {
+    use std::time::Duration;
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let mut cloud = CloudRestart::new();
+    let seed = Engine::open(cloud.options(directory.path()).build()?)?;
+    for index in 0_u8..8 {
+        let mut write = seed.begin_tx(0, TransactionMode::ReadWrite)?;
+        write.put(vec![index], vec![index; 512], None)?;
+        write.commit(WriteOptions::cloud_strict())?;
+    }
+    cloud.crash(seed);
+    cloud.private = CrashDevice::new();
+    let io_timeout = Duration::from_millis(200);
+    cloud.objects.delay_requests("", Duration::from_millis(10));
+    let options = cloud
+        .options(directory.path())
+        .storage_io_timeout(io_timeout)
+        .build()?;
+
+    // Act
+    let start = Instant::now();
+    let mut recovered = Engine::open(options)?;
+    let elapsed = start.elapsed();
+    cloud.objects.delay_requests("", Duration::ZERO);
+
+    // Assert
+    assert!(elapsed > io_timeout);
+    let read = recovered.begin_tx(0, TransactionMode::ReadOnly)?;
+    for index in 0_u8..8 {
+        assert_eq!(
+            read.get(&[index])?.as_deref(),
+            Some([index; 512].as_slice())
+        );
+    }
+    drop(read);
+    recovered.shutdown(TIMEOUT)
+}
+
 struct FailPreparedCloudTableRead(SimulatedObjectStore);
 
 impl std::fmt::Debug for FailPreparedCloudTableRead {

@@ -309,6 +309,34 @@ fn should_keep_the_writer_when_one_flush_request_fails_temporarily() -> MidgeRes
 }
 
 #[test]
+fn should_stop_retrying_an_unanswered_namespace_when_open_has_no_deadline() {
+    // Arrange
+    let first = fixture().cloud.trace()[0].0.clone();
+    let retries = cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries;
+    let failures = (0..=u64::from(retries))
+        .map(|occurrence| {
+            let id = RequestId {
+                occurrence,
+                ..first.clone()
+            };
+            (id, Fate::FailBefore(Failure::Server))
+        })
+        .collect();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Scripted(failures));
+    let store = control(&cloud, &SimulatedClock::new());
+
+    // Act
+    let created = store.initialize([7; 16], cloud_root(), &OperationDeadline::unbounded());
+
+    // Assert
+    assert!(
+        created.is_err(),
+        "the unanswered namespace must exhaust its retries"
+    );
+    assert!(cloud.image().objects.is_empty());
+}
+
+#[test]
 fn should_create_the_database_when_one_creation_request_fails_temporarily() -> MidgeResult<()> {
     let requests: Vec<_> = {
         let trace = fixture().cloud.trace();

@@ -314,8 +314,14 @@ fn is_temporary(error: &MidgeError) -> bool {
     }
 }
 
-/// Wait before the next attempt. Returns false once the deadline is spent.
+/// An untimed open may make many successful requests, but one persistent
+/// provider error must not trap it in an unbounded retry loop.
 fn pause(deadline: &OperationDeadline, failures: &mut u32) -> bool {
+    if !deadline.is_bounded()
+        && *failures >= cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries
+    {
+        return false;
+    }
     *failures = failures.saturating_add(1);
     let delay = WalUploadRetryPolicy::default().delay_after(*failures);
     if deadline.remaining() <= delay {
@@ -325,11 +331,11 @@ fn pause(deadline: &OperationDeadline, failures: &mut u32) -> bool {
     true
 }
 
-/// Repeat a read until the provider answers it or the deadline is spent.
+/// Repeat a read until the provider answers or the retry budget is spent.
 ///
 /// # Errors
 /// Wrong or damaged contents are an answer, so they are returned at once. So
-/// is lost authority. After the deadline, returns the last failure.
+/// is lost authority. Without a deadline, the ordinary cloud retry limit applies.
 pub fn until_answered<T>(
     deadline: &OperationDeadline,
     mut read: impl FnMut() -> MidgeResult<T>,

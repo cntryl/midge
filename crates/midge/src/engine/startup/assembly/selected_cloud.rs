@@ -29,11 +29,10 @@ pub(super) struct ConfiguredCloudStartup<'a> {
     pub start: Instant,
 }
 
-fn cloud_deadline(opts: &OpenOptions, scope: Option<&DeadlineScope>) -> OperationDeadline {
-    scope.map_or_else(
-        || OperationDeadline::from_budget(opts.storage_io_timeout()),
-        DeadlineScope::deadline,
-    )
+fn cloud_deadline(scope: Option<&DeadlineScope>) -> OperationDeadline {
+    // BlockingCloud caps each request independently. Only an explicit open
+    // timeout bounds the sum of discovery, recovery and runtime admission.
+    scope.map_or_else(OperationDeadline::unbounded, DeadlineScope::deadline)
 }
 
 fn with_read_cache(
@@ -63,7 +62,7 @@ impl TryFrom<ConfiguredCloudStartup<'_>> for (Engine, Option<StartupAdmission>) 
         let ConfiguredCloudStartup { opts, scope, start } = startup;
         check_scope(scope, "cloud provider admission")?;
         validate_options(opts)?;
-        let deadline = cloud_deadline(opts, scope);
+        let deadline = cloud_deadline(scope);
         let admitted = super::super::timing::measure("storage_materialization", || {
             admission::resolve(opts, &deadline)
         })?;
@@ -240,7 +239,7 @@ impl TryFrom<SelectedCloudStartup<'_>> for (Engine, Option<StartupAdmission>) {
 
     fn try_from(startup: SelectedCloudStartup<'_>) -> MidgeResult<Self> {
         validate_options(startup.opts)?;
-        let deadline = cloud_deadline(startup.opts, startup.scope);
+        let deadline = cloud_deadline(startup.scope);
         startup.start_with_deadline(deadline, None)
     }
 }
