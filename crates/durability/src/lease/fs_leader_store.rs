@@ -18,7 +18,7 @@ use super::traits::{
     format_leader_record, parse_leader_record, LeaderAcquisition, LeaderRecord, LeaderStore,
     LeaseError,
 };
-use super::writer_effect_groups::{TransitionPermit, WriterEffectCoordinator};
+use super::writer_effect_groups::{Admission, TransitionPermit, WriterEffectCoordinator};
 use super::{ActiveWriterEffect, WriterEffectGroup, WriterEffectGroupContext, WriterEffectGroups};
 use cntryl_midge_core::common::time::calendar::rfc3339;
 use cntryl_midge_core::io::{
@@ -438,6 +438,47 @@ impl FsLeaderStore {
                 }
             }
         }
+    }
+
+    /// `with_writer_epoch` for an effect that runs for a long time beside
+    /// short ones. They can keep joining its writer cohort until it ends.
+    pub(crate) fn with_anchoring_writer_epoch(
+        &self,
+        holder: &str,
+        epoch: u64,
+        timeout: Duration,
+        operation: &mut dyn FnMut(),
+    ) -> Result<(), LeaseError> {
+        let context = WriterEffectGroupContext::default();
+        let group = self.begin_cohort(Admission::Anchor, holder, epoch, timeout, &context)?;
+        let active = group.reserve_ticket(timeout)?.activate()?;
+        active.run(&self.writer_effects, holder, epoch, timeout, operation)
+    }
+
+    fn begin_cohort(
+        &self,
+        admission: Admission,
+        holder: &str,
+        epoch: u64,
+        timeout: Duration,
+        context: &WriterEffectGroupContext,
+    ) -> Result<WriterEffectGroup, LeaseError> {
+        let context = self.incoming_scope.as_ref().map_or_else(
+            || context.clone(),
+            |scope| context.with_scope(scope.clone()),
+        );
+        let timeout = context.timeout(timeout.min(self.storage_io_timeout));
+        let mut scoped = self.scoped_for_timeout(timeout)?;
+        for scope in context.scopes() {
+            scoped = scoped.with_scope(scope);
+        }
+        self.writer_effects
+            .begin(admission, holder, epoch, timeout, context.clone(), || {
+                let native = scoped.acquire_writer_effect_lock_until(timeout)?;
+                scoped.validate_epoch(holder, epoch)?;
+                context.check("writer group admission completion")?;
+                Ok(native)
+            })
     }
 
     fn try_acquire_legacy_lock_file(
@@ -883,22 +924,7 @@ impl WriterEffectGroups for FsLeaderStore {
         timeout: Duration,
         context: &WriterEffectGroupContext,
     ) -> Result<WriterEffectGroup, LeaseError> {
-        let context = self.incoming_scope.as_ref().map_or_else(
-            || context.clone(),
-            |scope| context.with_scope(scope.clone()),
-        );
-        let timeout = context.timeout(timeout.min(self.storage_io_timeout));
-        let mut scoped = self.scoped_for_timeout(timeout)?;
-        for scope in context.scopes() {
-            scoped = scoped.with_scope(scope);
-        }
-        self.writer_effects
-            .begin(holder, epoch, timeout, context.clone(), || {
-                let native = scoped.acquire_writer_effect_lock_until(timeout)?;
-                scoped.validate_epoch(holder, epoch)?;
-                context.check("writer group admission completion")?;
-                Ok(native)
-            })
+        self.begin_cohort(Admission::Join, holder, epoch, timeout, context)
     }
 
     fn run_active(
