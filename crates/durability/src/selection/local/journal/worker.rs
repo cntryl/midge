@@ -184,11 +184,16 @@ struct Worker {
     log: Log,
     retirement: super::retirement::Retirement,
     buffered: Option<BufferedAppends>,
+    flush_check: std::sync::Weak<catalog::FlushCheck>,
+    flush_retirement: Option<catalog::PendingFlushRetirement>,
     progress: Arc<Mutex<Progress>>,
 }
 
 impl Worker {
     fn record_append(&mut self, group: AppendedGroup) {
+        if let Some(check) = self.flush_check.upgrade() {
+            check.observe_append(group.completion().prefix.first_sequence);
+        }
         let first_sequence = self.buffered.as_ref().map_or_else(
             || group.completion().prefix.first_sequence,
             |pending| pending.first_sequence,
@@ -518,6 +523,8 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
         log,
         retirement,
         buffered: None,
+        flush_check: std::sync::Weak::new(),
+        flush_retirement: None,
         progress: progress.clone(),
     };
     // The WAL actor and the catalog (or private-cache owner) each await one

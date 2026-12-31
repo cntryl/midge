@@ -5,8 +5,8 @@
 #[path = "./stress_config.rs"]
 mod stress_config;
 
-use cntryl_midge::{Engine, TransactionMode, WriteOptions};
-use cntryl_stress::{stress, stress_main, StressContext};
+use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_stress::{stress, stress_main, ObservationDirection, ObservationUnit, StressContext};
 use stress_config::{init_benchmark_telemetry, write_coordination_opts_for_mode};
 
 const NUM_OPS_PER_BATCH: usize = 100;
@@ -113,6 +113,104 @@ fn memory(ctx: &mut StressContext) {
 )]
 fn local(ctx: &mut StressContext) {
     run_mode(ctx, "local");
+}
+
+fn hot_key_flush_case(ctx: &mut StressContext, rewrites: u32) {
+    use std::time::{Duration, Instant};
+    const COMMITS: u32 = 400;
+    const ROWS: u32 = 1_000;
+    const MEMTABLE: usize = 64 << 20;
+
+    ctx.parameter("hot_key_writes_per_transaction", rewrites);
+    ctx.parameter("logical_batch_size", ROWS);
+    ctx.parameter("memtable_size_bytes", MEMTABLE);
+    stress_config::mark_capped_probe(ctx, "fixed_hot_key_flush_probe");
+    let mut latencies = Vec::new();
+    let mut peak = 0;
+    stress_config::measure_tier4_cycles(ctx, "hot_key_flush_ingest", "write", || {
+        let directory = tempfile::tempdir().expect("hot-key workspace");
+        let options = OpenOptions::local(directory.path())
+            .with_memtable_size_limit(MEMTABLE)
+            .with_memtable_flush_threshold(MEMTABLE)
+            .build()
+            .expect("hot-key options");
+        let mut engine = Engine::open(options).expect("open hot-key engine");
+        let family = engine.get_column_family("default").expect("default family");
+        let started = Instant::now();
+        for batch in 0..COMMITS {
+            let begin = Instant::now();
+            let mut tx = engine
+                .begin_tx(family.id(), TransactionMode::ReadWrite)
+                .expect("begin hot-key transaction");
+            for _ in 0..rewrites {
+                tx.put(b"hot".to_vec(), vec![1; 100], None)
+                    .expect("rewrite hot key");
+            }
+            for row in rewrites..ROWS {
+                tx.put(
+                    format!("{batch:06}{row:06}").into_bytes(),
+                    vec![2; 100],
+                    None,
+                )
+                .expect("add unique key");
+            }
+            tx.commit(WriteOptions::buffered())
+                .expect("commit hot-key batch");
+            latencies.push(begin.elapsed());
+        }
+        let elapsed = started.elapsed();
+        engine.flush_cf(&family).expect("drain final flush");
+        peak = peak.max(
+            engine
+                .metrics()
+                .get_runtime_metrics()
+                .expect("hot-key metrics")
+                .memory_budget
+                .expect("memory accounting")
+                .peak_bytes,
+        );
+        engine
+            .shutdown(Duration::from_secs(30))
+            .expect("shutdown hot-key engine");
+        (u64::from(COMMITS) * u64::from(ROWS), elapsed)
+    });
+    latencies.sort_unstable();
+    let p99 = latencies[(latencies.len() * 99).div_ceil(100) - 1];
+    let maximum = latencies.last().expect("measured hot-key commits");
+    for (name, latency) in [("commit_p99_ns", &p99), ("commit_max_ns", maximum)] {
+        ctx.record_observation(
+            name,
+            latency.as_secs_f64() * 1e9,
+            ObservationUnit::Nanoseconds,
+            ObservationDirection::Informational,
+        );
+    }
+    ctx.record_observation(
+        "peak_reserved_bytes",
+        f64::from(u32::try_from(peak).expect("hot-key workspace fits in 4 GiB")),
+        ObservationUnit::Bytes,
+        ObservationDirection::Informational,
+    );
+}
+
+#[stress(tier = 4, role = "diagnostic")]
+fn hot_key_flush_1(ctx: &mut StressContext) {
+    hot_key_flush_case(ctx, 1);
+}
+
+#[stress(tier = 4, role = "diagnostic")]
+fn hot_key_flush_128(ctx: &mut StressContext) {
+    hot_key_flush_case(ctx, 128);
+}
+
+#[stress(tier = 4, role = "diagnostic")]
+fn hot_key_flush_256(ctx: &mut StressContext) {
+    hot_key_flush_case(ctx, 256);
+}
+
+#[stress(tier = 4, role = "diagnostic")]
+fn hot_key_flush_512(ctx: &mut StressContext) {
+    hot_key_flush_case(ctx, 512);
 }
 
 stress_main!();

@@ -8,6 +8,119 @@ use cntryl_midge_core::types::KeyState;
 use local::{CatalogEdit, CatalogOutcome, TableFactory};
 use std::time::Duration;
 
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_complete_appends_and_barriers_while_a_flush_checks_wal_coverage() {
+    assert_flush_crosses_wal_check(3);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_refuse_a_flush_when_a_later_append_overlaps_its_captured_cut() {
+    assert_flush_crosses_wal_check(6);
+}
+
+#[cfg(feature = "failpoints")]
+fn assert_flush_crosses_wal_check(through: u64) {
+    const CHECK: &str = "midge::selection::before_flush_wal_check";
+    const WATCHDOG: Duration = Duration::from_secs(5);
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let (writer, handle) = journal(&device)
+        .into_writer_with_catalog(memory.clone())
+        .unwrap();
+    append_one(writer.as_ref(), 1);
+    writer.sync_with_timeout(TIMEOUT).unwrap();
+    let original = handle.selected(TIMEOUT).unwrap();
+    let replay = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+    let source = replay.memtables[&0].clone();
+    let factory =
+        TableFactory::from_selection(&original, 0, 4096, CompressionPolicy::None).unwrap();
+    let table = factory.flush(&source, through, &memory).unwrap().id();
+    let (entered, checking) = crossbeam::channel::bounded(1);
+    let (release, resume) = crossbeam::channel::bounded(1);
+    fail::cfg_callback(CHECK, move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(WATCHDOG).unwrap();
+    })
+    .unwrap();
+
+    // Act
+    let gate = cntryl_midge_core::failpoints::worker_gate();
+    let (appended, synced, selected) = std::thread::scope(|threads| {
+        let prepare = threads.spawn(|| {
+            gate.run(|| {
+                handle.publish(
+                    original.root(),
+                    [10; 16],
+                    CatalogEdit::PrepareFlush {
+                        table,
+                        source,
+                        through,
+                    },
+                    TIMEOUT,
+                )
+            })
+        });
+        checking.recv_timeout(WATCHDOG).unwrap();
+        let (append_done, append) = crossbeam::channel::bounded(1);
+        let (sync_done, sync) = crossbeam::channel::bounded(1);
+        let writer = &writer;
+        threads.spawn(move || {
+            append_one(writer.as_ref(), 4);
+            append_done.send(()).unwrap_or(());
+            writer.sync_with_timeout(TIMEOUT).unwrap();
+            writer
+                .rotate_selected(writer.selected_prefix().unwrap(), TIMEOUT)
+                .unwrap()
+                .unwrap();
+            sync_done.send(()).unwrap_or(());
+        });
+        let appended = append.recv_timeout(Duration::from_secs(1)).is_ok();
+        let synced = appended && sync.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();
+        (appended, synced, prepare.join().unwrap())
+    });
+    fail::remove(CHECK);
+
+    // Assert
+    assert!(appended, "WAL append queued behind flush verification");
+    assert!(
+        synced,
+        "WAL sync or rotation queued behind flush verification"
+    );
+    if through == 3 {
+        assert_eq!(selected.unwrap(), CatalogOutcome::Published);
+    } else {
+        assert!(matches!(selected, Err(MidgeError::WriteConflict(_))));
+    }
+    let pending = handle.selected(TIMEOUT).unwrap();
+    assert_eq!(pending.catalog().pending([10; 16]), through == 3);
+    if through == 3 {
+        handle
+            .publish(
+                pending.root(),
+                [11; 16],
+                CatalogEdit::CommitIntent([10; 16]),
+                TIMEOUT,
+            )
+            .unwrap();
+    }
+    drop(writer);
+    device.power_loss_with(|_| 0);
+    let (catalog, rows) = recovered(&device);
+    if through == 3 {
+        assert_eq!(catalog.family_frontier(0).unwrap(), 3);
+        assert_eq!(rows, [5]);
+    } else {
+        assert_eq!(catalog.family_frontier(0).unwrap(), 0);
+        assert_eq!(rows, [2, 5]);
+    }
+}
+
 #[test]
 fn should_require_the_exact_durable_cut_when_publishing_family_edits() {
     // Arrange

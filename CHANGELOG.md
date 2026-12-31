@@ -9,11 +9,26 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.12.1]
+
 ### Added
 
 - `WriteOptions::cloud_buffered()` acknowledges a cloud WAL append after the
   transaction becomes visible. Background sealing syncs and uploads the WAL.
   Callers choose this policy per transaction for replayable writes.
+- `Transaction::batch_get` reads a group of keys from one transaction snapshot
+  and reuses storage reads for keys that share SST pages (#1543).
+
+### Fixed
+
+- Local flushes verify the selected WAL outside the journal queue, index
+  frozen versions to avoid repeatedly walking a hot key's history, and reuse
+  verified sealed WAL coverage at publication (#1545).
+
+### Rollback
+
+- After a clean shutdown, keep the FORMAT 12 store and use the v0.12.0 binary.
+  Rolling back restores exposure to the local flush stalls fixed by this patch.
 
 ## [0.12.0]
 
@@ -1492,6 +1507,7 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
+[0.12.1]: https://github.com/cntryl/midge/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/cntryl/midge/compare/v0.11.10...v0.12.0
 [0.11.10]: https://github.com/cntryl/midge/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/cntryl/midge/compare/v0.11.8...v0.11.9

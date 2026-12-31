@@ -1,5 +1,13 @@
 # Migration guide
 
+## 0.12.0 to 0.12.1
+
+Both releases use database FORMAT 12 and SST V12. For a local or cloud
+upgrade, stop writes, complete a clean shutdown, preserve a verified backup,
+and reopen the same storage with 0.12.1. To roll back, repeat that procedure
+with 0.12.0. Rolling back restores exposure to local flush stalls described
+in [#1545](https://github.com/cntryl/midge/issues/1545).
+
 Midge v0.12.0 creates and opens database FORMAT 12 with SST V12 only.
 Midge v0.11.10 uses SST V5 with database FORMAT 9 or 10. See the
 [format compatibility policy](../development/format-compatibility.md)

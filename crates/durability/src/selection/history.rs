@@ -190,9 +190,34 @@ pub(super) fn check_flush(
     root: &Root,
     catalog: &super::Catalog,
     flush: &super::table::FrozenFlush<'_>,
-) -> MidgeResult<()> {
+) -> MidgeResult<FlushRetirement> {
+    cntryl_midge_core::failpoints::fail_point!("midge::selection::before_flush_wal_check");
     let chain = pages(fs, root)?;
-    walk(fs, root, &chain, |txn, row| flush.check(catalog, txn, &row)).map(drop)
+    // A large immutable can outlive a transient memory peak, and some
+    // configurations deliberately cap flush scratch. Preserve the existing
+    // exact check when the optional index cannot fit. Both paths run on the
+    // flush worker during normal ingestion.
+    let rows = match super::table::FlushRows::new(flush) {
+        Ok(rows) => Some(rows),
+        Err(MidgeError::ResourceLimit(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let mut retirement = FlushRetirement::default();
+    walk_segments_observed(
+        fs,
+        root,
+        &chain,
+        WAL_MAX_RECORD_LEN,
+        |_, txn, row| {
+            catalog.needs_replay(txn)?;
+            match &rows {
+                Some(rows) => rows.check(catalog, txn, &row),
+                None => flush.check(catalog, txn, &row),
+            }
+        },
+        |summary| retirement.observe(summary, catalog, flush.id().family, flush.through()),
+    )?;
+    Ok(retirement)
 }
 
 fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
@@ -328,7 +353,18 @@ fn walk_segments(
     root: &Root,
     pages: &[Page],
     max_frame_bytes: usize,
+    visit: impl FnMut(u64, Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    walk_segments_observed(fs, root, pages, max_frame_bytes, visit, |_| Ok(()))
+}
+
+fn walk_segments_observed(
+    fs: &dyn ReadFs,
+    root: &Root,
+    pages: &[Page],
+    max_frame_bytes: usize,
     mut visit: impl FnMut(u64, Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    mut observe: impl FnMut(Summary) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
     let mut previous = anchor(root);
     let mut scan = |prefix: Prefix| {
@@ -353,11 +389,58 @@ fn walk_segments(
             digest: link.digest,
             end: entry.end,
         };
-        if scan(prefix)?.link != link {
+        let summary = scan(prefix)?;
+        if summary.link != link {
             return Err(invalid("sealed WAL link"));
         }
+        observe(summary)?;
     }
     scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
+}
+
+/// Coverage of the sealed prefix at the captured catalog cut. Later WAL
+/// extensions are never retired based on this receipt.
+#[derive(Default)]
+pub(super) struct FlushRetirement {
+    through: Option<Link>,
+    blocker: Option<Summary>,
+}
+
+impl FlushRetirement {
+    fn observe(
+        &mut self,
+        sealed: Summary,
+        catalog: &super::Catalog,
+        family: u32,
+        through: u64,
+    ) -> MidgeResult<()> {
+        if self.blocker.is_none() {
+            if catalog
+                .first_uncovered_with_flush(&sealed.maxima, Some((family, through)))?
+                .is_some()
+            {
+                self.blocker = Some(sealed);
+            } else {
+                self.through = Some(sealed.link);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(
+        &self,
+        fs: &dyn ReadFs,
+        root: &Root,
+        retained: &mut Retained,
+    ) -> MidgeResult<Option<Checkpoint>> {
+        let checkpoint = self
+            .through
+            .map(|through| shared_prefix(fs, root, Some(through)))
+            .transpose()?
+            .flatten();
+        retained.oldest.clone_from(&self.blocker);
+        Ok(checkpoint)
+    }
 }
 
 pub(super) fn cache_suffix(

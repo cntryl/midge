@@ -20,6 +20,7 @@ const MAGIC: [u8; 8] = *b"MDGTBL12";
 
 mod flush;
 pub(super) mod remote;
+pub(in crate::selection) use flush::FlushRows;
 pub use flush::FrozenFlush;
 pub use remote::RemoteView;
 

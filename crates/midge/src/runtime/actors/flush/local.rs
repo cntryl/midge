@@ -95,7 +95,12 @@ impl Submission {
         Self { task, fs, deadline }
     }
 
-    pub(super) fn run(self, finished: &AtomicBool, output: &Sender<FlushWorkerResult>) {
+    pub(super) fn run(
+        self,
+        finished: &AtomicBool,
+        output: &Sender<FlushWorkerResult>,
+        budget: &ResourceBudget,
+    ) {
         let identity = self.task.identity;
         run_selected(
             finished,
@@ -103,7 +108,7 @@ impl Submission {
             None,
             move |on_staged| {
                 on_staged();
-                self.execute()
+                self.execute(budget)
             },
             |result, publish_ns| {
                 FlushWorkerResult::Local(Box::new(LocalFlushCompletion {
@@ -133,7 +138,7 @@ impl Submission {
         Ok(current)
     }
 
-    fn execute(&self) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
+    fn execute(&self, budget: &ResourceBudget) -> MidgeResult<(Arc<LocalSelection>, TableId)> {
         let task = &self.task;
         let current = self.selected()?;
         let expected = task.installed.root();
@@ -147,8 +152,8 @@ impl Submission {
         {
             return Err(MidgeError::WriteConflict("stale local flush cut".into()));
         }
-        // The journal verifies the complete file against this same frozen
-        // source on every prepare attempt.
+        // Verify the complete file and selected WAL against this same frozen
+        // source before submitting the prepare to the journal.
         let table = task.table.id();
         if table.family != family || table.database != root.database {
             return Err(MidgeError::Fenced("foreign retained local flush".into()));
@@ -160,9 +165,13 @@ impl Submission {
             through,
         };
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
-        let prepared = task
-            .catalog
-            .publish(root, intent, edit, self.deadline.remaining())?;
+        let prepared = task.catalog.publish_with_flush_budget(
+            root,
+            intent,
+            edit,
+            self.deadline.remaining(),
+            budget,
+        )?;
         drop(current);
         // Every failure after prepare retains the frozen source. A restart
         // must reconcile the exact intent before another build is attempted.

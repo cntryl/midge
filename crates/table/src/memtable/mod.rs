@@ -313,7 +313,23 @@ impl SkipListMemtable {
     pub fn visit_frozen_versions(
         &self,
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
-        visit: impl FnMut(&[u8], Option<&[u8]>, u64, Option<u64>, OpType) -> MidgeResult<()>,
+        mut visit: impl FnMut(&[u8], Option<&[u8]>, u64, Option<u64>, OpType) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        self.visit_frozen_version_handles(budget, |key, value, sequence, expiration, op| {
+            visit(key, value.map(AsRef::as_ref), sequence, expiration, op)
+        })
+    }
+
+    /// Visit frozen rows with shared handles so verification can retain
+    /// references without copying their payloads.
+    ///
+    /// # Errors
+    /// Returns a memory reservation error or the visitor's error.
+    #[doc(hidden)]
+    pub fn visit_frozen_version_handles(
+        &self,
+        budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+        visit: impl FnMut(&Bytes, Option<&Bytes>, u64, Option<u64>, OpType) -> MidgeResult<()>,
     ) -> MidgeResult<()> {
         self.skiplist.visit_versions(budget, visit)
     }

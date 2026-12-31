@@ -426,7 +426,7 @@ impl FlushActor {
     ) {
         match task {
             FlushWorkerTask::LocalBuild(task) => task.run(finished, completion_tx, budget),
-            FlushWorkerTask::Local(task) => task.run(finished, completion_tx),
+            FlushWorkerTask::Local(task) => task.run(finished, completion_tx, budget),
             FlushWorkerTask::Cloud(task, deadline) => {
                 task.run(finished, completion_tx, budget, &deadline);
             }

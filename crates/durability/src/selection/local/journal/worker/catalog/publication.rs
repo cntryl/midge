@@ -1,5 +1,6 @@
 use super::{
-    invalid, remaining, Arc, Identity, Journal, MidgeResult, OperationDeadline, Publication, Root,
+    invalid, remaining, Arc, CheckedFlush, Identity, Journal, MidgeResult, OperationDeadline,
+    PendingFlushRetirement, Root,
 };
 use crate::selection::local::journal::successor;
 use crate::selection::table::{TableId, VerifiedTable};
@@ -38,17 +39,16 @@ pub enum CatalogOutcome {
     Retired(u64),
 }
 
-impl Publication {
+impl CatalogEdit {
     // A WAL barrier or rotation must not invalidate a completed table build.
     // The worker still constructs the successor from its *current* root and
     // verifies flush coverage against the entire newly selected history.
-    pub(super) fn matches_selection(&self, current: &Root) -> bool {
-        let old = &self.expected;
+    pub(super) fn matches_selection(&self, old: &Root, current: &Root) -> bool {
         if old == current {
             return true;
         }
         if !matches!(
-            self.edit,
+            self,
             CatalogEdit::PrepareFlush { .. }
                 | CatalogEdit::PrepareCompaction { .. }
                 | CatalogEdit::Promote { .. }
@@ -76,9 +76,6 @@ impl Publication {
             before.segment < after.segment && old.wal != current.wal
         }
     }
-}
-
-impl CatalogEdit {
     // Flush verification must cover every transaction through its cut.
     // Prepared intents already exclude overlapping appends at admission.
     pub(super) fn allows_suffix(&self, first_sequence: u64) -> bool {
@@ -114,7 +111,8 @@ impl CatalogEdit {
         journal: &mut Journal,
         id: Identity,
         deadline: OperationDeadline,
-        table_memory: &super::ResourceBudget,
+        flush: Option<&CheckedFlush>,
+        retirement: Option<&PendingFlushRetirement>,
         operation: Option<&crate::metadata::accounting::Operation>,
     ) -> MidgeResult<CatalogOutcome> {
         remaining(deadline)?;
@@ -125,25 +123,11 @@ impl CatalogEdit {
                     .map(CatalogOutcome::Created);
             }
             Self::DropFamily(family) => journal.drop_family(family, id)?,
-            Self::PrepareFlush {
-                table,
-                source,
-                through,
-            } => {
-                if table.database != journal.selector.selected.database
-                    || !journal.catalog.is_live(table.family)
-                {
-                    return Err(invalid("foreign flush output"));
+            Self::PrepareFlush { table, through, .. } => {
+                let proof = flush.ok_or_else(|| invalid("missing local flush proof"))?;
+                if proof.table.id() != table || proof.check.through != through {
+                    return Err(invalid("flush proof does not match its edit"));
                 }
-                // V12 input and decoded pages belong to the worker budget.
-                // Only metadata edits use the bounded control-object child.
-                let proof = table.verify_flush(
-                    journal.selector.fs.as_ref(),
-                    &source,
-                    through,
-                    table_memory,
-                )?;
-                remaining(deadline)?;
                 cntryl_midge_core::failpoints::fail_point!(
                     "midge::intent::inject_no_space_on_save",
                     |_| Err(cntryl_midge_core::common::MidgeError::NoSpace(
@@ -157,7 +141,12 @@ impl CatalogEdit {
                     ))
                 );
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.prepare_flush_at(candidate, proof, operation)?;
+                journal.prepare_checked_flush(
+                    candidate,
+                    through,
+                    proof.table.clone(),
+                    operation,
+                )?;
             }
             Self::PrepareCompaction {
                 inputs,
@@ -179,7 +168,7 @@ impl CatalogEdit {
                 level,
             } => {
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.publish_catalog(candidate, false, operation, |catalog| {
+                journal.publish_catalog(candidate, false, None, operation, |catalog| {
                     catalog.promote(&inputs, family, level)
                 })?;
             }
@@ -195,9 +184,13 @@ impl CatalogEdit {
                     );
                 }
                 let remove_only = journal.catalog.remove_only(intent);
-                journal.publish_catalog(candidate, flush, operation, |catalog| {
-                    catalog.settle(intent)
-                })?;
+                journal.publish_catalog(
+                    candidate,
+                    flush,
+                    retirement.map(|pending| &pending.proof),
+                    operation,
+                    |catalog| catalog.settle(intent),
+                )?;
                 if remove_only {
                     cntryl_midge_core::failpoints::fail_point!(
                         "midge::compaction::remove_only_committed"
