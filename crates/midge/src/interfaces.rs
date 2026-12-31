@@ -35,6 +35,31 @@ fn collect_point_reads(
     Ok(result)
 }
 
+pub(crate) fn collect_bounded_point_reads(
+    keys: &[&[u8]],
+    max_bytes: usize,
+    mut get: impl FnMut(&[u8]) -> MidgeResult<Option<Bytes>>,
+) -> MidgeResult<Vec<Option<Bytes>>> {
+    let mut result = Vec::new();
+    let mut remaining = max_bytes;
+    for key in keys {
+        let value = get(key)?;
+        let bytes = value.as_ref().map_or(0, Bytes::len);
+        if bytes > remaining && !result.is_empty() {
+            break;
+        }
+        result
+            .try_reserve(1)
+            .map_err(|_| MidgeError::ResourceLimit("batch get result allocation".into()))?;
+        result.push(value);
+        remaining = remaining.saturating_sub(bytes);
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(result)
+}
+
 /// The operational interface of an open Midge engine.
 ///
 /// [`Engine`] is the production implementation. Consumers can implement
@@ -163,6 +188,19 @@ pub trait TransactionApi: Sized {
     /// Returns an error if any read fails or the result cannot be allocated.
     fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
         collect_point_reads(keys, |key| self.get(key))
+    }
+
+    /// Read an input prefix with the value byte limit and progress rule of
+    /// [`Transaction::batch_get_bounded`]. Resume at the returned vector's length.
+    ///
+    /// # Errors
+    /// Returns an error if an attempted read fails or the result cannot be allocated.
+    fn batch_get_bounded(
+        &self,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> MidgeResult<Vec<Option<Bytes>>> {
+        collect_bounded_point_reads(keys, max_bytes, |key| self.get(key))
     }
 
     /// Scan this transaction's snapshot, including its writes.
@@ -317,6 +355,13 @@ impl TransactionApi for Transaction {
     }
     fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
         Self::batch_get(self, keys)
+    }
+    fn batch_get_bounded(
+        &self,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> MidgeResult<Vec<Option<Bytes>>> {
+        Self::batch_get_bounded(self, keys, max_bytes)
     }
     fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {
         Self::scan(self, query)

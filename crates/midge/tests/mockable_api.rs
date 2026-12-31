@@ -117,6 +117,25 @@ fn should_accept_both_engines_when_using_generic_consumer() {
 }
 
 #[test]
+fn should_preserve_bounded_batch_progress_when_using_a_transaction_double() -> MidgeResult<()> {
+    // Arrange
+    let engine = MockEngine::default();
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    tx.put(b"short".to_vec(), b"a".to_vec(), None)?;
+    tx.put(b"long".to_vec(), b"bcdef".to_vec(), None)?;
+    let keys: [&[u8]; 4] = [b"absent", b"short", b"long", b"short"];
+
+    // Act
+    let prefix = tx.batch_get_bounded(&keys, 2)?;
+    let oversized = tx.batch_get_bounded(&keys[prefix.len()..], 2)?;
+
+    // Assert
+    assert_eq!(prefix, [None, Some(Bytes::from_static(b"a"))]);
+    assert_eq!(oversized, [Some(Bytes::from_static(b"bcdef"))]);
+    Ok(())
+}
+
+#[test]
 fn should_preserve_scan_reductions_when_using_generic_transactions() {
     fn check(engine: &impl EngineApi) -> MidgeResult<()> {
         // Arrange

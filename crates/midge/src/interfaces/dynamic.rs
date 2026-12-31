@@ -92,6 +92,19 @@ pub trait DynTransaction: Send {
         super::collect_point_reads(keys, |key| self.get(key))
     }
 
+    /// Read an input prefix with the value byte limit and progress rule of
+    /// [`crate::Transaction::batch_get_bounded`]. Resume at the returned vector's length.
+    ///
+    /// # Errors
+    /// Returns an error if an attempted read fails or the result cannot be allocated.
+    fn batch_get_bounded(
+        &self,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> MidgeResult<Vec<Option<Bytes>>> {
+        super::collect_bounded_point_reads(keys, max_bytes, |key| self.get(key))
+    }
+
     /// Scan the transaction's snapshot, including its writes.
     ///
     /// # Errors
@@ -134,6 +147,14 @@ impl<T: TransactionApi + Send> DynTransaction for ErasedTransaction<T> {
 
     fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
         TransactionApi::batch_get(&self.0, keys)
+    }
+
+    fn batch_get_bounded(
+        &self,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> MidgeResult<Vec<Option<Bytes>>> {
+        TransactionApi::batch_get_bounded(&self.0, keys, max_bytes)
     }
 
     fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {

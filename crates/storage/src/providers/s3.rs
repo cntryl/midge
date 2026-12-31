@@ -1271,6 +1271,10 @@ impl crate::cloud::CloudReadCapability for S3Backend {
         self.submit_get_range_with_request(key, range, expected, options, callback);
     }
 
+    fn supports_native_range_submission(&self) -> bool {
+        true
+    }
+
     fn submit_get_range_with_request(
         &self,
         key: &str,
@@ -1280,6 +1284,7 @@ impl crate::cloud::CloudReadCapability for S3Backend {
         callback: CloudCallback,
     ) {
         let timeout = options.timeout().unwrap_or(std::time::Duration::MAX);
+        let pair_deadline = options.range_pair_deadline();
         let reservation = options.reservation;
 
         let start = range.start;
@@ -1316,6 +1321,7 @@ impl crate::cloud::CloudReadCapability for S3Backend {
                 return;
             }
         };
+        let request = request.with_range_pair_deadline(pair_deadline);
         let mapper = move |ctx: String, result: MidgeResult<CloudResponse>| {
             let result = map_response(
                 result,

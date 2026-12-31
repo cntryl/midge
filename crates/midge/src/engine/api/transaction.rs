@@ -1066,6 +1066,34 @@ impl Transaction {
         })
     }
 
+    /// Read a prefix of `keys` at this transaction's snapshot, including its own writes.
+    /// Resume at `keys[result.len()..]` with the same transaction. Results preserve
+    /// input order and duplicates, and missing keys return `None`.
+    ///
+    /// Each returned value counts its length toward `max_bytes`, including each
+    /// occurrence of a duplicate. Missing keys count as zero bytes. The batch
+    /// stops when the budget is reached or the next value would exceed it.
+    /// Nonempty input always returns at least one slot on success, even if the
+    /// first value exceeds the limit. A zero limit reads one slot for nonempty input.
+    ///
+    /// The limit measures logical value bytes. A read can allocate more memory
+    /// for a decoded SST page, and the returned value can keep that page alive.
+    ///
+    /// # Errors
+    /// Returns an error if an attempted read fails, allocation fails, or this
+    /// transaction loses cloud read authority.
+    pub fn batch_get_bounded(
+        &self,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> MidgeResult<Vec<Option<Bytes>>> {
+        self.runtime_handle.read_with_authority(|| {
+            crate::interfaces::collect_bounded_point_reads(keys, max_bytes, |key| {
+                self.get_value(key)
+            })
+        })
+    }
+
     fn batch_get_chunk(&self, keys: &[&[u8]], output: &mut [Option<Bytes>]) -> MidgeResult<()> {
         let has_intents = !self.write_set.is_empty();
         if !has_intents && keys.is_sorted_by(|left, right| left < right) {

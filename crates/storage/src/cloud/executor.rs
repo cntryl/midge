@@ -1,6 +1,6 @@
 use crate::cloud::redact::url_without_secrets;
 use crate::cloud::{CloudCallback, CloudEvent, CloudRetryPolicy};
-use cntryl_midge_core::{MidgeError, MidgeResult};
+use cntryl_midge_core::{MidgeError, MidgeResult, OperationDeadline};
 use reqwest::{Client, Method};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -25,6 +25,7 @@ pub struct CloudRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<bytes::Bytes>,
     pub timeout: Option<Duration>,
+    range_pair_deadline: Option<OperationDeadline>,
     response_limit: usize,
     retry_conditional_conflicts: bool,
     staged_part_retry: bool,
@@ -41,6 +42,7 @@ impl CloudRequest {
             headers: Vec::new(),
             body: None,
             timeout: None,
+            range_pair_deadline: None,
             response_limit: MAX_CLOUD_RESPONSE_BYTES,
             retry_conditional_conflicts: false,
             staged_part_retry: false,
@@ -84,6 +86,11 @@ impl CloudRequest {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    pub(crate) fn with_range_pair_deadline(mut self, deadline: Option<OperationDeadline>) -> Self {
+        self.range_pair_deadline = deadline;
         self
     }
 
@@ -379,7 +386,11 @@ impl CloudExecutor {
         let signer = self.signer.clone();
         let request = Self::apply_default_timeout(request, self.default_timeout());
         let request = Self::apply_retry_policy(request, self.retry_policy());
-        let deadline = Self::deadline_from_timeout(request.timeout);
+        let pair_deadline = request
+            .range_pair_deadline
+            .and_then(|deadline| tokio::time::Instant::now().checked_add(deadline.remaining()));
+        let deadline =
+            Self::earliest_deadline(Self::deadline_from_timeout(request.timeout), pair_deadline);
 
         let Some(rt) = self.rt.as_ref() else {
             let event = mapper(
@@ -393,6 +404,11 @@ impl CloudExecutor {
         };
 
         rt.spawn(async move {
+            // A timed-out pair receiver can release its charge before the
+            // mapper and terminal callback finish with the response bytes.
+            let _pair_reservation = request
+                .range_pair_deadline
+                .and_then(|_| request.reservation.clone());
             let result =
                 Self::execute_request_with_signer_at(client, signer, request, deadline).await;
 

@@ -180,6 +180,13 @@ impl RemoteBlockCache {
         )
     }
 
+    /// Check for a warmed containing entry without loading its buffer.
+    pub(crate) fn contains_range(&self, object: &str, range: &std::ops::Range<u64>) -> bool {
+        self.lock()
+            .containing(object, range.start, range.end)
+            .is_some()
+    }
+
     /// The bytes `[offset, offset + len)` of `object` if a cached range
     /// contains them and verifies; a failed entry is dropped so the next read
     /// repopulates it.

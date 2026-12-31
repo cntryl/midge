@@ -24,7 +24,7 @@ struct PointPath {
     continues: bool,
     path: Vec<Branch>,
     fence: Vec<u8>,
-    fence_charge: ResourceReservation,
+    fence_charge: Option<ResourceReservation>,
     _bounds: ResourceReservation,
 }
 
@@ -40,7 +40,6 @@ impl PointPath {
             + start.as_ref().map_or(0, Vec::capacity)
             + end.as_ref().map_or(0, Vec::capacity);
         let bounds = reader.reserve_walk(bytes, "V12 point cursor path and bounds")?;
-        let fence_charge = reader.memory.reserve(0, "V12 point cursor fence")?;
         let mut cursor = Self {
             start,
             end,
@@ -48,22 +47,26 @@ impl PointPath {
             continues: false,
             path: Vec::with_capacity(capacity),
             fence: Vec::new(),
-            fence_charge,
+            fence_charge: None,
             _bounds: bounds,
         };
         if let Some(handle) = reader.footer.points {
             if !matches!((&cursor.start, &cursor.end), (Some(a), Some(b)) if a >= b) {
-                cursor.push(reader.root_directory(handle, Kind::PointIndex)?)?;
+                cursor.push(reader, reader.root_directory(handle, Kind::PointIndex)?)?;
             }
         }
         Ok(cursor)
     }
 
-    fn push(&mut self, directory: Arc<Directory>) -> MidgeResult<()> {
-        if directory.key_bound() > self.fence.capacity() {
-            self.fence_charge
-                .resize(directory.key_bound(), "V12 point cursor fence")?;
-            self.fence = Vec::with_capacity(directory.key_bound());
+    fn push(&mut self, reader: &Reader<'_>, directory: Arc<Directory>) -> MidgeResult<()> {
+        let bytes = directory.key_bound();
+        if bytes > self.fence.capacity() {
+            // The fence is scratch. Release its old allocation before asking
+            // the reader to admit the replacement.
+            self.fence = Vec::new();
+            self.fence_charge = None;
+            self.fence_charge = Some(reader.reserve_walk(bytes, "V12 point cursor fence")?);
+            self.fence = Vec::with_capacity(bytes);
         }
         let next = if self.reverse {
             // The first page whose inclusive fence reaches the exclusive end
@@ -117,7 +120,7 @@ impl PointPath {
             if directory.depth + 1 != depth {
                 return Err(invalid("wrong point depth"));
             }
-            self.push(Arc::new(directory))?;
+            self.push(reader, Arc::new(directory))?;
         }
         Ok(None)
     }

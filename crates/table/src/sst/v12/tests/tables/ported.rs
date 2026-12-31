@@ -209,6 +209,53 @@ impl IdleReadMemory for NoIdleReads {
 }
 
 #[test]
+fn should_scan_visible_version_when_the_read_pool_needs_overflow() {
+    // Arrange
+    let key = vec![b'k'; 128];
+    let object = table(
+        [
+            tiny(key.clone(), 9, b"future"),
+            tiny(key.clone(), 7, b"visible"),
+        ],
+        &[],
+    );
+    let root = ResourceBudget::new(512 * 1024);
+    let reads = root.child(128 * 1024);
+    let overflow = root.child_with_parent_headroom(128 * 1024, 64 * 1024);
+    let idle: Arc<dyn IdleReadMemory> = Arc::new(NoIdleReads);
+    let memory = ReadMemory::new(
+        ReadShare::Metadata,
+        reads.clone(),
+        reads.clone(),
+        Some(overflow.clone()),
+        Arc::downgrade(&idle),
+    );
+    let reader = Arc::new(open_with(&object, memory).unwrap());
+    let held = reads
+        .reserve(reads.limit() - reads.used(), "concurrent reads")
+        .unwrap();
+    let base = root.used();
+
+    // Act
+    let mut scan = reader
+        .raw_state_scan(Some(key.clone()), None, false, 7)
+        .unwrap();
+    let (found, state) = scan.next().expect("scan returns the visible row").unwrap();
+
+    // Assert
+    assert_eq!(found.as_ref(), key.as_slice());
+    assert!(
+        matches!(&state, KeyState::Value(value, 7, None, EntryType::Put) if value.as_ref() == b"visible")
+    );
+    assert!(overflow.used() > 0);
+    drop((state, found, scan));
+    assert_eq!(overflow.used(), 0);
+    assert_eq!(root.used(), base);
+    drop((reader, held));
+    assert_eq!(root.used(), 0);
+}
+
+#[test]
 fn should_not_cache_an_index_when_its_lease_borrows_engine_memory() {
     // Arrange: after the open, the read pool is taken so lookups must borrow.
     let object = metadata_table();

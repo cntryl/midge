@@ -1,9 +1,10 @@
 use cntryl_midge::{
-    Bytes, Clock, DynEngine, Engine, ErasedEngine, MidgeResult, OpenOptions, Transaction,
-    TransactionApi, TransactionMode, WriteOptions,
+    Bytes, Clock, DynEngine, Engine, ErasedEngine, MemoryBudget, MidgeResult, OpenOptions,
+    Transaction, TransactionApi, TransactionMode, WriteOptions,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct TestClock(AtomicU64);
 
@@ -148,6 +149,91 @@ fn should_match_point_reads_when_a_transaction_spills_and_then_stages_overrides(
         ]
     );
     Ok(())
+}
+
+#[test]
+fn should_resume_a_bounded_batch_when_flushed_values_exceed_the_limit() -> MidgeResult<()> {
+    // Arrange
+    const VALUE_BYTES: usize = 64 * 1024;
+    const LIMIT: usize = 1024 * 1024;
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .memory_budget(MemoryBudget::Bytes(128 * LIMIT))
+            .build()?,
+    )?;
+    let cf = engine.get_column_family("default").unwrap();
+    let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    let keys: Vec<_> = (0..128_u8).map(|index| [index]).collect();
+    for &[index] in &keys {
+        writer.put(vec![index], vec![index; VALUE_BYTES], None)?;
+    }
+    writer.commit(WriteOptions::sync())?;
+    engine.flush_cf(&cf)?;
+    let keys: Vec<_> = keys.iter().map(<[u8; 1]>::as_slice).collect();
+    let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+
+    // Act
+    let whole = reader.batch_get(&keys)?;
+    let mut offset = 0;
+    while offset < keys.len() {
+        let page = reader.batch_get_bounded(&keys[offset..], LIMIT)?;
+
+        // Assert
+        assert_eq!(page.len(), LIMIT / VALUE_BYTES);
+        assert_eq!(page.iter().flatten().map(Bytes::len).sum::<usize>(), LIMIT);
+        assert_eq!(page, whole[offset..offset + page.len()]);
+        offset += page.len();
+    }
+    assert_eq!(offset, keys.len());
+    drop(reader);
+    engine.shutdown(Duration::from_secs(5))
+}
+
+#[test]
+fn should_preserve_bounded_batch_prefix_when_keys_repeat_or_are_missing() -> MidgeResult<()> {
+    // Arrange
+    let engine = Engine::open(OpenOptions::in_memory().build()?)?;
+    let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    writer.put(b"large".to_vec(), b"0123456789".to_vec(), None)?;
+    writer.put(b"removed".to_vec(), b"hidden".to_vec(), None)?;
+    writer.put(b"empty".to_vec(), Vec::new(), None)?;
+    writer.commit(WriteOptions::sync())?;
+    let mut reader = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    reader.put(b"own".to_vec(), b"abc".to_vec(), None)?;
+    reader.delete(b"removed".to_vec())?;
+    let keys: [&[u8]; 7] = [
+        b"missing", b"own", b"large", b"removed", b"empty", b"own", b"own",
+    ];
+    let own = Some(Bytes::from_static(b"abc"));
+
+    // Act
+    let before_large = TransactionApi::batch_get_bounded(&reader, &keys, 5)?;
+    let oversized = reader.batch_get_bounded(&keys[before_large.len()..], 5)?;
+    let after_large = reader.batch_get_bounded(&keys[before_large.len() + oversized.len()..], 7)?;
+
+    // Assert
+    assert_eq!(before_large, [None, own.clone()]);
+    assert_eq!(oversized, [Some(Bytes::from_static(b"0123456789"))]);
+    assert_eq!(
+        after_large,
+        [None, Some(Bytes::new()), own.clone(), own.clone()]
+    );
+    for limit in [5, 0] {
+        assert_eq!(
+            reader.batch_get_bounded(&keys[5..], limit)?.as_slice(),
+            std::slice::from_ref(&own)
+        );
+    }
+    assert_eq!(reader.batch_get_bounded(&keys, 0)?, [None]);
+    assert_eq!(reader.batch_get_bounded(&[], 0)?, [] as [Option<Bytes>; 0]);
+    reader.rollback()?;
+
+    let erased = ErasedEngine::new(engine);
+    let mut erased_reader = DynEngine::begin_tx(&erased, 0, TransactionMode::ReadWrite)?;
+    erased_reader.put(b"own".to_vec(), b"abc".to_vec(), None)?;
+    assert_eq!(erased_reader.batch_get_bounded(&keys, 5)?, [None, own]);
+    erased_reader.rollback()
 }
 
 fn scalar(tx: &Transaction, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {

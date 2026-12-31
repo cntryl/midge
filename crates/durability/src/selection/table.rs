@@ -5,6 +5,7 @@
 use super::{invalid, wire, Fingerprint, Identity};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::io::traits::ChargedRead;
 use cntryl_midge_core::io::{
     open_persistent_handle, Fs, FsError, FsPath, FsResult, OpenOptions, ReadFile, ReadFs,
 };
@@ -83,6 +84,14 @@ impl ReadFile for PinnedTable {
         reservation: Arc<ResourceReservation>,
     ) -> FsResult<bytes::Bytes> {
         self.file.read_at_charged(offset, len, reservation)
+    }
+
+    fn read_pair_at_charged(
+        &self,
+        first: ChargedRead,
+        second: ChargedRead,
+    ) -> Option<[FsResult<bytes::Bytes>; 2]> {
+        self.file.read_pair_at_charged(first, second)
     }
 
     fn prefers_read_ahead(&self) -> bool {
