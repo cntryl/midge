@@ -55,31 +55,22 @@ impl Drop for Sink {
 }
 
 impl Sink {
-    // The open descriptor may no longer name the file at this path.
-    // Reuse the two charged writer buffers for a bounded comparison.
+    // A copied or truncated replacement can have the same bytes as the
+    // abandoned output. Require identity on both open handles.
     fn discard_failed(&mut self) -> Result<(), FsError> {
         let Some(writer) = self.file.take() else {
             return Ok(());
         };
         let file = writer.into_file();
         let path = FsPath::new(&self.name);
-        let current = self.fs.open_read(&path)?;
-        let len = file.len()?;
-        if current.len()? != len {
+        let Some(identity) = file.file_identity()? else {
             return Ok(());
+        };
+        let current = self.fs.open_read(&path)?;
+        if current.file_identity()? == Some(identity) {
+            self.fs.remove_file(&path)?;
         }
-        let mut offset = 0;
-        while offset < len {
-            let bytes = (len - offset).min(64 * 1024);
-            let original = file.read_at(offset, bytes)?;
-            if original.len() as u64 != bytes || current.read_at(offset, bytes)? != original {
-                return Ok(());
-            }
-            offset += bytes;
-        }
-        drop(current);
-        drop(file);
-        self.fs.remove_file(&path)
+        Ok(())
     }
 
     fn sync(&mut self) -> MidgeResult<()> {

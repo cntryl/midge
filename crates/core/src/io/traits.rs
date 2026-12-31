@@ -137,8 +137,24 @@ pub trait ReadObserver: Send + Sync {
     );
 }
 
+/// Identity of a file that is still open, independent of its path and contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileIdentity {
+    Native { volume: u64, file: u64 },
+    Simulated { device: usize, inode: u64 },
+}
+
 /// The read-only operations of an individual file handle.
 pub trait ReadFile: Send + Sync {
+    /// Return the identity if this handle remains attached to the opened file
+    /// across renames. Path-based handles cannot supply this evidence.
+    ///
+    /// # Errors
+    /// Returns an error when the backing filesystem cannot query the handle.
+    fn file_identity(&self) -> FsResult<Option<FileIdentity>> {
+        Ok(None)
+    }
+
     /// Read at specific offset
     ///
     /// # Errors

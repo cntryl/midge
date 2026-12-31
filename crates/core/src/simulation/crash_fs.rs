@@ -1494,6 +1494,14 @@ fn checked_range(offset: u64, len: u64) -> FsResult<(usize, usize)> {
 }
 
 impl crate::io::ReadFile for CrashFile {
+    fn file_identity(&self) -> FsResult<Option<crate::io::FileIdentity>> {
+        self.fs.state()?.data(self.inode)?;
+        Ok(Some(crate::io::FileIdentity::Simulated {
+            device: Arc::as_ptr(&self.fs.device.state) as usize,
+            inode: self.inode,
+        }))
+    }
+
     fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
         let (start, end) = checked_range(offset, len)?;
         let inode = self.inode;

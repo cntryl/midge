@@ -35,6 +35,7 @@ fn journal(fs: &Arc<dyn Fs>) -> local::Journal {
 }
 
 #[test]
+#[cfg(any(unix, windows))]
 fn should_discard_only_owned_partial_files_when_an_sst_build_is_abandoned() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
@@ -62,15 +63,18 @@ fn should_discard_only_owned_partial_files_when_an_sst_build_is_abandoned() {
     };
     let (owned, owned_path) = partial();
     let (displaced, replaced_path) = partial();
-    std::fs::rename(&replaced_path, directory.path().join("old")).unwrap();
-    std::fs::write(&replaced_path, b"replacement").unwrap();
+    let original = directory.path().join("old");
+    std::fs::rename(&replaced_path, &original).unwrap();
+    let contents = std::fs::read(&original).unwrap();
+    std::fs::write(&replaced_path, &contents).unwrap();
 
     // Act
     drop(displaced);
     drop(owned);
 
     // Assert
-    assert_eq!(std::fs::read(replaced_path).unwrap(), b"replacement");
+    assert_eq!(std::fs::read(replaced_path).unwrap(), contents);
+    assert_eq!(std::fs::read(original).unwrap(), contents);
     assert!(!owned_path.try_exists().unwrap());
 }
 

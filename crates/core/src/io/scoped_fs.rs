@@ -34,6 +34,12 @@ struct ScopedReadFile<'a> {
 }
 
 impl super::ReadFile for ScopedReadFile<'_> {
+    fn file_identity(&self) -> FsResult<Option<super::FileIdentity>> {
+        checked(&self.scope, "filesystem identity", || {
+            self.inner.file_identity()
+        })
+    }
+
     fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
         checked(&self.scope, "filesystem read", || {
             self.inner.read_at(offset, len)
@@ -192,6 +198,12 @@ impl super::traits::PersistentHandleFs for ScopedFs<dyn Fs> {
 }
 
 impl crate::io::ReadFile for ScopedFile<'_> {
+    fn file_identity(&self) -> FsResult<Option<super::FileIdentity>> {
+        checked(&self.scope, "filesystem identity", || {
+            self.inner.file_identity()
+        })
+    }
+
     fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
         checked(&self.scope, "filesystem file read", || {
             self.inner.read_at(offset, len)

@@ -156,6 +156,10 @@ impl cntryl_midge_core::io::traits::PersistentHandleFs for AccountedFs {
 }
 
 impl cntryl_midge_core::io::ReadFile for AccountedFile<'_> {
+    fn file_identity(&self) -> FsResult<Option<cntryl_midge_core::io::FileIdentity>> {
+        self.inner.file_identity()
+    }
+
     fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
         self.inner.read_at(offset, len)
     }
