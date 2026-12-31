@@ -9,8 +9,8 @@ use cntryl_midge::__internal::simulation::{
     Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
 };
 use cntryl_midge::{
-    CloudProviderConfig, CloudStorageLocation, Engine, MidgeError, OpenOptions, TransactionMode,
-    WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, CloudWritePolicy, Engine, MidgeError, OpenOptions,
+    TransactionMode, WriteOptions,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -58,12 +58,21 @@ fn late_wal_uploads() -> Schedule {
 }
 
 fn commit_one(engine: &Engine, cf_id: u32, key: &[u8], value: &[u8]) -> u64 {
+    commit_one_with(engine, cf_id, key, value, WriteOptions::cloud_async())
+}
+
+fn commit_one_with(
+    engine: &Engine,
+    cf_id: u32,
+    key: &[u8],
+    value: &[u8],
+    options: WriteOptions,
+) -> u64 {
     let mut tx = engine
         .begin_tx(cf_id, TransactionMode::ReadWrite)
         .expect("begin");
     tx.put(key.to_vec(), value.to_vec(), None).expect("put");
-    tx.commit_with_sequence(WriteOptions::cloud_async())
-        .expect("cloud_async commit")
+    tx.commit_with_sequence(options).expect("cloud commit")
 }
 
 fn read_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Option<bytes::Bytes> {
@@ -109,6 +118,146 @@ fn should_fsync_async_writes_when_remote_publication_is_delayed() {
     }
     store.set_schedule(Schedule::Eager);
     drop(engine);
+}
+
+#[test]
+fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_mix() {
+    // Arrange: keep the automatic seal out of the foreground assertions.
+    let cache = tempfile::tempdir().expect("cache");
+    let fresh_cache = tempfile::tempdir().expect("fresh cache");
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let options = provider_builder(cache.path(), &store, &clock)
+        .cloud_write_policy(CloudWritePolicy {
+            wal_seal_max_flush_delay: Duration::from_mins(10),
+            ..CloudWritePolicy::default()
+        })
+        .build()
+        .expect("provider options");
+    let engine = Engine::open(options).expect("open");
+    let buffered_cf = engine.create_column_family("replayable").unwrap();
+    let async_cf = engine.create_column_family("local-ack").unwrap();
+    let strict_cf = engine.create_column_family("remote-ack").unwrap();
+    let before = engine.metrics().get_runtime_metrics().unwrap().latency;
+
+    // Act and check the frontier at each caller's boundary.
+    let buffered = commit_one_with(
+        &engine,
+        buffered_cf.id(),
+        b"buffered",
+        b"v",
+        WriteOptions::cloud_buffered(),
+    );
+    assert_eq!(
+        read_one(&engine, buffered_cf.id(), b"buffered"),
+        Some(bytes::Bytes::from_static(b"v"))
+    );
+    let buffered_metrics = engine.metrics().get_runtime_metrics().unwrap();
+    assert!(buffered_metrics.wal_last_synced_seq < buffered);
+    assert!(buffered_metrics.wal_local_durable_seq < buffered);
+    assert_eq!(
+        buffered_metrics.latency.commit_buffered.count,
+        before.commit_buffered.count + 1
+    );
+    assert!(engine.cloud_durable_sequence().unwrap() < buffered);
+
+    let local = commit_one(&engine, async_cf.id(), b"local-durable", b"v");
+    assert!(
+        engine
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .wal_local_durable_seq
+            >= local
+    );
+    assert!(engine.cloud_durable_sequence().unwrap() < buffered);
+
+    let remote = commit_one_with(
+        &engine,
+        strict_cf.id(),
+        b"cloud-durable",
+        b"v",
+        WriteOptions::cloud_strict(),
+    );
+    assert!(engine.cloud_durable_sequence().unwrap() >= remote);
+    let published = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
+    drop(engine);
+    drop(cache);
+    clock.advance(LEASE_TTL * 2);
+    let mut successor = Engine::open(provider_options(fresh_cache.path(), &published, &clock))
+        .expect("reopen without the old cache");
+
+    // Assert: the published WAL covers the full mixed sequence, including
+    // the buffered transaction whose own acknowledgment never waited for it.
+    for (family, key) in [
+        ("replayable", b"buffered".as_slice()),
+        ("local-ack", b"local-durable"),
+        ("remote-ack", b"cloud-durable"),
+    ] {
+        let cf_id = successor.get_column_family(family).unwrap().id();
+        assert_eq!(
+            read_one(&successor, cf_id, key),
+            Some(bytes::Bytes::from_static(b"v"))
+        );
+    }
+    successor
+        .shutdown(Duration::from_secs(10))
+        .expect("shutdown");
+}
+
+#[test]
+fn should_publish_cloud_buffered_spilled_writes_when_the_background_seal_is_due() {
+    // Arrange: force the write to spill before commit and let the normal
+    // pending-write threshold wake the cloud publisher.
+    let cache = tempfile::tempdir().expect("cache");
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let options = provider_builder(cache.path(), &store, &clock)
+        .transaction_memory_pool_size(8 * 1024)
+        .cloud_write_policy(CloudWritePolicy {
+            wal_seal_max_pending_writes: 1,
+            ..CloudWritePolicy::default()
+        })
+        .build()
+        .expect("provider options");
+    let mut engine = Engine::open(options).expect("open");
+    let cf_id = engine.get_column_family("default").expect("default").id();
+    let mut tx = engine
+        .begin_tx(cf_id, TransactionMode::ReadWrite)
+        .expect("begin");
+    for key in 0..4_u8 {
+        tx.put(vec![key], vec![key; 8 * 1024], None).expect("put");
+    }
+
+    // Act: observe the frontier without asking the engine to force a seal.
+    let sequence = tx
+        .commit_with_sequence(WriteOptions::cloud_buffered())
+        .expect("commit");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while engine.cloud_durable_sequence().unwrap() < sequence {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background WAL publication did not reach {sequence}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Assert
+    assert!(
+        engine
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .wal_local_durable_seq
+            >= sequence
+    );
+    for key in 0..4_u8 {
+        assert_eq!(
+            read_one(&engine, cf_id, &[key]).unwrap().as_ref(),
+            &[key; 8 * 1024]
+        );
+    }
+    engine.shutdown(Duration::from_secs(10)).expect("shutdown");
 }
 
 #[test]
@@ -217,8 +366,16 @@ fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload()
 
 #[test]
 fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_opens() {
-    // Arrange: the write is visible and locally durable, its upload is hung,
-    // and `wait_cloud_durable` has said it is not covered.
+    assert_successor_recovers_only_the_published_prefix(WriteOptions::cloud_async());
+}
+
+#[test]
+fn should_replay_only_published_cloud_buffered_writes_when_the_old_cache_is_lost() {
+    assert_successor_recovers_only_the_published_prefix(WriteOptions::cloud_buffered());
+}
+
+fn assert_successor_recovers_only_the_published_prefix(options: WriteOptions) {
+    // Arrange: hold the upload after the write is visible.
     let cache = tempfile::tempdir().expect("cache");
     let fresh_cache = tempfile::tempdir().expect("fresh cache");
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
@@ -232,7 +389,11 @@ fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_
         .wait_cloud_durable(sentinel, Duration::from_secs(10))
         .expect("sentinel wait"));
     store.set_schedule(late_wal_uploads());
-    let sequence = commit_one(&engine, cf_id, b"k", b"v");
+    let sequence = commit_one_with(&engine, cf_id, b"k", b"v", options);
+    assert_eq!(
+        read_one(&engine, cf_id, b"k"),
+        Some(bytes::Bytes::from_static(b"v"))
+    );
     assert!(!engine
         .wait_cloud_durable(sequence, Duration::from_millis(500))
         .expect("wait"));
@@ -246,8 +407,7 @@ fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_
     let mut successor = Engine::open(provider_options(fresh_cache.path(), &published, &clock))
         .expect("successor opens from the published cloud state");
 
-    // Assert: the write that was never acknowledged is not promised to the
-    // successor, exactly as the contract states for `cloud_async()`.
+    // Assert: the successor recovers the published prefix of the WAL.
     let cf_id = successor
         .get_column_family("default")
         .expect("default")

@@ -328,7 +328,7 @@ pub struct WalSyncPhaseMetricsSnapshot {
 pub struct RuntimeLatencySummaries {
     /// `WriteOptions::sync()` commits, from `commit()` entry to return.
     pub commit_sync: crate::common::LatencySummary,
-    /// `WriteOptions::buffered()` commits.
+    /// `WriteOptions::buffered()` and `WriteOptions::cloud_buffered()` commits.
     pub commit_buffered: crate::common::LatencySummary,
     /// `WriteOptions::best_effort()` commits.
     pub commit_best_effort: crate::common::LatencySummary,

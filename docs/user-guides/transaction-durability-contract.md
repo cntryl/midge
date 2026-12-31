@@ -214,6 +214,7 @@ each failure:
 | `sync()` | local durable | kept | lost (local-only storage) | not applicable |
 | `buffered()` | visible | kept only if the later fsync ran | lost | not applicable |
 | `best_effort()` | visible | lost unless a later flush published it | lost unless a later flush published it | lost unless a later flush published it; in cloud mode the successor recovers only published state |
+| `cloud_buffered()` | visible after WAL append | may lose writes after the last local sync or publication | kept after remote WAL or SST publication | a successor recovers published state |
 | `cloud_async()` | visible and locally durable | kept on same-cache restart with the same writer history | kept only after remote publication | a successor recovers published state and can miss unpublished writes |
 | `cloud_strict()` | cloud durable | kept | kept | kept: the successor recovers it from the published WAL or SST state |
 
@@ -305,7 +306,7 @@ diagnostic counters. Their deltas include unrelated requests and both successful
 and failed late responses, so they cannot establish whether one specific timed-out
 commit applied.
 
-`WriteOptions::sync()` and `WriteOptions::buffered()` are valid for memory and local storage. `WriteOptions::cloud_async()` and `WriteOptions::cloud_strict()` are valid for cloud-backed storage. All modes accept `best_effort()`.
+`WriteOptions::sync()` and `WriteOptions::buffered()` are valid for memory and local storage. `WriteOptions::cloud_buffered()`, `WriteOptions::cloud_async()`, and `WriteOptions::cloud_strict()` are valid for cloud-backed storage. All modes accept `best_effort()`.
 
 The table describes transactions with writes. An empty read-write commit with
 `sync()` still establishes a local fsync barrier. See [read-only transactions](#read-only-transactions)
@@ -316,6 +317,7 @@ for the snapshot release contract.
 | `WriteOptions::sync()` | local WAL append and local fsync complete | Yes in local mode | local-disk write survives restart assuming local storage survives | WAL replay or later SST state |
 | `WriteOptions::buffered()` | local WAL append barrier and memtable apply complete | Not yet guaranteed in local mode | local-disk write may be lost if the process crashes before the later fsync | WAL replay only if the later fsync completed |
 | `WriteOptions::best_effort()` | memtable apply complete; WAL skipped | No | write is lost unless a later `flush_cf()` publishes it | SST state only if flush completed successfully |
+| `WriteOptions::cloud_buffered()` | local cloud WAL append and memtable apply complete | Pending a later sync | recovery can lose the unconfirmed tail | synced local WAL, published remote WAL or later SST state |
 | `WriteOptions::cloud_async()` | local WAL fsync, durable boundary and memtable apply complete | Yes in the same cache | survives power loss with a surviving cache and the same writer history | synced local WAL, published remote WAL or later SST state |
 | `WriteOptions::cloud_strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
 
@@ -384,6 +386,26 @@ At return:
 
 Use `buffered()` when lower latency is more important than eliminating the bounded crash window.
 
+### `WriteOptions::cloud_buffered()`
+
+This cloud-only option returns after the local WAL append and memtable apply.
+The normal background seal syncs and uploads the WAL segment. An acknowledged
+write may be lost in a crash before local sync, or on cache loss before cloud
+publication. Segment pacing targets do not bound the loss window during an
+outage.
+
+Use it for replayable writes. Keep the projection rows and source checkpoint
+in the same transaction and resume from the checkpoint recovered by Midge.
+Use `commit_with_sequence()` and `wait_cloud_durable()` when an external action
+needs confirmation that the write survives cache loss. Callers select the
+acknowledgment boundary on each commit.
+
+When adopting this option, keep any existing cloud durability waits that
+protect separately published state. Code that selects a wait with
+`is_cloud_async()` should also check `is_cloud_buffered()` for this option.
+Latency summaries and the `midge.durability=buffered` label group local and
+cloud append-acknowledged commits under the same policy category.
+
 ### `WriteOptions::cloud_async()`
 
 `cloud_async()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
@@ -450,6 +472,7 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 - After `sync()`: the write is recovered from the local durable prefix, either by WAL replay or already-published SST state.
 - After `buffered()`: the write is recovered only if the later fsync completed before the crash.
 - After `best_effort()`: the write is recovered only if a later `flush_cf()` successfully published it to SST state.
+- After `cloud_buffered()`: recovery is guaranteed by a completed local sync in the surviving cache or by a completed cloud publication.
 - After `cloud_async()`: a same-cache restart replays an intact local WAL even if upload had not completed. If those local bytes did not survive, recovery requires a completed cloud upload or later SST publication.
 - After `cloud_strict()`: in cloud-backed mode, local cache loss after cloud acknowledgment should not lose the committed write.
 - During flush or compaction: output files may exist, but manifest-visible state remains authoritative until publication completes.
