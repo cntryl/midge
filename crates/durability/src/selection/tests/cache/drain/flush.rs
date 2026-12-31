@@ -226,6 +226,91 @@ fn should_require_complete_wal_coverage_when_flushing_partitions() -> MidgeResul
     owner.release(&deadline)
 }
 
+/// A frozen family holding the one logged row and four 48 KiB values, which
+/// together exceed the whole-body upload limit of a 1 MiB pool.
+fn flush_four_large_values(compression: CompressionPolicy) -> MidgeResult<(Vec<u64>, u64, usize)> {
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    // A whole-body upload gets a twelfth of the pool.
+    let limit = memory.limit() / 12;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let source = Arc::new(SkipListMemtable::new());
+    source.put_with_seq(b"key".to_vec(), Vec::new(), 2, None)?;
+    for seq in 3..=6_u64 {
+        source.put_with_seq(
+            format!("key{seq}").into_bytes(),
+            vec![0x65; 48 * 1024],
+            seq,
+            None,
+        )?;
+    }
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: 6,
+        memtable: source,
+        page_bytes: 4096,
+        compression,
+    };
+
+    local::WRITTEN.set(0);
+    let (selected, _) = owner.flush_handle().publish(task, &memory, &deadline)?;
+    let written = local::WRITTEN.get();
+    let lengths = selected
+        .catalog()
+        .tables()
+        .map(|(_, table)| table.length())
+        .collect();
+    drop(worker);
+    owner.release(&deadline)?;
+    Ok((lengths, written, limit))
+}
+
+#[test]
+fn should_stop_building_a_single_sst_when_its_output_passes_the_upload_limit() -> MidgeResult<()> {
+    // Arrange. Raw values cannot fit one upload.
+    let compression = CompressionPolicy::None;
+
+    // Act
+    let (lengths, written, limit) = flush_four_large_values(compression)?;
+
+    // Assert: beyond the partitions, only an abandoned first build wrote.
+    assert!(lengths.len() > 1, "{lengths:?}");
+    let abandoned = written - lengths.iter().sum::<u64>();
+    assert!(abandoned > 0, "control: the single build started");
+    assert!(
+        abandoned <= limit as u64,
+        "abandoned {abandoned} bytes, limit {limit}"
+    );
+    Ok(())
+}
+
+#[test]
+fn should_keep_a_single_sst_when_a_compressible_memtable_fits_the_upload_limit() -> MidgeResult<()>
+{
+    // Arrange. The raw bytes exceed the limit but their encoding does not.
+    let compression = CompressionPolicy::default();
+
+    // Act
+    let (lengths, written, limit) = flush_four_large_values(compression)?;
+
+    // Assert
+    assert_eq!(lengths, [written]);
+    assert!(written <= limit as u64);
+    Ok(())
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_finish_a_flush_beyond_the_shared_tip_when_a_later_seal_advances_the_cache(

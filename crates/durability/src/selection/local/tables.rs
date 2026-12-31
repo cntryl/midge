@@ -20,6 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod output;
+#[cfg(test)]
+pub(in crate::selection) use output::WRITTEN;
 
 enum Inputs<'a> {
     Local(&'a Catalog),
@@ -180,20 +182,24 @@ impl<'a> TableFactory<'a> {
         through: u64,
         budget: &ResourceBudget,
     ) -> MidgeResult<FrozenFlush<'s>> {
-        self.flush_observed(source, through, budget, |_| {})
+        self.flush_within(source, through, budget, u64::MAX, |_| {})?
+            .ok_or_else(|| invalid("unbounded flush output passed a limit"))
     }
 
     /// Notify the staging owner before the first write, including builds
-    /// that never produce a verified table.
-    pub(in crate::selection) fn flush_observed<'s>(
+    /// that never produce a verified table. Returns `None`, leaving no file,
+    /// as soon as the output would grow past `limit` bytes.
+    pub(in crate::selection) fn flush_within<'s>(
         &self,
         source: &'s SkipListMemtable,
         through: u64,
         budget: &ResourceBudget,
+        limit: u64,
         on_reserved: impl FnOnce(TableId),
-    ) -> MidgeResult<FrozenFlush<'s>> {
+    ) -> MidgeResult<Option<FrozenFlush<'s>>> {
         cntryl_midge_core::failpoints::fail_point!("midge::recovery::before_name_reservation");
-        let mut writer = self.create_for_compaction(budget.clone())?;
+        let limit = output::OutputLimit::new(limit);
+        let writer = self.create_output(limit.clone(), budget.clone())?;
         let name = writer
             .output_name()
             .ok_or_else(|| invalid("missing V12 output ID"))?;
@@ -201,14 +207,43 @@ impl<'a> TableFactory<'a> {
         let id = self.identity(path)?;
         on_reserved(id);
         cntryl_midge_core::failpoints::fail_point!("midge::recovery::after_name_reservation");
-        source.visit_frozen_versions(budget, |key, value, seq, expiration, op| {
-            writer.add_sorted_with_meta(key, value, seq, entry_type_of(op), expiration)
-        })?;
-        source.visit_frozen_ranges(|range| {
-            writer.add_range_tombstone(&range.start, &range.end, range.seq)
-        })?;
-        writer.finish_to_path(path)?;
+        let written = write_frozen(writer, source, budget, path);
+        // A stopped writer has already removed its incomplete file.
+        if limit.passed() {
+            return Ok(None);
+        }
+        written?;
         id.verify_flush(self.fs.as_ref(), source, through, budget)
+            .map(Some)
+    }
+
+    fn create_output(
+        &self,
+        limit: Arc<output::OutputLimit>,
+        budget: ResourceBudget,
+    ) -> MidgeResult<Box<dyn DynSstWriter>> {
+        cntryl_midge_core::failpoints::fail_point!("midge::sst::inject_no_space_on_create", |_| {
+            Err(cntryl_midge_core::common::MidgeError::NoSpace(
+                "create V12 output".into(),
+            ))
+        });
+        let id = TableId {
+            database: self.database,
+            family: self.family,
+            table: *uuid::Uuid::new_v4().as_bytes(),
+        };
+        if let Some(observe) = &self.on_candidate {
+            observe(id);
+        }
+        output::create(
+            self.fs.clone(),
+            id,
+            self.page_bytes,
+            self.compression.clone(),
+            self.limiter.clone(),
+            limit,
+            budget,
+        )
     }
 
     /// Validate the entire finished file before it can enter the intent set.
@@ -250,6 +285,21 @@ impl<'a> TableFactory<'a> {
     }
 }
 
+fn write_frozen(
+    mut writer: Box<dyn DynSstWriter>,
+    source: &SkipListMemtable,
+    budget: &ResourceBudget,
+    path: &Path,
+) -> MidgeResult<()> {
+    source.visit_frozen_versions(budget, |key, value, seq, expiration, op| {
+        writer.add_sorted_with_meta(key, value, seq, entry_type_of(op), expiration)
+    })?;
+    source.visit_frozen_ranges(|range| {
+        writer.add_range_tombstone(&range.start, &range.end, range.seq)
+    })?;
+    writer.finish_to_path(path)
+}
+
 impl SstFactory for TableFactory<'_> {
     fn output_fs(&self) -> Arc<dyn Fs> {
         self.fs.clone()
@@ -262,27 +312,7 @@ impl SstFactory for TableFactory<'_> {
     }
 
     fn create_for_compaction(&self, budget: ResourceBudget) -> MidgeResult<Box<dyn DynSstWriter>> {
-        cntryl_midge_core::failpoints::fail_point!("midge::sst::inject_no_space_on_create", |_| {
-            Err(cntryl_midge_core::common::MidgeError::NoSpace(
-                "create V12 output".into(),
-            ))
-        });
-        let id = TableId {
-            database: self.database,
-            family: self.family,
-            table: *uuid::Uuid::new_v4().as_bytes(),
-        };
-        if let Some(observe) = &self.on_candidate {
-            observe(id);
-        }
-        output::create(
-            self.fs.clone(),
-            id,
-            self.page_bytes,
-            self.compression.clone(),
-            self.limiter.clone(),
-            budget,
-        )
+        self.create_output(output::OutputLimit::new(u64::MAX), budget)
     }
 
     fn open_for_compaction(

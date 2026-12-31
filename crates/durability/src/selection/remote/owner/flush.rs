@@ -356,15 +356,16 @@ impl CloudFlush {
         };
         let limit = flush_output_limit(&self.installed.stores.sst, memory.limit());
         // The encoded upper bound covers uncompressed rows. Large but
-        // compressible memtables may still produce a single upload-safe SST.
-        let flush = factory.flush_observed(source, self.through, memory, |id| {
+        // compressible memtables may still produce a single upload-safe SST,
+        // so only the written output can rule that out.
+        let flush = factory.flush_within(source, self.through, memory, limit as u64, |id| {
             scratch.candidate.set(Some(id));
         });
         match flush {
-            Ok(flush) if flush.verified().length() <= limit as u64 => {
+            Ok(Some(flush)) => {
                 return self.upload_single(flush, source, &scratch, owner, deadline, charge);
             }
-            Ok(flush) => self.discard_staging(flush.verified(), &scratch, owner),
+            Ok(None) => scratch.finish_candidate(false),
             Err(MidgeError::ResourceLimit(_)) if source.encoded_size_upper_bound() > limit => {
                 scratch.finish_candidate(false);
             }
