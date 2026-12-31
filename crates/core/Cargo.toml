@@ -42,6 +42,9 @@ xxhash-rust.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+core-foundation = "0.10"
+
 [target.'cfg(windows)'.dependencies]
 winapi.workspace = true
 

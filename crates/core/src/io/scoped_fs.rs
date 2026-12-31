@@ -172,6 +172,14 @@ impl Fs for ScopedFs<dyn Fs> {
         })
     }
 
+    fn ordered_publication_volume(&self, directory: &FsPath) -> Option<u64> {
+        checked(&self.scope, "filesystem publication volume", || {
+            Ok(self.inner.ordered_publication_volume(directory))
+        })
+        .ok()
+        .flatten()
+    }
+
     fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         checked(&self.scope, "filesystem immutable publication", || {
             self.inner.publish_immutable_if_absent(from, to)
@@ -235,6 +243,12 @@ impl File for ScopedFile<'_> {
     fn sync(&mut self, durability: Durability) -> FsResult<()> {
         checked(&self.scope, "filesystem sync", || {
             self.inner.sync(durability)
+        })
+    }
+
+    fn sync_before_rename(&mut self) -> FsResult<()> {
+        checked(&self.scope, "filesystem sync before rename", || {
+            self.inner.sync_before_rename()
         })
     }
 }

@@ -223,7 +223,12 @@ fn replace(
                     check_namespace(fs.as_ref(), namespace)?;
                     write_marker(fs.as_ref())?;
                 }
-                staging::stage_bytes_typed_observed(
+                let stage = if next.remote_ancestor.is_none() {
+                    staging::stage_bytes_typed_ordered
+                } else {
+                    staging::stage_bytes_typed_observed
+                };
+                stage(
                     fs,
                     &FsPath::new(STAGED_ROOT),
                     &target,

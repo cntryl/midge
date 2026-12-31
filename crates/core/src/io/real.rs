@@ -23,6 +23,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "apple_storage.rs"]
+mod apple_storage;
+
 /// NFS can implement advisory locks with process-scoped record locks, where
 /// closing any descriptor for the lock file releases the process's lock.
 /// Keep one local owner per canonical path so a contending thread never opens
@@ -409,6 +413,12 @@ impl Fs for RealFs {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn ordered_publication_volume(&self, directory: &FsPath) -> Option<u64> {
+        let directory = fs::File::open(self.full_path(directory).ok()?).ok()?;
+        apple_storage::ordered_volume(&directory)
+    }
+
     fn publish_immutable_if_absent(&self, from: &FsPath, to: &FsPath) -> FsResult<()> {
         let from_full = self.full_path(from)?;
         let to_full = self.full_path(to)?;
@@ -633,6 +643,26 @@ impl File for RealFile {
         match dur {
             Durability::Unsafe => Ok(()),
             Durability::Durable => self.file.sync_all().map_err(|e| io_error("sync_all", &e)),
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn sync_before_rename(&mut self) -> FsResult<()> {
+        use std::os::fd::AsRawFd;
+
+        if apple_storage::ordered_volume(&self.file).is_none() {
+            return self.sync(Durability::Durable);
+        }
+        // Darwin orders this file's writes before subsequent filesystem I/O.
+        // SAFETY: The file owns a live descriptor and the command ignores its argument.
+        let result = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY) => self.sync(Durability::Durable),
+            _ => Err(io_error("F_BARRIERFSYNC", &error)),
         }
     }
 }

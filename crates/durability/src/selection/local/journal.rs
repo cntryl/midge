@@ -43,13 +43,21 @@ fn sync_wal(
     log: &mut SegmentWriter<FileWriter>,
     counters: &CounterSink,
 ) -> MidgeResult<crate::selection::Prefix> {
+    sync_wal_with(log, counters, durable)
+}
+
+fn sync_wal_with(
+    log: &mut SegmentWriter<FileWriter>,
+    counters: &CounterSink,
+    barrier: impl FnOnce(&mut FileWriter) -> MidgeResult<()>,
+) -> MidgeResult<crate::selection::Prefix> {
     log.sync(|file| {
         cntryl_midge_core::failpoints::fail_point!("midge::wal::before_physical_sync");
         cntryl_midge_core::failpoints::fail_point!("midge::wal::inject_no_space_on_sync", |_| Err(
             MidgeError::NoSpace("failpoint: no space on WAL sync".into())
         ));
         let started = Instant::now();
-        durable(file)?;
+        barrier(file)?;
         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         counters.record(|metrics| {
             metrics.record_wal_fsync_ns(nanos);
@@ -710,10 +718,29 @@ impl Journal {
     fn sync_selection(&mut self, candidate: Root, through: u64) -> MidgeResult<&Root> {
         candidate.validate_after(&self.selector.selected)?;
         self.selector.fenced = true;
-        sync_wal(&mut self.log, &self.counters)?;
+        self.sync_wal_for_selection()?;
         self.selector.fenced = false;
         self.selector.publish(candidate)?;
         self.selected_through = through;
         Ok(&self.selector.selected)
+    }
+
+    fn sync_wal_for_selection(&mut self) -> MidgeResult<()> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.selector.selected.remote_ancestor.is_none() {
+            if let Some(volume) = self
+                .selector
+                .fs
+                .ordered_publication_volume(&FsPath::new("."))
+            {
+                // Publish checks the predecessor and durably syncs this directory
+                // after replacing ROOT. Darwin orders the WAL before that rename.
+                return sync_wal_with(&mut self.log, &self.counters, |file| {
+                    file.sync_before_rename(volume).map_err(MidgeError::Io)
+                })
+                .map(drop);
+            }
+        }
+        sync_wal(&mut self.log, &self.counters).map(drop)
     }
 }
