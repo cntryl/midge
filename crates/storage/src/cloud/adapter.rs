@@ -237,6 +237,15 @@ impl StorageBackend for CloudStorage {
         );
     }
 
+    fn read_range_pair_request(
+        &self,
+        request: crate::StorageRequest,
+        reads: [cntryl_midge_core::io::traits::ChargedRead; 2],
+        observer: Option<&dyn cntryl_midge_core::io::traits::ReadObserver>,
+    ) -> Option<[crate::RangeReadResult; 2]> {
+        self.read_range_pair_admitted(request, reads, observer)
+    }
+
     fn submit_metadata_read_request(
         &self,
         request: crate::StorageRequest,

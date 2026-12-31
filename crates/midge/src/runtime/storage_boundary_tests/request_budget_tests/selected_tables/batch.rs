@@ -6,14 +6,22 @@ use crate::{
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::simulation::clock::SimulatedClock;
 use cntryl_midge_durability::selection::table::RemoteView;
+use cntryl_midge_storage::cloud::CloudBackend;
+use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_table::sst::read_memory::{IdleReadMemory, ReadMemory, ReadShare};
 use cntryl_midge_table::sst::types::BlockHandle;
 use cntryl_midge_table::sst::v12::{Boundary, Reader};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
+mod deferred;
+
 fn remote_view(fixture: &Fixture) -> RemoteView {
+    remote_view_with_backend(fixture, fixture.backend())
+}
+
+fn remote_view_with_backend(fixture: &Fixture, backend: Arc<dyn CloudBackend>) -> RemoteView {
     let fs = candidate(fixture);
-    let cloud = Arc::new(CloudStorage::new(fixture.backend(), "db".into()));
+    let cloud = Arc::new(CloudStorage::new(backend, "db".into()));
     let deadline = OperationDeadline::from_budget(Duration::from_secs(10));
     let budget = ResourceBudget::new(4 * 1024 * 1024);
     let selected = ID
@@ -88,11 +96,12 @@ fn should_share_cold_frame_reads_when_keys_overlap_or_request_adjacent_frames() 
             |state| matches!(state, KeyState::Value(bytes, 1, ..) if bytes.as_ref() == [1; 1024])
         ));
         let trace = fixture.state.lock().unwrap().range_trace.take().unwrap();
-        let requests: Vec<_> = trace
+        let mut requests: Vec<_> = trace
             .transfers
             .iter()
             .map(|read| (read.start, read.requested_bytes))
             .collect();
+        requests.sort_unstable();
         assert_eq!(requests, extents);
         assert_eq!(reader.read_counts().1 - before, decodes);
         assert!(
@@ -102,6 +111,48 @@ fn should_share_cold_frame_reads_when_keys_overlap_or_request_adjacent_frames() 
         drop(result);
         assert_eq!(budget.used(), opened);
     }
+    drop(reader);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_use_warm_containing_cache_entry_when_scattered_batch_has_a_cold_frame() -> MidgeResult<()>
+{
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let cache_fs = Arc::new(cntryl_midge_core::io::RealFs::new(fixture.directory.path()).unwrap());
+    let cache = Arc::new(RemoteBlockCache::open(cache_fs, 4 * 1024 * 1024).unwrap());
+    let budget = ResourceBudget::new(4 * 1024 * 1024);
+    let view = remote_view(&fixture).with_block_cache(cache);
+    let reader = view.reader(budget.clone().into())?.without_cache();
+    let frames = point_frames(&reader);
+    let opened = budget.used();
+    fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+    drop(batch(&reader, &[0, 3])?);
+    let warmup = fixture.state.lock().unwrap().range_trace.take().unwrap();
+    assert_eq!(warmup.transfers.len(), 1);
+    assert_eq!(warmup.transfers[0].start, frames[0].offset);
+    assert_eq!(
+        warmup.transfers[0].requested_bytes,
+        frames[0].size + frames[1].size,
+    );
+    fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+
+    // Act
+    let values = batch(&reader, &[0, 6])?;
+
+    // Assert
+    assert_eq!(values.len(), 2);
+    assert!(values.iter().all(
+        |state| matches!(state, KeyState::Value(bytes, 1, ..) if bytes.as_ref() == [1; 1024])
+    ));
+    let trace = fixture.state.lock().unwrap().range_trace.take().unwrap();
+    assert_eq!(trace.transfers.len(), 1);
+    assert_eq!(trace.transfers[0].start, frames[2].offset);
+    assert_eq!(trace.transfers[0].requested_bytes, frames[2].size);
+    drop(values);
+    assert_eq!(budget.used(), opened);
     drop(reader);
     assert_eq!(budget.used(), 0);
     Ok(())
@@ -326,5 +377,66 @@ fn should_withhold_the_whole_batch_when_the_lease_expires_during_a_shared_get() 
         assert!(trace.transfers[0].requested_bytes > 2 * crate::config::SST_BLOCK_SIZE as u64);
         assert_eq!(trace.transfers[0].failed, reject);
     }
+    Ok(())
+}
+
+#[test]
+fn should_leave_a_suffix_unread_when_a_bounded_batch_fills() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let engine = cloud_engine(&fixture, SimulatedClock::new())?;
+    flush_points(&engine, b"abcdef", 1)?;
+    let [first_table]: [String; 1] = sst_paths(&fixture).try_into().unwrap();
+    flush_points(&engine, b"ghijkl", 2)?;
+    let second_table = sst_paths(&fixture)
+        .into_iter()
+        .find(|path| *path != first_table)
+        .unwrap();
+    let tx = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+    fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+
+    // Act
+    let limit = crate::config::SST_BLOCK_SIZE + 1;
+    let prefix = tx.batch_get_bounded(&[b"a", b"g"], limit)?;
+    let trace = fixture.state.lock().unwrap().range_trace.take().unwrap();
+
+    // Assert
+    assert_eq!(prefix.len(), 1);
+    let value = prefix[0].as_ref().unwrap();
+    assert_eq!(value.len(), limit);
+    assert_eq!(value[0], 1);
+    assert!(trace.transfers.iter().any(|read| read.path == first_table));
+    assert!(trace.transfers.iter().all(|read| read.path != second_table));
+
+    fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+    let suffix = tx.get(b"g")?.unwrap();
+    let trace = fixture.state.lock().unwrap().range_trace.take().unwrap();
+    assert_eq!(suffix[0], 2);
+    assert!(trace.transfers.iter().any(|read| read.path == second_table));
+    Ok(())
+}
+
+#[test]
+fn should_withhold_a_bounded_batch_when_its_first_fetch_loses_authority() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let clock = SimulatedClock::new();
+    let engine = cloud_engine(&fixture, clock.clone())?;
+    flush_points(&engine, b"abcdef", 3)?;
+    let tx = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+    fixture.state.lock().unwrap().range_trace = Some(RangeTrace {
+        before_reply: Some(Box::new(move || clock.advance(Duration::from_hours(1)))),
+        ..RangeTrace::default()
+    });
+
+    // Act
+    let result = tx.batch_get_bounded(&[b"a", b"b"], 1);
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
+    assert!(matches!(
+        tx.batch_get_bounded(&[], 1),
+        Err(MidgeError::Fenced(_))
+    ));
     Ok(())
 }

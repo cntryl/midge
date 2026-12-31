@@ -473,7 +473,8 @@ pub type MetadataReadCallback =
     std::sync::mpsc::Sender<Result<(Vec<u8>, StorageObjectMetadata), StorageError>>;
 
 /// Completion of an exact, conditionally versioned object range.
-pub type RangeReadCallback = std::sync::mpsc::Sender<Result<Vec<u8>, StorageError>>;
+pub type RangeReadResult = Result<Vec<u8>, StorageError>;
+pub type RangeReadCallback = std::sync::mpsc::Sender<RangeReadResult>;
 
 /// Preserve the typed request's deadline and reservation around a versioned read.
 pub fn dispatch_metadata_read_request(
@@ -610,6 +611,18 @@ pub trait StorageBackend: Send + Sync + 'static {
         range: std::ops::Range<u64>,
         callback: RangeReadCallback,
     );
+
+    /// Concurrently read two disjoint ranges from one pinned object, using the
+    /// request's deadline and the separate charge carried by each range.
+    /// `None` means the backend declined both without submitting a read.
+    fn read_range_pair_request(
+        &self,
+        _request: StorageRequest,
+        _reads: [cntryl_midge_core::io::traits::ChargedRead; 2],
+        _observer: Option<&dyn cntryl_midge_core::io::traits::ReadObserver>,
+    ) -> Option<[RangeReadResult; 2]> {
+        None
+    }
 
     /// Look up a cheap identity for exact range reads under one typed request.
     fn submit_range_head_request(&self, request: StorageRequest, callback: StorageCallback);

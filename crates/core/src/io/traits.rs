@@ -144,6 +144,13 @@ pub enum FileIdentity {
     Simulated { device: usize, inode: u64 },
 }
 
+/// One exact read and the independent charge for its response buffer.
+pub struct ChargedRead {
+    pub offset: u64,
+    pub len: u64,
+    pub reservation: Arc<ResourceReservation>,
+}
+
 /// The read-only operations of an individual file handle.
 pub trait ReadFile: Send + Sync {
     /// Return the identity if this handle remains attached to the opened file
@@ -174,6 +181,20 @@ pub trait ReadFile: Send + Sync {
         _reservation: Arc<ResourceReservation>,
     ) -> FsResult<Bytes> {
         self.read_at(offset, len)
+    }
+
+    /// Submit two disjoint exact reads before awaiting their replies.
+    /// Outcomes follow argument order. Each backend operation owns a charge
+    /// through terminal completion. The caller keeps its own charge while
+    /// using returned bytes.
+    ///
+    /// `None` means neither read was submitted and callers can read individually.
+    fn read_pair_at_charged(
+        &self,
+        _first: ChargedRead,
+        _second: ChargedRead,
+    ) -> Option<[FsResult<Bytes>; 2]> {
+        None
     }
 
     /// Whether back-to-back ranges benefit from caller-side read-ahead.

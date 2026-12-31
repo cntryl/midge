@@ -15,6 +15,7 @@ use std::time::Duration;
 #[derive(Clone, Default)]
 pub struct CloudRequestOptions {
     deadline: Option<cntryl_midge_core::OperationDeadline>,
+    range_pair_deadline: Option<cntryl_midge_core::OperationDeadline>,
     pub(crate) headers: Vec<(String, String)>,
     pub reservation: Option<Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>>,
 }
@@ -24,6 +25,24 @@ impl CloudRequestOptions {
     pub fn with_deadline(mut self, deadline: cntryl_midge_core::OperationDeadline) -> Self {
         self.deadline = Some(deadline);
         self
+    }
+
+    pub(super) fn with_range_pair_deadline(
+        mut self,
+        deadline: cntryl_midge_core::OperationDeadline,
+    ) -> Self {
+        self.range_pair_deadline = Some(deadline);
+        self
+    }
+
+    #[cfg(any(
+        feature = "cloud-aws",
+        feature = "cloud-azure",
+        feature = "cloud-gcp",
+        feature = "cloud-oci"
+    ))]
+    pub(crate) fn range_pair_deadline(&self) -> Option<cntryl_midge_core::OperationDeadline> {
+        self.range_pair_deadline
     }
 
     #[must_use]
@@ -48,13 +67,16 @@ impl CloudRequestOptions {
     }
 
     pub(crate) fn timeout(&self) -> Option<Duration> {
-        self.deadline.map(|deadline| deadline.remaining())
+        self.range_pair_deadline
+            .or(self.deadline)
+            .map(|deadline| deadline.remaining())
     }
 
     pub fn headers_with_deadline(&self) -> Vec<(String, String)> {
         let mut headers = self.headers.clone();
         if let Some(deadline) = self
-            .deadline
+            .range_pair_deadline
+            .or(self.deadline)
             .filter(cntryl_midge_core::OperationDeadline::is_bounded)
         {
             super::set_request_timeout_header(&mut headers, deadline.remaining());
@@ -261,6 +283,12 @@ pub trait CloudBackend:
 /// }
 /// ```
 pub trait CloudReadCapability: Send + Sync {
+    /// The typed range method enqueues without waiting for the reply and owns
+    /// the supplied reservation through terminal completion without a bridge.
+    fn supports_native_range_submission(&self) -> bool {
+        false
+    }
+
     /// Submit a GET with typed deadline, reservation, identity and range
     /// controls.
     fn read(&self, key: &str, mut options: CloudReadOptions, callback: CloudCallback) {

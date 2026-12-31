@@ -5,10 +5,11 @@ use super::remote_block_cache::RemoteBlockCache;
 use super::{StorageBackend, StorageEvent, StorageObjectMetadata, StorageOutcome};
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
-use cntryl_midge_core::io::traits::{DirEntry, Metadata};
+use cntryl_midge_core::io::traits::{ChargedRead, DirEntry, Metadata};
 use cntryl_midge_core::io::{
     Durability, File, Fs, FsError, FsPath, FsResult, HostAddressing, OpenMode, OpenOptions, ReadFs,
 };
+use cntryl_midge_core::OperationDeadline;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -334,6 +335,65 @@ impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
         reservation: Arc<ResourceReservation>,
     ) -> FsResult<Bytes> {
         self.range(offset, len, Some(reservation))
+    }
+
+    fn read_pair_at_charged(
+        &self,
+        first: ChargedRead,
+        second: ChargedRead,
+    ) -> Option<[FsResult<Bytes>; 2]> {
+        let file = &self.0;
+        let started = std::time::Instant::now();
+        let deadline = OperationDeadline::from_start(started, file.timeout);
+        let deadline = file
+            .deadline
+            .map_or(deadline, |outer| deadline.earlier(outer));
+        let ranges = [
+            first.offset..first.offset.checked_add(first.len)?,
+            second.offset..second.offset.checked_add(second.len)?,
+        ];
+        let cache = file
+            .cache
+            .as_ref()
+            .map(|cache| (cache, file.cache_identity()));
+        if let Some((cache, identity)) = &cache {
+            // Scalar reads can use a containing cache entry or fetch the whole
+            // footer tail. The pair owns only the two exact response charges.
+            if ranges.iter().any(|range| {
+                range.end == file.metadata.size || cache.contains_range(identity, range)
+            }) {
+                return None;
+            }
+        }
+
+        let request = super::StorageRequest::new(&file.key, deadline, file.timeout)
+            .with_precondition(super::StoragePrecondition::IfMatch(file.metadata.clone()));
+        let [first, second] = file.cloud.read_range_pair_request(
+            request,
+            [first, second],
+            file.observer.as_deref(),
+        )?;
+        let [first_range, second_range] = ranges;
+        Some(
+            [(first_range, first), (second_range, second)].map(|(range, result)| {
+                let result = result
+                    .map(Bytes::from)
+                    .map_err(storage_error)
+                    .and_then(|bytes| {
+                        if u64::try_from(bytes.len()).ok() == Some(range.end - range.start) {
+                            Ok(bytes)
+                        } else {
+                            Err(FsError::Corruption(
+                                "remote SST range response length mismatch".into(),
+                            ))
+                        }
+                    });
+                if let (Some((cache, identity)), Ok(bytes)) = (&cache, &result) {
+                    cache.insert(identity, range.start, bytes);
+                }
+                result
+            }),
+        )
     }
 
     fn prefers_read_ahead(&self) -> bool {
