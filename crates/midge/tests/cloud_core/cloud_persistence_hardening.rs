@@ -675,7 +675,11 @@ fn wait_for_retirement(directory: &Path, sequence: u64) {
 fn wait_until_deleted(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while path.exists() {
-        assert!(Instant::now() < deadline, "{path:?} was not deleted");
+        assert!(
+            Instant::now() < deadline,
+            "{} was not deleted",
+            path.display()
+        );
         thread::sleep(Duration::from_millis(25));
     }
 }
