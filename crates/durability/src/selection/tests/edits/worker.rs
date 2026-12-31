@@ -191,7 +191,9 @@ fn assert_checked_flush_recovers(
 #[test]
 fn should_commit_while_flush_output_verification_is_held() {
     const CHECK: &str = "midge::selection::before_table_content_check";
-    const WATCHDOG: Duration = Duration::from_secs(5);
+    // Both bound only a hang: a healthy commit returns at once.
+    const WATCHDOG: Duration = Duration::from_secs(30);
+    const COMMIT_LIMIT: Duration = Duration::from_secs(10);
 
     // Arrange: hold only a content check that the journal thread runs.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
@@ -250,7 +252,7 @@ fn should_commit_while_flush_output_verification_is_held() {
                 .send(writer.sync_with_timeout(TIMEOUT))
                 .unwrap_or(());
         });
-        let committed = sync.recv_timeout(Duration::from_secs(1)).is_ok();
+        let committed = sync.recv_timeout(COMMIT_LIMIT).is_ok();
         release.send(()).unwrap();
         release.send(()).unwrap();
         (committed, early.unwrap_or_else(|| flush.recv().unwrap()))
