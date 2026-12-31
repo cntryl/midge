@@ -819,14 +819,18 @@ impl LeaderStore for FsLeaderStore {
     ) -> Result<(), LeaseError> {
         match self.read_current()? {
             Some(record)
-                if record.holder_id == expected_holder_id
-                    && record.epoch == expected_epoch
-                    && record.acquired_at != RELEASED_TIMESTAMP =>
+                if record.holder_id == expected_holder_id && record.epoch == expected_epoch =>
             {
-                Ok(())
+                if record.acquired_at == RELEASED_TIMESTAMP {
+                    Err(LeaseError::RenewalFailed(format!(
+                        "lease was released: holder={expected_holder_id} epoch={expected_epoch}"
+                    )))
+                } else {
+                    Ok(())
+                }
             }
             Some(record) => Err(LeaseError::RenewalFailed(format!(
-                "epoch/holder mismatch or released lease: expected holder={expected_holder_id} epoch={expected_epoch}, found holder={} epoch={}",
+                "epoch/holder mismatch: expected holder={expected_holder_id} epoch={expected_epoch}, found holder={} epoch={}",
                 record.holder_id, record.epoch
             ))),
             None => Err(LeaseError::RenewalFailed(
@@ -1529,14 +1533,30 @@ mod tests {
             .expect("release lease");
 
         // Act
+        let validation = store.validate_epoch("writer", released.epoch);
         let admission =
             store.validate_write_admission("writer", released.epoch, Duration::from_secs(1));
         let sync =
             store.validate_epoch_before_sync("writer", released.epoch, Duration::from_secs(1));
+        let wrong_epoch = released.epoch + 1;
+        let mismatch = store.validate_epoch("writer", wrong_epoch);
 
         // Assert
-        assert!(matches!(admission, Err(LeaseError::RenewalFailed(_))));
-        assert!(matches!(sync, Err(LeaseError::RenewalFailed(_))));
+        let expected = format!("lease was released: holder=writer epoch={}", released.epoch);
+        for result in [validation, admission, sync] {
+            assert!(
+                matches!(&result, Err(LeaseError::RenewalFailed(message)) if message == &expected),
+                "{result:?}"
+            );
+        }
+        let expected = format!(
+            "epoch/holder mismatch: expected holder=writer epoch={wrong_epoch}, found holder=writer epoch={}",
+            released.epoch
+        );
+        assert!(
+            matches!(&mismatch, Err(LeaseError::RenewalFailed(message)) if message == &expected),
+            "{mismatch:?}"
+        );
     }
 
     #[test]
@@ -1661,7 +1681,11 @@ mod tests {
         let result = store.validate_epoch("impostor", 1);
 
         // Assert
-        assert!(result.is_err(), "{result:?}");
+        assert!(
+            matches!(&result, Err(LeaseError::RenewalFailed(message))
+                if message == "epoch/holder mismatch: expected holder=impostor epoch=1, found holder=node-1 epoch=1"),
+            "{result:?}"
+        );
     }
 
     #[test]
