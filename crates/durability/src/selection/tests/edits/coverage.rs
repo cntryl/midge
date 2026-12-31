@@ -8,6 +8,7 @@ use super::{
 };
 use crate::wal::traits::WalWriter;
 use cntryl_midge_core::common::{MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT};
+#[cfg(feature = "failpoints")]
 use cntryl_midge_core::io::{FsPath, ReadFs};
 use local::{CatalogEdit, CatalogHandle, CatalogOutcome, TableFactory};
 
