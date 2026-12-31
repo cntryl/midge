@@ -1,6 +1,8 @@
 //! Only a confirmed replacement can retire its predecessor. The worker
 //! forgets candidates on ambiguous evidence: leaking an unreachable object
 //! is safe, deleting a possibly live generation is not.
+use crate::selection::Reference;
+
 use super::{
     Arc, Catalog, CloudStorage, Duration, Fingerprint, Identity, Instant, MidgeResult,
     ObjectMetadata, OperationDeadline, ResourceBudget, Writer,
@@ -29,7 +31,26 @@ pub(super) struct WalBatch {
 
 pub(super) struct Cut {
     generation: u64,
+    /// The holder reads this root or walks its history. Table views read
+    /// neither, so they must not keep replaced roots and pages.
+    history: bool,
     _charge: ResourceReservation,
+}
+
+/// The oldest generations that any live holder still needs.
+#[derive(Clone, Copy)]
+struct Oldest {
+    all: u64,
+    history: u64,
+}
+
+/// How a sweep tells the retired object from whatever now has its name.
+enum Expected {
+    /// The identity this writer observed.
+    Observed(ObjectMetadata),
+    /// Only the selection recorded it, as for an inherited object. The sweep
+    /// observes it, so that no takeover waits for that request.
+    Recorded(Reference),
 }
 
 #[derive(Clone)]
@@ -45,19 +66,19 @@ struct Candidate {
     previous: u64,
     tier: Tier,
     key: String,
-    metadata: ObjectMetadata,
+    expected: Expected,
     digest: Fingerprint,
     verification: objects::Verification,
     _charge: ResourceReservation,
 }
 
 impl Candidate {
-    fn ready(&self, oldest: u64) -> bool {
-        self.previous < oldest
-            && match &self.tier {
-                Tier::Table(_, readers) => readers.strong_count() == 0,
-                _ => true,
-            }
+    fn ready(&self, oldest: Oldest) -> bool {
+        match &self.tier {
+            Tier::Root | Tier::History => self.previous < oldest.history,
+            Tier::Table(_, readers) => self.previous < oldest.all && readers.strong_count() == 0,
+            Tier::Wal | Tier::Control => self.previous < oldest.all,
+        }
     }
 
     fn is_chain(&self) -> bool {
@@ -73,10 +94,7 @@ pub(super) struct Retirement {
     /// Confirmed deletions whose catalog entries are still selected.
     deleted: BTreeSet<Identity>,
     /// Selected history pages that this writer uploaded.
-    pages: Vec<(crate::selection::Reference, ObjectMetadata)>,
-    /// The current root came from this writer. A predecessor may still have
-    /// readers for its own.
-    owns_root: bool,
+    pages: Vec<(Reference, ObjectMetadata)>,
     sweep: Option<sweep::Sweep>,
     next_check: Option<Instant>,
     not_before: Option<Instant>,
@@ -91,20 +109,20 @@ impl Retirement {
             pending: Vec::new(),
             deleted: BTreeSet::new(),
             pages: Vec::new(),
-            owns_root: false,
             sweep: None,
             next_check: None,
             not_before: None,
         }
     }
 
-    pub(super) fn pin(&self, generation: u64) -> MidgeResult<Arc<Cut>> {
+    pub(super) fn pin(&self, generation: u64, history: bool) -> MidgeResult<Arc<Cut>> {
         let charge = self.memory.reserve(
             size_of::<Cut>() + 4 * size_of::<usize>(),
             "cloud catalog pin",
         )?;
         let cut = Arc::new(Cut {
             generation,
+            history,
             _charge: charge,
         });
         let mut cuts = self.cuts.lock();
@@ -121,7 +139,7 @@ impl Retirement {
         metadata: ObjectMetadata,
         digest: Fingerprint,
     ) {
-        if let Ok(Some(proof)) = self.prepare(previous, tier, key, metadata, digest) {
+        if let Some(proof) = self.prepare(previous, tier, key, metadata, digest) {
             self.pending.push(proof);
         }
     }
@@ -131,10 +149,21 @@ impl Retirement {
         self.defer_history(previous, batch.pages);
     }
 
-    /// Retire this writer's pages that the confirmed chain no longer names.
+    /// Retire the pages that the confirmed chain no longer names.
     pub(super) fn defer_history(&mut self, previous: u64, pages: super::history::Pages) {
-        self.pages.extend(pages.stored);
-        let (selected, replaced) = std::mem::take(&mut self.pages)
+        let mut known = std::mem::take(&mut self.pages);
+        known.extend(pages.stored);
+        for page in pages.previous {
+            if !pages.chain.contains(&page) && !known.iter().any(|(own, _)| *own == page) {
+                self.defer_recorded(
+                    previous,
+                    Tier::History,
+                    crate::selection::history::history_path(page.id).0,
+                    page,
+                );
+            }
+        }
+        let (selected, replaced) = known
             .into_iter()
             .partition(|(page, _)| pages.chain.contains(page));
         self.pages = selected;
@@ -150,21 +179,40 @@ impl Retirement {
     }
 
     pub(super) fn defer_root(&mut self, previous: u64, replaced: super::Selected) {
-        if std::mem::replace(&mut self.owns_root, true) {
-            self.defer(
-                previous,
-                Tier::Root,
-                super::Selected::key(replaced.digest),
-                ObjectMetadata {
-                    size: replaced.length,
-                    etag: replaced.etag,
-                    generation: replaced.generation,
-                },
-                replaced.digest,
-            );
+        self.defer(
+            previous,
+            Tier::Root,
+            super::Selected::key(replaced.digest),
+            ObjectMetadata {
+                size: replaced.length,
+                etag: replaced.etag,
+                generation: replaced.generation,
+            },
+            replaced.digest,
+        );
+    }
+
+    /// Queue an object that is known only by what the selection recorded.
+    pub(super) fn defer_recorded(
+        &mut self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        reference: Reference,
+    ) {
+        let digest = reference.digest;
+        // Without a version, the object cannot be told from a replacement.
+        if reference.version.is_some() {
+            let expected = Expected::Recorded(reference);
+            if let Ok(proof) = self.prepare_expected(previous, tier, key, expected, digest) {
+                self.pending.push(proof);
+            }
         }
     }
 
+    /// Returns nothing when the object cannot be identified later, or when
+    /// there is no memory for its record. The object then stays: cleanup must
+    /// not fail the publication that made it obsolete.
     fn prepare(
         &self,
         previous: u64,
@@ -172,30 +220,48 @@ impl Retirement {
         key: String,
         metadata: ObjectMetadata,
         digest: Fingerprint,
-    ) -> MidgeResult<Option<Candidate>> {
+    ) -> Option<Candidate> {
         // Without a version, the object cannot be told from a replacement.
-        if metadata.generation.is_none() {
-            return Ok(None);
-        }
+        metadata.generation.as_ref()?;
+        let expected = Expected::Observed(metadata);
+        self.prepare_expected(previous, tier, key, expected, digest)
+            .ok()
+    }
+
+    fn prepare_expected(
+        &self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        expected: Expected,
+        digest: Fingerprint,
+    ) -> MidgeResult<Candidate> {
         // Include the retained digest state and growth in both queues.
         let slots = if matches!(tier, Tier::Wal) { 4 } else { 2 };
-        let bytes = slots * size_of::<Candidate>()
-            + key.capacity()
-            + metadata.etag.capacity()
-            + metadata
-                .generation
-                .as_ref()
-                .map_or(0, |version| version.id().len());
+        let identity = match &expected {
+            Expected::Observed(metadata) => {
+                metadata.etag.capacity()
+                    + metadata
+                        .generation
+                        .as_ref()
+                        .map_or(0, |version| version.id().len())
+            }
+            // The sweep replaces this with the observed identity.
+            Expected::Recorded(reference) => {
+                1024 + reference.version.as_ref().map_or(0, String::capacity)
+            }
+        };
+        let bytes = slots * size_of::<Candidate>() + key.capacity() + identity;
         let charge = self.memory.reserve(bytes, "retired cloud object")?;
-        Ok(Some(Candidate {
+        Ok(Candidate {
             previous,
             tier,
             key,
-            metadata,
+            expected,
             digest,
             verification: objects::Verification::default(),
             _charge: charge,
-        }))
+        })
     }
 
     pub(super) fn defer_tables(
@@ -246,23 +312,31 @@ impl Retirement {
         self.pending.len() >= CHAIN_BATCH || self.pending.iter().any(|entry| !entry.is_chain())
     }
 
-    fn oldest_cut(&mut self) -> u64 {
-        self.cuts
-            .get_mut()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|cut| cut.generation)
-            .min()
-            .unwrap_or(u64::MAX)
+    fn oldest_cut(&mut self) -> Oldest {
+        let mut oldest = Oldest {
+            all: u64::MAX,
+            history: u64::MAX,
+        };
+        for cut in self.cuts.get_mut().iter().filter_map(Weak::upgrade) {
+            oldest.all = oldest.all.min(cut.generation);
+            if cut.history {
+                oldest.history = oldest.history.min(cut.generation);
+            }
+        }
+        oldest
     }
 
     /// Take the objects that no reader, cache or current root can need.
     fn take_ready(&mut self, limit: u64) -> Vec<Candidate> {
-        let limit = self.oldest_cut().min(limit);
+        let oldest = self.oldest_cut();
+        let oldest = Oldest {
+            all: oldest.all.min(limit),
+            history: oldest.history.min(limit),
+        };
         let mut ready = Vec::new();
         let mut index = 0;
         while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
-            if self.pending[index].ready(limit) {
+            if self.pending[index].ready(oldest) {
                 ready.push(self.pending.swap_remove(index));
             } else {
                 index += 1;
@@ -286,6 +360,31 @@ impl Retirement {
 }
 
 impl Writer {
+    /// Queue what a confirmed takeover replaced in the same control change.
+    /// This makes no request: cleanup must never fail or delay a takeover.
+    pub(super) fn retire_replaced(
+        &mut self,
+        previous: &super::Root,
+        replaced: super::Selected,
+        pages: Option<super::history::Pages>,
+    ) {
+        let generation = previous.generation;
+        self.retirement.defer_root(generation, replaced);
+        let selected = [self.selected.manifest.id, self.selected.intents.id];
+        for reference in [&previous.manifest, &previous.intents] {
+            if selected.contains(&reference.id) {
+                continue;
+            }
+            if let Ok(key) = crate::selection::catalog::metadata_path(reference) {
+                self.retirement
+                    .defer_recorded(generation, Tier::Control, key.0, reference.clone());
+            }
+        }
+        if let Some(pages) = pages {
+            self.retirement.defer_history(generation, pages);
+        }
+    }
+
     pub(super) fn stage_wal_retirement(
         &mut self,
         candidate: &mut super::Root,
@@ -306,19 +405,18 @@ impl Writer {
                 None => super::history::retire(&io, candidate, catalog, &mut prepare),
             }
         })?;
+        // This includes segments from a predecessor. Its readers are fenced,
+        // and fail on a missing object.
         let mut batch = Vec::new();
         for (prefix, metadata) in covered {
-            // A predecessor may still have readers for its own segments.
-            if prefix.segment > self.segment_floor {
-                if let Some(proof) = self.retirement.prepare(
-                    self.selected.generation,
-                    Tier::Wal,
-                    super::history::key(prefix),
-                    metadata,
-                    prefix.digest,
-                )? {
-                    batch.push(proof);
-                }
+            if let Some(proof) = self.retirement.prepare(
+                self.selected.generation,
+                Tier::Wal,
+                super::history::key(prefix),
+                metadata,
+                prefix.digest,
+            ) {
+                batch.push(proof);
             }
         }
         Ok(pages.map(|pages| WalBatch {

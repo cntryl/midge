@@ -7,10 +7,13 @@ use crate::sst::bloom::reader::BloomView;
 use crate::sst::cache::{CacheKey, CacheShard};
 use crate::sst::read_path_metrics::SstReadObserver;
 use crate::sst::rows::merge_point_run;
-use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
+use crate::sst::types::{
+    decode_range_tombstones, range_tombstone_memory_bound, visit_range_tombstones,
+    RangeTombstoneRef,
+};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
-use cntryl_midge_core::types::{KeyState, RangeTombstone};
+use cntryl_midge_core::types::KeyState;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -28,19 +31,19 @@ pub use inspect::{Boundary, IndexEntry, Properties};
 use read_ahead::ReadAhead;
 
 fn merge_cover(
-    ranges: &[RangeTombstone],
+    range: RangeTombstoneRef<'_>,
     key: &[u8],
     snapshot: u64,
     point_sequence: u64,
     cover: &mut Option<u64>,
 ) {
-    for range in ranges {
-        if range.visible_at(snapshot)
-            && range.covers(key)
-            && range.seq >= cover.unwrap_or(point_sequence)
-        {
-            *cover = Some(range.seq);
-        }
+    let visible = snapshot == u64::MAX || range.seq <= snapshot;
+    if visible
+        && key >= range.start
+        && key < range.end
+        && range.seq >= cover.unwrap_or(point_sequence)
+    {
+        *cover = Some(range.seq);
     }
 }
 
@@ -719,16 +722,10 @@ impl<'a> Reader<'a> {
             }
             if dir.depth == 0 {
                 *blocks += 1;
-                let page = self.child(record.child, Kind::Ranges)?;
-                let _ranges =
-                    self.reserve_walk(range_tombstone_memory_bound(page.data()), "V12 range page")?;
-                merge_cover(
-                    &decode_range_tombstones(page.data())?,
-                    key,
-                    snapshot,
-                    point_sequence,
-                    cover,
-                );
+                let page = self.load_child(record.child, Kind::Ranges, true, None)?;
+                visit_range_tombstones(page.bytes(), |range| {
+                    merge_cover(range, key, snapshot, point_sequence, cover);
+                })?;
             } else {
                 let child = self.directory_child(record.child, Kind::RangeIndex)?;
                 if child.depth + 1 != dir.depth {

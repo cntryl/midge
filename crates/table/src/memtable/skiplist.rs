@@ -872,9 +872,12 @@ impl SkipList {
             OpType,
         ) -> cntryl_midge_core::common::MidgeResult<()>,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        // One buffer serves every key; it grows only for a longer version chain.
+        let mut entries = Vec::new();
+        let mut charge = budget.reserve(0, "flush version references")?;
         let mut current = self.head.next.load(AO::Acquire);
         while let Some(node) = unsafe { current.as_ref() } {
-            let (entries, following, _charge) = {
+            let following = {
                 let _versions = self.protect_versions();
                 // SAFETY: All nodes and versions are acquired through Acquire loads;
                 // only owned Bytes references cross the callback boundary.
@@ -885,11 +888,13 @@ impl SkipList {
                     count = count.saturating_add(1);
                     version = value.next.load(AO::Acquire);
                 }
-                let charge = budget.reserve(
-                    count.saturating_mul(std::mem::size_of::<SkipListEntryWithExp>()),
-                    "flush version references",
-                )?;
-                let mut entries = Vec::with_capacity(count);
+                if count > entries.capacity() {
+                    charge.resize(
+                        count.saturating_mul(std::mem::size_of::<SkipListEntryWithExp>()),
+                        "flush version references",
+                    )?;
+                    entries = Vec::with_capacity(count);
+                }
                 version = node.versions_head.load(AO::Acquire);
                 // SAFETY: As above; the frozen table cannot gain new versions.
                 while let Some(value) = unsafe { version.as_ref() } {
@@ -910,10 +915,9 @@ impl SkipList {
                 }
                 // SAFETY: Published nodes live until exclusive list drop, so
                 // retaining this pointer across the callback is valid.
-                let following = node.next.load(AO::Acquire);
-                (entries, following, charge)
+                node.next.load(AO::Acquire)
             };
-            for (key, value, sequence, _, expiration, operation) in entries {
+            for (key, value, sequence, _, expiration, operation) in entries.drain(..) {
                 visit(&key, value.as_ref(), sequence, expiration, operation)?;
             }
             current = following;

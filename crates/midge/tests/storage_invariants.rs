@@ -43,3 +43,39 @@ fn should_preserve_published_sst_bytes_given_later_flush_then_restart(
     assert_eq!(read.get(b"second")?.as_deref(), Some(b"two".as_slice()));
     Ok(())
 }
+
+#[test]
+fn should_refuse_reopen_given_a_same_length_in_place_edit_of_a_selected_sst(
+) -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let mut engine = Engine::open(OpenOptions::local(dir.path()).build()?)?;
+    let cf = engine
+        .get_column_family("default")
+        .expect("default column family");
+    let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
+    tx.commit(WriteOptions::sync())?;
+    engine.flush_cf(&cf)?;
+    let layout = engine.metrics().get_storage_layout()?;
+    let table = layout
+        .levels
+        .iter()
+        .flat_map(|level| &level.files)
+        .find(|file| file.cf_id == cf.id())
+        .expect("published SST");
+    let path = dir.path().join(&table.name);
+    engine.shutdown(Duration::from_secs(5))?;
+    let mut bytes = std::fs::read(&path)?;
+    let length = bytes.len();
+    bytes[length / 2] ^= 1;
+    std::fs::write(&path, &bytes)?;
+
+    // Act
+    let reopened = Engine::open(OpenOptions::local(dir.path()).build()?);
+
+    // Assert
+    assert_eq!(std::fs::metadata(&path)?.len(), length as u64);
+    assert!(reopened.is_err(), "reopen served an edited table");
+    Ok(())
+}

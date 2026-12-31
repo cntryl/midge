@@ -865,7 +865,7 @@ fn submit_selected_group(
     let expected = prepared.sequence_plan.commit_seq;
     let ticket = WalSyncTicket::for_test(generation);
     let PendingStrictIo::Append(append) =
-        actor.begin_strict_group_submission(state, &[prepared], &ticket)?
+        actor.begin_strict_group_submission(state, &mut [prepared], &ticket)?
     else {
         panic!("expected a sequenced append");
     };
@@ -1275,6 +1275,38 @@ fn should_reject_whole_group_before_wal_append_given_duplicate_key_sequence() ->
 }
 
 #[test]
+fn should_reject_whole_group_before_wal_append_when_a_sequence_is_already_applied(
+) -> MidgeResult<()> {
+    // Arrange
+    let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let mut wal_actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Batched,
+        BatchConfig::default(),
+        1,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let prepared = prepare_put_transaction(
+        &mut wal_actor,
+        &mut state,
+        130,
+        b"behind-the-frontier",
+        b"value",
+        DurabilityPolicy::Batched,
+    )?;
+    state.applied_sequence = prepared.sequence_plan.commit_seq;
+
+    // Act
+    let result = wal_actor.append_prepared_transactions(&mut state, vec![prepared]);
+
+    // Assert
+    assert!(matches!(result, Err(MidgeError::Corruption(_))));
+    assert_eq!(wal_actor.append_calls(), 0);
+    Ok(())
+}
+
+#[test]
 fn should_reject_whole_group_before_wal_append_given_cf_missing_after_prepare() -> MidgeResult<()> {
     // Arrange
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
@@ -1309,8 +1341,8 @@ fn should_reject_whole_group_before_wal_append_given_cf_missing_after_prepare() 
 #[test]
 fn should_leave_no_partial_writes_given_later_memtable_preflight_failure() -> MidgeResult<()> {
     // Arrange: a transaction is single-family (#843), so the later
-    // operation fails preflight on its own key: the memtable already holds
-    // that key at every sequence the transaction could have taken.
+    // operation fails preflight on its own sequence, which repeats the
+    // first one.
     let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
     let db_path = temp.path().to_path_buf();
     let mut state = RuntimeState::new(db_path.clone(), false);
@@ -1328,7 +1360,7 @@ fn should_leave_no_partial_writes_given_later_memtable_preflight_failure() -> Mi
         ttl_seconds: None,
         insert_only: false,
     };
-    let prepared = wal_actor.prepare_transaction_append(
+    let mut prepared = wal_actor.prepare_transaction_append(
         &mut state,
         TransactionAppendParams {
             request_id: 123,
@@ -1344,8 +1376,13 @@ fn should_leave_no_partial_writes_given_later_memtable_preflight_failure() -> Mi
         .expect("default column family")
         .memtable
         .clone();
-    for sequence in 1..=state.sequence {
-        memtable.put_with_seq(b"later-invalid".to_vec(), b"held".to_vec(), sequence, None)?;
+    let first_sequence = match &prepared.apply_ops[0] {
+        TransactionApplyOp::Put { sequence, .. } => *sequence,
+        _ => unreachable!("prepared put"),
+    };
+    match &mut prepared.apply_ops[1] {
+        TransactionApplyOp::Put { sequence, .. } => *sequence = first_sequence,
+        _ => unreachable!("prepared put"),
     }
 
     // Act
@@ -2919,5 +2956,51 @@ fn should_reject_transaction_spanning_families_before_allocating() -> MidgeResul
     assert!(matches!(result, Err(MidgeError::InvalidArgument(_))));
     assert_eq!(state.sequence, sequence_before);
     assert_eq!(std::fs::read(&segment)?, bytes_before);
+    Ok(())
+}
+
+#[test]
+fn should_visit_few_staged_writes_per_key_when_validating_many_inserts() -> MidgeResult<()> {
+    // Arrange
+    const INSERTS: usize = 512;
+    let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let mut wal_actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Batched,
+        BatchConfig::default(),
+        1,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let ops = (0..INSERTS)
+        .map(|row| crate::runtime::TransactionOp::Put {
+            cf_id: 0,
+            key: Bytes::from(format!("insert-{row:04}")),
+            value: Bytes::from_static(b"value"),
+            ttl_seconds: None,
+            insert_only: true,
+        })
+        .collect();
+    super::covering_writes::visits::take();
+
+    // Act
+    wal_actor.prepare_transaction_append(
+        &mut state,
+        TransactionAppendParams {
+            request_id: 131,
+            assertions: Vec::new(),
+            ops,
+            durability_policy: Some(DurabilityPolicy::Batched),
+            start_sequence: None,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    )?;
+
+    // Assert
+    let visits = super::covering_writes::visits::take();
+    assert!(
+        visits <= 2 * INSERTS,
+        "{visits} visits for {INSERTS} inserts"
+    );
     Ok(())
 }

@@ -46,6 +46,67 @@ pub(crate) struct ReadViewWork {
     pub(crate) candidate_readers_opened: usize,
 }
 
+/// Candidates a point read holds without allocating: overlapping L0 files
+/// plus the few adjacent files of each deeper level.
+const INLINE_CANDIDATES: usize = 16;
+
+/// The files one point read may have to open, borrowed from the view.
+pub(crate) enum PointCandidates<'a> {
+    Empty,
+    /// Slots at `len` and beyond are unused copies of the first file.
+    Inline {
+        files: [&'a FileMeta; INLINE_CANDIDATES],
+        len: usize,
+    },
+    Heap(Vec<&'a FileMeta>),
+}
+
+impl<'a> PointCandidates<'a> {
+    fn push(&mut self, file: &'a FileMeta) {
+        match self {
+            Self::Empty => {
+                *self = Self::Inline {
+                    files: [file; INLINE_CANDIDATES],
+                    len: 1,
+                };
+            }
+            Self::Inline { files, len } if *len < INLINE_CANDIDATES => {
+                files[*len] = file;
+                *len += 1;
+            }
+            Self::Inline { files, .. } => {
+                let mut heap = Vec::with_capacity(INLINE_CANDIDATES * 2);
+                heap.extend_from_slice(files);
+                heap.push(file);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(files) => files.push(file),
+        }
+    }
+}
+
+impl<'a> std::ops::Deref for PointCandidates<'a> {
+    type Target = [&'a FileMeta];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { files, len } => &files[..*len],
+            Self::Heap(files) => files,
+        }
+    }
+}
+
+impl std::ops::DerefMut for PointCandidates<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Empty => &mut [],
+            Self::Inline { files, len } => &mut files[..*len],
+            Self::Heap(files) => files,
+        }
+    }
+}
+
 /// Immutable per-column-family SST catalog optimized for read selection.
 ///
 /// L0 is kept in newest-first order. Complete-bound files in L1+ are kept in
@@ -208,9 +269,11 @@ impl SstReadView {
         runs
     }
 
-    pub(crate) fn point_candidates(&self, key: &[u8]) -> Vec<Arc<FileMeta>> {
-        let mut candidates = Vec::with_capacity(self.l0.len() + self.levels.len() * 2);
-        candidates.extend(self.point_candidate_refs(key).cloned());
+    pub(crate) fn point_candidates<'a>(&'a self, key: &'a [u8]) -> PointCandidates<'a> {
+        let mut candidates = PointCandidates::Empty;
+        for file in self.point_candidate_refs(key) {
+            candidates.push(file);
+        }
         #[cfg(test)]
         self.candidate_readers_opened
             .fetch_add(candidates.len(), Ordering::Relaxed);

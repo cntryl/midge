@@ -4,17 +4,15 @@ use super::{Arc, EventLoop, FlushIdentity, ImmutableFlush};
 use crate::runtime::{
     actors::flush::{
         CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask, LocalBuildCompletion,
-        LocalBuildTask, LocalFlushCompletion, LocalFlushTask,
+        LocalBuildTask, LocalFlushCompletion, LocalFlushReceipt, LocalFlushTask,
     },
     event_loop::coordination::ManifestPublicationOwner,
 };
 use cntryl_midge_core::common::{MidgeError, MidgeResult, Severity};
-use cntryl_midge_durability::selection::{
-    local::LocalSelection, remote::CloudFlush, table::TableId,
-};
+use cntryl_midge_durability::selection::{remote::CloudFlush, table::TableId};
 
 enum FlushSelection {
-    Local(Arc<LocalSelection>, TableId),
+    Local(LocalFlushReceipt),
     Cloud(CloudFlushReceipt),
 }
 
@@ -48,7 +46,8 @@ impl EventLoop {
                 cntryl_midge_core::failpoints::fail_point!(
                     "midge::flush_worker::before_discard_unpublished"
                 );
-                if let Err(error) = catalog.discard_candidate(output, deadline.remaining()) {
+                if let Err(error) = catalog.discard_candidate(output.table(), deadline.remaining())
+                {
                     tracing::warn!(%error, "retaining unpublished flush output");
                 }
             }
@@ -121,6 +120,7 @@ impl EventLoop {
                 memory,
                 previous: self.state.manifest.read_view_for(identity.cf_id),
                 timeout: self.pipeline.storage_io_timeout,
+                publish_budget: Some(self.pipeline.storage_io_timeout),
                 flush: CloudFlush {
                     installed: self.state.cloud_selection()?.clone(),
                     fs: self.state.fs.clone(),
@@ -166,7 +166,6 @@ impl EventLoop {
                 .local_output
                 .clone()
                 .ok_or_else(|| MidgeError::Fenced("missing verified flush candidate".into()))?,
-            memtable: flush.memtable.clone(),
             catalog: self.state.wal.local_catalog()?.with_accounting(
                 self.state.metadata_accounting(),
                 flush.accounting.origin,
@@ -185,7 +184,7 @@ impl EventLoop {
     ) -> MidgeResult<TableId> {
         self.validate_flush_completion(identity)?;
         let (catalog, output) = match &selected {
-            FlushSelection::Local(cut, id) => (cut.catalog(), *id),
+            FlushSelection::Local(receipt) => (receipt.selection.catalog(), receipt.table),
             FlushSelection::Cloud(receipt) => (receipt.selected().catalog(), receipt.table_id()),
         };
         if output.family != identity.cf_id
@@ -202,9 +201,10 @@ impl EventLoop {
             .1
             .length();
         let bytes = match selected {
-            FlushSelection::Local(cut, _) => {
+            FlushSelection::Local(receipt) => {
                 let budget = self.state.local_view_budget()?;
-                self.state.install_local_views(cut, &budget)?;
+                self.state
+                    .install_local_publication(receipt.selection, &budget, &receipt.pins)?;
                 selected_bytes
             }
             FlushSelection::Cloud(receipt) => {
@@ -233,7 +233,10 @@ impl EventLoop {
                 .state
                 .immutable_flush_by_id_mut(identity.flush_id)
                 .ok_or_else(|| MidgeError::Fenced("missing immutable flush owner".into()))?;
-            if table.id().family != identity.cf_id || flush.local_output.is_some() {
+            if table.table().id().family != identity.cf_id
+                || !Arc::ptr_eq(table.source(), &flush.memtable)
+                || flush.local_output.is_some()
+            {
                 return Err(MidgeError::Fenced("stale local flush candidate".into()));
             }
             flush.local_output = Some(table);
@@ -254,9 +257,7 @@ impl EventLoop {
         self.finish_selected_flush(
             completion.identity,
             completion.publish_ns,
-            completion
-                .result
-                .map(|(cut, id)| FlushSelection::Local(cut, id)),
+            completion.result.map(FlushSelection::Local),
         )
     }
 

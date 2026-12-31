@@ -72,10 +72,14 @@ pub(crate) fn publish_table(
         through = through.max(*sequence);
     }
     let budget = state.local_view_budget().expect("view budget");
-    let table = TableFactory::from_selection(&cut, cf_id, 4096, CompressionPolicy::None)
-        .and_then(|factory| factory.flush(&source, through, &budget))
-        .expect("build table")
-        .id();
+    let built = TableFactory::from_selection(&cut, cf_id, 4096, CompressionPolicy::None)
+        .and_then(|factory| {
+            factory
+                .flush(&source, through, &budget)?
+                .retain(source.clone())
+        })
+        .expect("build table");
+    let table = built.table().id();
     let publish = |edit| {
         let id = *uuid::Uuid::new_v4().as_bytes();
         let current = catalog.selected(timeout).expect("current catalog");
@@ -85,11 +89,7 @@ pub(crate) fn publish_table(
         assert_eq!(outcome, CatalogOutcome::Published);
         id
     };
-    let intent = publish(CatalogEdit::PrepareFlush {
-        table,
-        source,
-        through,
-    });
+    let intent = publish(CatalogEdit::PrepareFlush { built, through });
     publish(CatalogEdit::CommitIntent(intent));
     for target in 1..=level {
         publish(CatalogEdit::Promote {

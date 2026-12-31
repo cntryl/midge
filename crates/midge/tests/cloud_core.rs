@@ -1314,14 +1314,23 @@ mod cloud_snapshot_retirement {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_visible(&second, b"after");
         drop(second);
+
+        // The final release lets the writer delete the inherited table.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} remains",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         successor.shutdown(Duration::from_secs(30)).unwrap();
         drop(successor);
 
-        // FORMAT 12 defers physical collection and recovers only live tables.
         reset_dir(&root.join("cache"));
         let mut reopened = Engine::open(options).expect("cold reopen after release");
         assert_eq!(selected_sst_names(&reopened), live);
-        assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_visible(&snapshot(&reopened), b"after");
         reopened.shutdown(Duration::from_secs(30)).unwrap();
     }

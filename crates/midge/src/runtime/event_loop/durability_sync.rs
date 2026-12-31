@@ -223,6 +223,7 @@ impl EventLoop {
         &mut self,
         source: CompletionSource,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
+        self.settle_buffered_sync()?;
         let sealed_generation = self.pipeline.durability.current_key();
         let next_generation = self.next_wal_generation(sealed_generation)?;
         self.pipeline.wal_transition.ensure_ready()?;
@@ -365,12 +366,15 @@ impl EventLoop {
     /// the actor holds keeps the sync due: that attempt fences the transition
     /// and fails the waiters.
     pub(super) fn batched_sync_due(&self) -> bool {
-        !self.pipeline.wal_transition.is_fenced() && self.actors.wal_actor.should_sync_batch()
+        // The bytes of a sync in flight stay counted until it commits.
+        !self.pipeline.wal_transition.is_fenced()
+            && !self.buffered_sync_in_flight()
+            && self.actors.wal_actor.should_sync_batch()
     }
 
     /// How long the loop can sleep before the batched WAL sync is due.
     pub(super) fn batched_sync_deadline_timeout(&self) -> Option<std::time::Duration> {
-        if self.pipeline.wal_transition.is_fenced() {
+        if self.pipeline.wal_transition.is_fenced() || self.buffered_sync_in_flight() {
             return None;
         }
         self.actors.wal_actor.sync_deadline_timeout()
@@ -430,7 +434,15 @@ impl EventLoop {
 
         // Always sync: the paired operation advances the generation even with
         // zero bytes and completes every waiter sealed into the old generation.
-        if let Err(error) = self.sync_wal_generation(CompletionSource::WalSync) {
+        // Appended records sync beside the writes that follow them.
+        let synced = self.start_buffered_sync().and_then(|overlapped| {
+            if overlapped {
+                Ok(())
+            } else {
+                self.sync_wal_generation(CompletionSource::WalSync)
+            }
+        });
+        if let Err(error) = synced {
             tracing::warn!(%error, "failed to sync batched WAL");
         }
     }

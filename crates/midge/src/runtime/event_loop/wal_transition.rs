@@ -72,6 +72,7 @@ impl super::EventLoop {
                 "local WAL rotation is deferred while WAL work is in flight".into(),
             ));
         }
+        self.settle_buffered_sync()?;
         self.pipeline.wal_transition.ensure_ready()?;
         let segment_id = self.state.wal.open_segment();
         let next_segment_id = self.state.wal.next_segment_id();

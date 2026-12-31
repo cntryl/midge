@@ -8,11 +8,6 @@ use cntryl_midge_durability::wal::DurabilityPolicy;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-type PreflightPoint<'a> = (
-    cntryl_midge_core::types::ColumnFamilyId,
-    Option<(&'a [u8], u64)>,
-);
-
 #[cfg(test)]
 thread_local! {
     static ASSERTION_SNAPSHOT_BUILD_COUNT: std::cell::Cell<usize> = const {
@@ -90,57 +85,43 @@ impl WalActor {
         state: &RuntimeState,
         apply_ops: &[&TransactionApplyOp],
     ) -> MidgeResult<()> {
-        let mut batch_pairs = HashSet::new();
+        let mut previous = state.applied_sequence;
         for apply_op in apply_ops {
-            let (cf_id, point) = Self::preflight_point(state, apply_op)?;
-            let Some((key, sequence)) = point else {
-                continue;
-            };
-            if !batch_pairs.insert((cf_id, key, sequence)) {
-                return Err(MidgeError::Corruption(format!(
-                    "duplicate memtable key/sequence pair for column family {cf_id} at sequence {sequence}"
-                )));
-            }
+            previous = Self::preflight_op(state, apply_op, previous)?;
         }
         Ok(())
     }
 
-    /// Streamed transactions use this one-operation check before their first
-    /// WAL frame without collecting the whole spilled write set in memory.
-    pub(super) fn preflight_point<'a>(
+    /// Check one operation against the sequence before it, and return its own.
+    /// Every memtable row is at or below the applied sequence, so sequences
+    /// that rise from there cannot repeat a (key, sequence) pair. Streamed
+    /// transactions call this per operation, without collecting the spilled
+    /// write set.
+    pub(super) fn preflight_op(
         state: &RuntimeState,
-        apply_op: &'a TransactionApplyOp,
-    ) -> MidgeResult<PreflightPoint<'a>> {
-        let (cf_id, point) = match apply_op {
-            TransactionApplyOp::Put {
-                cf_id,
-                key,
-                sequence,
-                ..
-            }
-            | TransactionApplyOp::Delete {
-                cf_id,
-                key,
-                sequence,
-            } => (*cf_id, Some((key.as_ref(), *sequence))),
-            TransactionApplyOp::DeleteRange { cf_id, .. } => (*cf_id, None),
-        };
-        let cf_state = state.column_families.get(&cf_id).ok_or_else(|| {
-            MidgeError::InvalidArgument(format!("column family {cf_id} does not exist"))
-        })?;
-        if let Some((key, sequence)) = point {
-            if cf_state.memtable.contains_key_sequence(key, sequence)
-                || cf_state
-                    .immutable_memtables
-                    .iter()
-                    .any(|memtable| memtable.contains_key_sequence(key, sequence))
-            {
-                return Err(MidgeError::Corruption(format!(
-                    "duplicate memtable key/sequence pair for column family {cf_id} at sequence {sequence}"
-                )));
-            }
+        apply_op: &TransactionApplyOp,
+        previous: u64,
+    ) -> MidgeResult<u64> {
+        let (TransactionApplyOp::Put {
+            cf_id, sequence, ..
         }
-        Ok((cf_id, point))
+        | TransactionApplyOp::Delete {
+            cf_id, sequence, ..
+        }
+        | TransactionApplyOp::DeleteRange {
+            cf_id, sequence, ..
+        }) = apply_op;
+        if !state.column_families.contains_key(cf_id) {
+            return Err(MidgeError::InvalidArgument(format!(
+                "column family {cf_id} does not exist"
+            )));
+        }
+        if *sequence <= previous {
+            return Err(MidgeError::Corruption(format!(
+                "memtable sequence {sequence} for column family {cf_id} does not advance past {previous}"
+            )));
+        }
+        Ok(*sequence)
     }
 
     /// Apply an operation set that was completely validated before the WAL

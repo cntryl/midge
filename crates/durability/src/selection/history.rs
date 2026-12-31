@@ -24,6 +24,9 @@ pub(super) mod cloud;
 mod private;
 pub(super) use private::PrivateHistory;
 
+mod verified;
+pub(super) use verified::VerifiedSegments;
+
 const MAGIC: [u8; 8] = *b"MDGEWH12";
 const MAX_PAGES: u8 = 14;
 
@@ -106,10 +109,10 @@ impl Page {
         Ok(())
     }
 
-    fn append(mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
+    fn append(&mut self, entry: Sealed, old: Option<Reference>) -> MidgeResult<Vec<u8>> {
         self.entries.push(entry);
         if self.entries.len() <= PAGE_ENTRIES {
-            if let Ok(bytes) = wire::encode(MAGIC, &self) {
+            if let Ok(bytes) = wire::encode(MAGIC, self) {
                 return Ok(bytes);
             }
         }
@@ -120,7 +123,7 @@ impl Page {
         self.previous = old;
         let newest = self.entries.pop().ok_or_else(|| invalid("empty history"))?;
         self.entries = vec![newest];
-        wire::encode(MAGIC, &self)
+        wire::encode(MAGIC, self)
     }
 }
 
@@ -190,6 +193,7 @@ pub(super) fn check_flush(
     root: &Root,
     catalog: &super::Catalog,
     flush: &super::table::FrozenFlush<'_>,
+    verified: &mut VerifiedSegments,
 ) -> MidgeResult<FlushRetirement> {
     cntryl_midge_core::failpoints::fail_point!("midge::selection::before_flush_wal_check");
     let chain = pages(fs, root)?;
@@ -202,22 +206,56 @@ pub(super) fn check_flush(
         Err(MidgeError::ResourceLimit(_)) => None,
         Err(error) => return Err(error),
     };
+    let (family, through) = (flush.id().family, flush.through());
+    let frontier = catalog.family_frontier(family)?;
+    let check = |txn, row: TxnBatchRecord| {
+        catalog.needs_replay(txn)?;
+        match &rows {
+            Some(rows) => rows.check(catalog, txn, &row),
+            None => flush.check(catalog, txn, &row),
+        }
+    };
+    verified.retire(root.retired);
     let mut retirement = FlushRetirement::default();
-    walk_segments_observed(
-        fs,
-        root,
-        &chain,
-        WAL_MAX_RECORD_LEN,
-        |_, txn, row| {
-            catalog.needs_replay(txn)?;
-            match &rows {
-                Some(rows) => rows.check(catalog, txn, &row),
-                None => flush.check(catalog, txn, &row),
+    let mut previous = anchor(root);
+    for entry in sealed_entries(&chain) {
+        if let Some(known) = verified.covered(entry.link, family, frontier) {
+            retirement.observe(known.clone(), catalog, family, through)?;
+        } else {
+            let summary = scan_segment(fs, root, entry.prefix(), previous, check)?;
+            if summary.link != entry.link {
+                return Err(invalid("sealed WAL link"));
             }
-        },
-        |summary| retirement.observe(summary, catalog, flush.id().family, flush.through()),
-    )?;
+            verified.retain(&summary);
+            retirement.observe(summary, catalog, family, through)?;
+        }
+        previous = Some(entry.link);
+    }
+    let active = root.active.ok_or_else(|| invalid("missing active WAL"))?;
+    scan_segment(fs, root, active, previous, check)?;
     Ok(retirement)
+}
+
+fn sealed_entries(pages: &[Page]) -> impl Iterator<Item = &Sealed> {
+    pages.iter().flat_map(|page| &page.entries)
+}
+
+fn scan_segment(
+    fs: &dyn ReadFs,
+    root: &Root,
+    prefix: Prefix,
+    previous: Option<Link>,
+    visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+) -> MidgeResult<Summary> {
+    let file = super::local::required_file(fs, &segment_path(prefix.segment))?;
+    wal::scan_stream(
+        &mut FileReader::new(file).map_err(MidgeError::Io)?,
+        root,
+        prefix,
+        previous,
+        WAL_MAX_RECORD_LEN,
+        visit,
+    )
 }
 
 fn pages(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Page>> {
@@ -353,18 +391,7 @@ fn walk_segments(
     root: &Root,
     pages: &[Page],
     max_frame_bytes: usize,
-    visit: impl FnMut(u64, Transaction, TxnBatchRecord) -> MidgeResult<()>,
-) -> MidgeResult<Summary> {
-    walk_segments_observed(fs, root, pages, max_frame_bytes, visit, |_| Ok(()))
-}
-
-fn walk_segments_observed(
-    fs: &dyn ReadFs,
-    root: &Root,
-    pages: &[Page],
-    max_frame_bytes: usize,
     mut visit: impl FnMut(u64, Transaction, TxnBatchRecord) -> MidgeResult<()>,
-    mut observe: impl FnMut(Summary) -> MidgeResult<()>,
 ) -> MidgeResult<Summary> {
     let mut previous = anchor(root);
     let mut scan = |prefix: Prefix| {
@@ -389,11 +416,9 @@ fn walk_segments_observed(
             digest: link.digest,
             end: entry.end,
         };
-        let summary = scan(prefix)?;
-        if summary.link != link {
+        if scan(prefix)?.link != link {
             return Err(invalid("sealed WAL link"));
         }
-        observe(summary)?;
     }
     scan(root.active.ok_or_else(|| invalid("missing active WAL"))?)
 }
@@ -673,15 +698,9 @@ fn scan_entry(
     previous: Option<Link>,
     catalog: &super::Catalog,
 ) -> MidgeResult<Summary> {
-    let file = super::local::required_file(fs, &segment_path(entry.link.segment))?;
-    let summary = wal::scan_stream(
-        &mut FileReader::new(file).map_err(MidgeError::Io)?,
-        root,
-        entry.prefix(),
-        previous,
-        WAL_MAX_RECORD_LEN,
-        |txn, _| catalog.needs_replay(txn).map(drop),
-    )?;
+    let summary = scan_segment(fs, root, entry.prefix(), previous, |txn, _| {
+        catalog.needs_replay(txn).map(drop)
+    })?;
     if summary.link != entry.link {
         return Err(invalid("sealed WAL link"));
     }

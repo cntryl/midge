@@ -243,7 +243,11 @@ fn respond(state: &mut State, request: Request) -> Response {
     state
         .requests
         .push((request.method.clone(), request.path.clone()));
-    let range = header(&request, "range").filter(|_| request.method == "GET");
+    // The trace is about tables. Cleanup and lease checks read other objects
+    // in the background, whenever they are due.
+    let tables = state.dialect.path("sst/");
+    let range = header(&request, "range")
+        .filter(|_| request.method == "GET" && request.path.starts_with(&tables));
     let (Some(trace), Some(range)) = (&mut state.range_trace, range) else {
         return respond_to_object(state, request);
     };

@@ -16,6 +16,9 @@ use cntryl_midge_durability::{
 };
 use std::{path::Path, sync::Arc};
 
+mod traced_fs;
+use traced_fs::{ReadTrace, TracedFs};
+
 fn recv_flush_result(event_loop: &EventLoop) -> FlushWorkerResult {
     event_loop
         .pipeline
@@ -35,6 +38,12 @@ fn recover(device: &CrashDevice, owner: u8, memory: &ResourceBudget) -> MidgeRes
 }
 
 fn recovered_loop(device: &CrashDevice, memory: &ResourceBudget) -> MidgeResult<EventLoop> {
+    log_row(device, memory, b"logged")?;
+    event_loop(recover(device, 3, memory)?)
+}
+
+/// Leave one selected row for the next writer to replay.
+fn log_row(device: &CrashDevice, memory: &ResourceBudget, value: &[u8]) -> MidgeResult<()> {
     let (mut journal, _) = local::open(
         Arc::new(device.fs()),
         [1; 16],
@@ -52,15 +61,17 @@ fn recovered_loop(device: &CrashDevice, memory: &ResourceBudget) -> MidgeResult<
             cf_id: 0,
             op: WalOpKind::Put,
             key: b"key".as_slice().into(),
-            value: Some(b"logged".as_slice().into()),
+            value: Some(value.to_vec().into()),
             seq: 2,
             expiration: None,
             range_end: None,
         }])],
     )?;
     journal.sync_group([2; 16])?;
-    drop(journal);
-    let state = recover(device, 3, memory)?;
+    Ok(())
+}
+
+fn event_loop(state: RuntimeState) -> MidgeResult<EventLoop> {
     let config = RuntimeConfig {
         writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
@@ -179,7 +190,8 @@ fn should_fence_the_frozen_rows_when_installing_a_committed_flush_fails() -> Mid
     let FlushWorkerResult::Local(completion) = &result else {
         panic!("expected a local flush")
     };
-    let (selected, table) = completion.result.as_ref().unwrap();
+    let receipt = completion.result.as_ref().unwrap();
+    let (selected, table) = (&receipt.selection, receipt.table);
     let committed = selected.root().clone();
     let name = table.name();
     assert_eq!(local::read(&device.fs(), committed.database)?, committed);
@@ -246,6 +258,63 @@ fn should_fence_the_frozen_rows_when_installing_a_committed_flush_fails() -> Mid
     assert_eq!(
         reopened.local_selection()?.root().manifest,
         committed.manifest
+    );
+    Ok(())
+}
+
+#[test]
+fn should_not_read_the_whole_output_on_the_event_loop_when_installing_a_flush() -> MidgeResult<()> {
+    // Arrange: an output far larger than the tail that opening a reader reads.
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(32 * 1024 * 1024);
+    // Pseudo-random bytes, so compression cannot shrink the value away.
+    let value: Vec<u8> = (0..1_u32 << 20)
+        .scan(0x9e37_79b9_u32, |state, _| {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            Some(state.to_le_bytes()[0])
+        })
+        .collect();
+    log_row(&device, &memory, &value)?;
+    let trace = ReadTrace::default();
+    let fs = Arc::new(TracedFs {
+        inner: device.fs(),
+        trace: trace.clone(),
+    });
+    let mut runtime = event_loop(RuntimeState::try_from(LocalStartup {
+        db_path: Path::new("selected"),
+        fs,
+        owner: [3; 16],
+        memory: &memory,
+        timeout: DEFAULT_STORAGE_IO_TIMEOUT,
+    })?)?;
+    runtime.pipeline.inline_flush_worker = false;
+    let response = runtime.routing.router.register(42, "FlushMemtable");
+    FlushCoordinator::flush_memtable(&mut runtime, 42, 0);
+    let build = recv_flush_result(&runtime);
+    runtime.handle_flush_worker_result(build);
+    let result = recv_flush_result(&runtime);
+    let FlushWorkerResult::Local(completion) = &result else {
+        panic!("expected a local flush")
+    };
+    let receipt = completion.result.as_ref().unwrap();
+    let output = receipt.selection.catalog().tables().next().unwrap().1;
+    let (name, length) = (output.id().name(), output.length());
+    trace.clear();
+
+    // Act
+    runtime.handle_flush_worker_result(result);
+
+    // Assert
+    assert!(matches!(
+        response.try_recv().unwrap(),
+        RuntimeResponse::Ok { .. }
+    ));
+    let read = trace.read_here(&name);
+    assert!(
+        read < length,
+        "the event loop read {read} of {length} bytes"
     );
     Ok(())
 }

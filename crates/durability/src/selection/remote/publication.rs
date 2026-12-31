@@ -126,35 +126,36 @@ impl Writer {
         Ok(self.selected.retired)
     }
 
-    // Only this writer knows every outstanding pin on its own output. A
-    // predecessor may still be copying the manifest we inherited from it.
+    // Only this writer's pins hold a replaced catalog. A predecessor that is
+    // still copying one is fenced, and fails when it is gone.
     pub(super) fn defer_owned_catalog(
         &mut self,
         generation: u64,
         previous: [crate::selection::Reference; 2],
         versions: [super::ObjectMetadata; 2],
     ) {
-        let Some(owned) = self.owned_catalog.replace(versions) else {
-            return;
-        };
-        for (reference, identity) in previous.into_iter().zip(owned) {
+        // Nothing is recorded for the catalog this writer inherited.
+        let owned = self.owned_catalog.replace(versions);
+        for (slot, reference) in previous.into_iter().enumerate() {
             let Ok(key) = crate::selection::catalog::metadata_path(&reference) else {
                 continue;
             };
-            if reference.id == self.selected.manifest.id
-                || reference.id == self.selected.intents.id
-                || reference.length != identity.size
-                || crate::selection::objects::version(&identity).ok() != reference.version
+            if reference.id == self.selected.manifest.id || reference.id == self.selected.intents.id
             {
                 continue;
             }
-            self.retirement.defer(
-                generation,
-                super::retirement::Tier::Control,
-                key.0,
-                identity,
-                reference.digest,
-            );
+            let tier = super::retirement::Tier::Control;
+            let Some(identity) = owned.as_ref().map(|owned| &owned[slot]) else {
+                self.retirement
+                    .defer_recorded(generation, tier, key.0, reference);
+                continue;
+            };
+            if reference.length == identity.size
+                && crate::selection::objects::version(identity).ok() == reference.version
+            {
+                self.retirement
+                    .defer(generation, tier, key.0, identity.clone(), reference.digest);
+            }
         }
     }
 }

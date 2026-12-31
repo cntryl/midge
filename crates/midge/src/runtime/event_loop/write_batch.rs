@@ -326,6 +326,7 @@ impl EventLoop {
         let Some(initial) = self.prepare_detached_validation(initial) else {
             return 1;
         };
+        self.settle_buffered_sync_before_append(initial.durability_policy);
 
         let Some(coalescing_key) = self.transaction_coalescing_key(&initial) else {
             self.apply_single_transaction_request(initial);
@@ -337,7 +338,7 @@ impl EventLoop {
         match self.prepare_transaction_for_coalescing(
             initial,
             batch.coalescing_key,
-            !batch.prepared.is_empty(),
+            &batch.prepared,
             &mut batch.staged_writes,
             &mut batch.staged_growth,
         ) {
@@ -407,7 +408,7 @@ impl EventLoop {
     ) {
         let collect_until = explicit_collect_window.map(|window| Instant::now() + window);
 
-        while batch.handled < max {
+        while batch.handled < max && self.has_buffered_sync_room(batch.wal_bytes) {
             // A prior progress pass may have filled the single FIFO lookahead
             // slot before dispatching the current transaction. Do not consume
             // another message until the run loop restores that request.
@@ -503,7 +504,7 @@ impl EventLoop {
                 match self.prepare_transaction_for_coalescing(
                     request,
                     batch.coalescing_key,
-                    !batch.prepared.is_empty(),
+                    &batch.prepared,
                     &mut batch.staged_writes,
                     &mut batch.staged_growth,
                 ) {
@@ -587,6 +588,7 @@ impl EventLoop {
             fallback_request,
             deferred_error,
             mut callers,
+            wal_bytes: _,
         } = batch;
         // The raw prepared bytes have either moved into apply or were dropped
         // with the batch. Release their admission charge before a fallback
@@ -726,7 +728,7 @@ impl EventLoop {
         &mut self,
         request: ApplyTransactionRequest,
         coalescing_key: TransactionCoalescingKey,
-        group_has_prepared_member: bool,
+        earlier: &[crate::runtime::actors::wal::PreparedTransactionAppend],
         staged_writes: &mut StagedWriteOverlay,
         staged_growth: &mut HashMap<u32, usize>,
     ) -> PrepareOutcome {
@@ -744,7 +746,7 @@ impl EventLoop {
         }
         match self.prepare_coalesced_cloud_memtables(
             &request.ops,
-            group_has_prepared_member,
+            !earlier.is_empty(),
             staged_growth,
         ) {
             Ok(true) => {}
@@ -753,6 +755,9 @@ impl EventLoop {
         }
         if self.validation_would_defer(&request) {
             return PrepareOutcome::Fallback(request);
+        }
+        if Self::validates_against_earlier_writes(&request) {
+            staged_writes.cover(earlier);
         }
         let result = self.actors.wal_actor.prepare_transaction_append_with_proof(
             &mut self.state,
@@ -769,18 +774,30 @@ impl EventLoop {
         );
 
         match result {
-            Ok(prepared_transaction) => {
-                staged_writes.record(&prepared_transaction);
-                PrepareOutcome::Prepared {
-                    request_id,
-                    prepared_transaction: Box::new(prepared_transaction),
-                    touched_cfs,
-                    charge: request.charge,
-                    caller: request.caller,
-                }
-            }
+            Ok(prepared_transaction) => PrepareOutcome::Prepared {
+                request_id,
+                prepared_transaction: Box::new(prepared_transaction),
+                touched_cfs,
+                charge: request.charge,
+                caller: request.caller,
+            },
             Err(error) => PrepareOutcome::Error { request_id, error },
         }
+    }
+
+    /// Whether commit validation reads what the rest of the group wrote.
+    fn validates_against_earlier_writes(request: &ApplyTransactionRequest) -> bool {
+        !request.assertions.is_empty()
+            || request.conflict_policy == ConflictPolicy::AbortOnWriteConflict
+            || request.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::runtime::TransactionOp::Put {
+                        insert_only: true,
+                        ..
+                    }
+                )
+            })
     }
 
     /// Dispatch and drain share the same checks. A drained write must still
@@ -806,6 +823,8 @@ impl EventLoop {
     }
 
     fn apply_single_transaction_request(&mut self, request: ApplyTransactionRequest) {
+        // A fallback after a buffered group may be strict.
+        self.settle_buffered_sync_before_append(request.durability_policy);
         let Some(request) = self.defer_transaction_behind_wal(request) else {
             return;
         };
@@ -1039,6 +1058,8 @@ pub(super) struct CoalescedTransactionBatch {
     touched_cfs: HashMap<u64, Vec<cntryl_midge_core::types::ColumnFamilyId>>,
     request_ids: Vec<u64>,
     handled: usize,
+    /// Payload bytes staged for one WAL append.
+    wal_bytes: usize,
     fallback_request: Option<ApplyTransactionRequest>,
     deferred_error: Option<(u64, MidgeError)>,
     /// Upload origins by request, noted only if the request succeeds. A
@@ -1062,6 +1083,7 @@ impl CoalescedTransactionBatch {
             touched_cfs: HashMap::new(),
             request_ids: Vec::new(),
             handled: 0,
+            wal_bytes: 0,
             fallback_request: None,
             deferred_error: None,
             callers: Vec::new(),
@@ -1091,6 +1113,9 @@ impl CoalescedTransactionBatch {
         charge: Option<Box<TransactionMemoryCharge>>,
         caller: cntryl_midge_core::telemetry::CallerSpan,
     ) {
+        self.wal_bytes = self
+            .wal_bytes
+            .saturating_add(prepared_transaction.wal_bytes());
         if caller.is_upload_origin() {
             self.callers.push((request_id, caller));
         }

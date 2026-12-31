@@ -13,19 +13,53 @@ use cntryl_midge_table::sst::{
     v12::{Builder, Stream},
 };
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// The most bytes an output may hold. A write that would pass it fails, and
+/// the build's owner learns that this, and not I/O, stopped it.
+pub(super) struct OutputLimit {
+    bytes: u64,
+    passed: AtomicBool,
+}
+
+impl OutputLimit {
+    pub(super) fn new(bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            passed: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn passed(&self) -> bool {
+        self.passed.load(Ordering::Relaxed)
+    }
+}
+
+// Every byte this thread's table outputs accepted.
+#[cfg(test)]
+thread_local! {
+    pub(in crate::selection) static WRITTEN: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
 
 struct Sink {
     fs: Arc<dyn Fs>,
     name: String,
     file: Option<FileWriter>,
     complete: bool,
+    length: u64,
+    bound: Arc<OutputLimit>,
     limiter: Option<Arc<BackgroundWriteLimiter>>,
     _buffer: ResourceReservation,
 }
 
 impl Write for Sink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.length.saturating_add(bytes.len() as u64) > self.bound.bytes {
+            self.bound.passed.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("V12 output passed its size limit"));
+        }
         if self.file.is_none() {
             let file = super::super::new_file(self.fs.as_ref(), &FsPath::new(&self.name))
                 .map_err(io::Error::other)?;
@@ -36,7 +70,11 @@ impl Write for Sink {
         if let Some(limiter) = &self.limiter {
             limiter.acquire(bytes.len()).map_err(io::Error::other)?;
         }
-        file.write(bytes)
+        let written = file.write(bytes)?;
+        self.length += written as u64;
+        #[cfg(test)]
+        WRITTEN.set(WRITTEN.get() + written as u64);
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -102,6 +140,7 @@ pub(super) fn create(
     page_bytes: usize,
     compression: CompressionPolicy,
     limiter: Option<Arc<BackgroundWriteLimiter>>,
+    bound: Arc<OutputLimit>,
     budget: ResourceBudget,
 ) -> MidgeResult<Box<dyn DynSstWriter>> {
     let name = id.name();
@@ -110,6 +149,8 @@ pub(super) fn create(
         fs,
         file: None,
         complete: false,
+        length: 0,
+        bound,
         limiter,
         _buffer: budget.reserve(2 * 64 * 1024, "V12 output file buffers")?,
     };

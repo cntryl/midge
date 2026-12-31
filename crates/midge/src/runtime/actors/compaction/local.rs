@@ -14,7 +14,7 @@ use cntryl_midge_durability::{
     selection::{
         local::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, TableFactory},
         remote::{CloudCompactionHandle, CloudSelection, CompactionPartitions},
-        table::VerifiedTable,
+        table::{DurableTable, VerifiedTable},
         Identity,
     },
 };
@@ -301,11 +301,11 @@ impl LocalPublication {
             });
         CompactionPublishCompletion::selected(
             self.token,
-            result.map(|cut| SelectedReceipt::Local(Arc::new(cut))),
+            result.map(|(cut, pins)| SelectedReceipt::Local(Arc::new(cut), pins)),
         )
     }
 
-    fn execute(&self) -> MidgeResult<LocalSelection> {
+    fn execute(&self) -> MidgeResult<(LocalSelection, Vec<DurableTable>)> {
         let root = self.installed.root();
         let catalog = self.installed.catalog();
         catalog.validate_root(root)?;
@@ -333,43 +333,54 @@ impl LocalPublication {
             return Err(MidgeError::Fenced("stale local compaction identity".into()));
         }
         if token.is_promotion() {
-            return self.promote(&inputs);
+            return self.promote(&inputs).map(|cut| (cut, Vec::new()));
         }
         cntryl_midge_core::failpoints::fail_point!(
             "slice6::after_compaction_update_before_manifest_persist"
         );
         let intent = *uuid::Uuid::new_v4().as_bytes();
-        let prepared = self
-            .catalog
-            .publish(
-                root,
-                intent,
-                CatalogEdit::PrepareCompaction {
-                    inputs: inputs.clone(),
-                    level: token.target_level,
-                    outputs: self.outputs.clone(),
-                },
-                self.deadline.remaining(),
-            )
-            .inspect_err(|error| {
-                // A refusal may leave physical candidates. Only the same live
-                // journal can prove they never acquired a publication reference.
-                if matches!(
-                    error,
-                    MidgeError::NoSpace(_) | MidgeError::Busy(_) | MidgeError::ResourceLimit(_)
-                ) {
-                    for candidate in &self.outputs {
-                        let _ = self
-                            .catalog
-                            .discard_candidate(candidate, self.deadline.remaining());
-                    }
+        let (prepared, pins) = self.prepare(intent, &inputs).inspect_err(|error| {
+            // A refusal may leave physical candidates. Only the same live
+            // journal can prove they never acquired a publication reference.
+            if matches!(
+                error,
+                MidgeError::NoSpace(_) | MidgeError::Busy(_) | MidgeError::ResourceLimit(_)
+            ) {
+                for candidate in &self.outputs {
+                    let _ = self
+                        .catalog
+                        .discard_candidate(candidate, self.deadline.remaining());
                 }
-            })?;
-        self.commit(intent, prepared, &inputs).map_err(|error| {
-            MidgeError::OutcomeUnknown(format!(
-                "prepared local compaction requires reconciliation: {error}"
-            ))
-        })
+            }
+        })?;
+        self.commit(intent, prepared, &inputs)
+            .map(|cut| (cut, pins))
+            .map_err(|error| {
+                MidgeError::OutcomeUnknown(format!(
+                    "prepared local compaction requires reconciliation: {error}"
+                ))
+            })
+    }
+
+    fn prepare(
+        &self,
+        intent: Identity,
+        inputs: &[Identity],
+    ) -> MidgeResult<(CatalogOutcome, Vec<DurableTable>)> {
+        let pins = self.catalog.make_durable(&self.outputs)?;
+        let prepared = self.catalog.publish_proven(
+            self.installed.root(),
+            intent,
+            CatalogEdit::PrepareCompaction {
+                inputs: inputs.to_vec(),
+                level: self.token.target_level,
+                outputs: self.outputs.clone(),
+            },
+            &pins,
+            self.deadline.remaining(),
+            None,
+        )?;
+        Ok((prepared, pins))
     }
 
     fn promote(&self, inputs: &[Identity]) -> MidgeResult<LocalSelection> {

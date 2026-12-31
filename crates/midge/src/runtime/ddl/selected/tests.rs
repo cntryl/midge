@@ -109,12 +109,8 @@ fn should_fence_local_ddl_when_readback_fails_after_a_committed_change() -> Midg
     let source = Arc::new(SkipListMemtable::new());
     source.put_with_seq(b"k".to_vec(), b"v".to_vec(), 1, None)?;
     let factory = TableFactory::from_selection(&initial, 0, 4096, CompressionPolicy::None)?;
-    let table = factory.flush(&source, 2, &memory)?.id();
-    let prepare = CatalogEdit::PrepareFlush {
-        source,
-        table,
-        through: 2,
-    };
+    let built = factory.flush(&source, 2, &memory)?.retain(source.clone())?;
+    let prepare = CatalogEdit::PrepareFlush { built, through: 2 };
     handle.publish(initial.root(), [10; 16], prepare, TIMEOUT)?;
     let pending = handle.selected(TIMEOUT)?;
     handle.publish(

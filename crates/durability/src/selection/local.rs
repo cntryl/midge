@@ -4,7 +4,7 @@
 
 use super::namespace::{LocalClaim, Namespace};
 use super::{invalid, Identity, Root, LOCAL_FORMAT_MARKER, MAX_ROOT_BYTES, ROOT, STAGED_ROOT};
-use crate::lease::{fs_leader_store::FsLeaderStore, LeaderStore};
+use crate::lease::{fs_leader_store::FsLeaderStore, Admission, LeaderStore};
 use crate::wal::syncs::PublicationSyncs;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::{staging, Fs, FsError, FsPath, ReadFs};
@@ -35,6 +35,8 @@ pub(super) use journal::{CacheClaim, CacheHandle, CacheReservation, PreparedCach
 pub use open::open;
 pub use open::{open_leased, open_writer, Deployment, LeaseOptions, LeasedJournal, OpenedWriter};
 pub use tables::TableFactory;
+#[cfg(test)]
+pub(in crate::selection) use tables::WRITTEN;
 
 const FORMAT: &str = "FORMAT";
 
@@ -124,7 +126,7 @@ impl Selector {
             return Err(invalid("initial owner or generation"));
         }
         let syncs = PublicationSyncs::default();
-        replace(&fs, &lease, owner, None, &initial, &syncs)?;
+        replace(&fs, &lease, owner, None, &initial, &syncs, Admission::Join)?;
         let history = super::history::Retained::read(fs.as_ref(), &initial)?;
         Ok(Self {
             history,
@@ -168,22 +170,64 @@ impl Selector {
     /// Fences the writer on failed publication. A rejected proposal that
     /// never reached storage leaves the current selection usable.
     pub fn publish(&mut self, candidate: Root) -> MidgeResult<()> {
+        let pending = self.prepare(candidate)?;
+        self.fenced = true;
+        let outcome = pending.replace(Admission::Join);
+        self.complete(pending, outcome)?;
+        self.fenced = false;
+        Ok(())
+    }
+
+    /// Validate a successor whose replacement may run on another thread. The
+    /// writer stays usable meanwhile, but nothing else may change ROOT until
+    /// `complete` has the outcome.
+    fn prepare(&self, candidate: Root) -> MidgeResult<PendingRoot> {
         if self.fenced {
             return Err(MidgeError::Fenced("unresolved ROOT publication".into()));
         }
         candidate.validate_after(&self.selected)?;
-        self.fenced = true;
+        Ok(PendingRoot {
+            fs: self.fs.clone(),
+            lease: self.lease.clone(),
+            namespace: self.namespace,
+            syncs: self.syncs.clone(),
+            expected: self.selected.clone(),
+            next: candidate,
+        })
+    }
+
+    /// Select the replaced ROOT. A failed or uncertain replacement fences.
+    fn complete(&mut self, pending: PendingRoot, outcome: MidgeResult<()>) -> MidgeResult<()> {
+        if let Err(error) = outcome {
+            self.fenced = true;
+            return Err(error);
+        }
+        self.selected = pending.next;
+        Ok(())
+    }
+}
+
+/// A validated ROOT replacement that has not run.
+struct PendingRoot {
+    fs: Arc<dyn Fs>,
+    lease: Arc<FsLeaderStore>,
+    namespace: Namespace,
+    syncs: PublicationSyncs,
+    expected: Root,
+    next: Root,
+}
+
+impl PendingRoot {
+    fn replace(&self, admission: Admission) -> MidgeResult<()> {
         replace(
             &self.fs,
             &self.lease,
             self.namespace,
-            Some(&self.selected),
-            &candidate,
+            Some(&self.expected),
+            &self.next,
             &self.syncs,
-        )?;
-        self.selected = candidate;
-        self.fenced = false;
-        Ok(())
+            admission,
+        )
     }
 }
 
@@ -201,59 +245,70 @@ fn replace(
     expected: Option<&Root>,
     next: &Root,
     syncs: &PublicationSyncs,
+    admission: Admission,
 ) -> MidgeResult<()> {
     let bytes = next.encode()?;
     let target = FsPath::new(ROOT);
     let mut result = Err(MidgeError::Fenced("ROOT mutation did not run".into()));
     let mut started = false;
-    let authority = lease.with_writer_epoch(
-        &lease.journal_holder(next.owner),
-        next.epoch,
-        DEFAULT_STORAGE_IO_TIMEOUT,
-        &mut || {
-            result = (|| {
-                let unchanged = match expected {
-                    Some(root) => read(fs.as_ref(), next.database)? == *root,
-                    None => !fs.exists(&target).map_err(FsError::into_midge)?,
-                };
-                if !unchanged {
-                    return Err(MidgeError::Fenced("ROOT predecessor changed".into()));
-                }
-                if expected.is_none() {
+    let mut operation = || {
+        result = (|| {
+            let unchanged = match expected {
+                Some(root) => read(fs.as_ref(), next.database)? == *root,
+                None => !fs.exists(&target).map_err(FsError::into_midge)?,
+            };
+            if !unchanged {
+                return Err(MidgeError::Fenced("ROOT predecessor changed".into()));
+            }
+            if expected.is_none() {
+                check_namespace(fs.as_ref(), namespace)?;
+                write_marker(fs.as_ref())?;
+            }
+            let stage = if next.remote_ancestor.is_none() {
+                staging::stage_bytes_typed_ordered
+            } else {
+                staging::stage_bytes_typed_observed
+            };
+            stage(
+                fs,
+                &FsPath::new(STAGED_ROOT),
+                &target,
+                &bytes,
+                || {
                     check_namespace(fs.as_ref(), namespace)?;
-                    write_marker(fs.as_ref())?;
-                }
-                let stage = if next.remote_ancestor.is_none() {
-                    staging::stage_bytes_typed_ordered
-                } else {
-                    staging::stage_bytes_typed_observed
-                };
-                stage(
-                    fs,
-                    &FsPath::new(STAGED_ROOT),
-                    &target,
-                    &bytes,
-                    || {
-                        check_namespace(fs.as_ref(), namespace)?;
-                        cntryl_midge_core::failpoints::fail_point!(
-                            "midge::selection::before_root_replace",
-                            |_| Err(MidgeError::NoSpace(
-                                "injected ROOT publication failure".into()
-                            ))
-                        );
-                        started = true;
-                        Ok(())
-                    },
-                    Some(&|event| syncs.record(event)),
-                )?;
-                cntryl_midge_core::failpoints::fail_point!(
-                    "midge::selection::after_root_replace",
-                    |_| Err(MidgeError::Io(std::io::Error::other("lost ROOT receipt")))
-                );
-                Ok(())
-            })();
-        },
-    );
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::selection::before_root_replace",
+                        |_| Err(MidgeError::NoSpace(
+                            "injected ROOT publication failure".into()
+                        ))
+                    );
+                    started = true;
+                    Ok(())
+                },
+                Some(&|event| syncs.record(event)),
+            )?;
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::selection::after_root_replace",
+                |_| Err(MidgeError::Io(std::io::Error::other("lost ROOT receipt")))
+            );
+            Ok(())
+        })();
+    };
+    let holder = lease.journal_holder(next.owner);
+    let authority = match admission {
+        Admission::Join => lease.with_writer_epoch(
+            &holder,
+            next.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut operation,
+        ),
+        Admission::Anchor => lease.with_anchoring_writer_epoch(
+            &holder,
+            next.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut operation,
+        ),
+    };
     authority
         .map_err(|e| e.into_writer_effect_error("local ROOT publication"))
         .and(result)

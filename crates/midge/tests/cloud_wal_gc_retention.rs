@@ -216,7 +216,7 @@ fn assert_value(engine: &Engine, cf: u32, key: &[u8], expected: Option<&[u8]>) {
 }
 
 #[test]
-fn should_reclaim_only_this_writers_tables_when_a_predecessor_may_still_have_readers() {
+fn should_reclaim_every_unpinned_table_when_its_family_is_dropped() {
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -239,7 +239,6 @@ fn should_reclaim_only_this_writers_tables_when_a_predecessor_may_still_have_rea
     };
     let mut first = Engine::open(options(root)).unwrap();
     let (old, inherited) = flush(&first, "old");
-    let original = std::fs::read(&inherited).unwrap();
     first.shutdown(Duration::from_secs(30)).unwrap();
     drop(first);
     clear_caches(root);
@@ -255,7 +254,7 @@ fn should_reclaim_only_this_writers_tables_when_a_predecessor_may_still_have_rea
 
     // Assert
     assert!(!owned.exists(), "the same-writer table was unpinned");
-    assert_eq!(std::fs::read(inherited).unwrap(), original);
+    assert!(!inherited.exists(), "the predecessor is fenced");
     clear_caches(root);
     let mut recovered = Engine::open(options(root)).unwrap();
     assert!(recovered.get_column_family("old").is_none());

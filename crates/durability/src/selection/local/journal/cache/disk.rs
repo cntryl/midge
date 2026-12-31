@@ -1,5 +1,6 @@
 //! Charge the on-disk cache independently of remote upload ownership.
 
+use super::super::retirement::{self, Verification};
 use super::{CacheJournal, LeaderStore, Prefix, Selector, DEFAULT_STORAGE_IO_TIMEOUT};
 use crate::selection::local::{check_namespace, read};
 use crate::selection::table::VerifiedTable;
@@ -8,10 +9,14 @@ use cntryl_midge_core::{
     MidgeError, MidgeResult,
 };
 use cntryl_midge_storage::LocalStorageBudget;
+use crossbeam::channel::{Receiver, RecvError};
+use std::time::Duration;
 
 pub(super) struct PrivateWal {
     pub budget: LocalStorageBudget,
     pending: Vec<Prefix>,
+    /// Boxed: the journal is one variant of the worker's log.
+    checking: Option<Box<Verification>>,
 }
 
 impl CacheJournal {
@@ -79,6 +84,7 @@ impl CacheJournal {
         self.disk = Some(PrivateWal {
             budget: budget.clone(),
             pending: Vec::new(),
+            checking: None,
         });
         Ok(budget)
     }
@@ -123,6 +129,7 @@ impl PrivateWal {
         &mut self,
         selector: &Selector,
         history: Option<&mut crate::selection::history::PrivateHistory>,
+        finished: Option<(Prefix, bool)>,
     ) {
         let current = &selector.selected;
         let fs = selector.fs.as_ref();
@@ -134,9 +141,10 @@ impl PrivateWal {
         if let Some(history) = history {
             history.reclaim(fs, current);
         }
-        for prefix in self.pending.drain(..) {
-            let removed = super::super::retirement::remove_exact(selector, prefix);
+        if let Some((prefix, exact)) = finished {
+            let removed = exact && retirement::unlink_verified(selector, prefix);
             self.budget.finish_wal_release(prefix.end, removed);
+            self.pending.retain(|entry| entry.segment != prefix.segment);
         }
     }
 }
@@ -152,6 +160,37 @@ impl CacheJournal {
             "midge::cloud::before_local_wal_retirement",
             |_| true
         );
+        let finished = disk.checking.as_deref_mut().and_then(Verification::outcome);
+        if finished.is_none() && disk.checking.is_some() {
+            return true;
+        }
+        self.release_retired(finished);
+        let Some(disk) = self.disk.as_mut() else {
+            return false;
+        };
+        // A refused removal keeps its finished check for the next attempt.
+        if finished.is_some_and(|(done, _)| {
+            disk.pending
+                .iter()
+                .all(|prefix| prefix.segment != done.segment)
+        }) {
+            disk.checking = None;
+        }
+        if disk.checking.is_none() {
+            let fs = &self.journal.selector.fs;
+            disk.checking = disk
+                .pending
+                .first()
+                .and_then(|&prefix| Verification::start(fs.clone(), prefix))
+                .map(Box::new);
+        }
+        !disk.pending.is_empty()
+    }
+
+    fn release_retired(&mut self, finished: Option<(Prefix, bool)>) {
+        let Some(disk) = self.disk.as_mut() else {
+            return;
+        };
         let mut history = self.journal.selector.private_history.take();
         let selector = &self.journal.selector;
         let current = &selector.selected;
@@ -160,10 +199,39 @@ impl CacheJournal {
                 &selector.lease.journal_holder(current.owner),
                 current.epoch,
                 DEFAULT_STORAGE_IO_TIMEOUT,
-                &mut || disk.reclaim(selector, history.as_mut()),
+                &mut || disk.reclaim(selector, history.as_mut(), finished),
             );
         }
         self.journal.selector.private_history = history;
-        !disk.pending.is_empty()
+    }
+
+    pub(in crate::selection::local::journal) fn next_request<T>(
+        &mut self,
+        requests: &Receiver<T>,
+    ) -> Result<Option<T>, RecvError> {
+        let checking = self
+            .disk
+            .as_mut()
+            .and_then(|disk| disk.checking.as_deref_mut());
+        retirement::next_request(requests, checking, Duration::from_millis(50))
+    }
+
+    /// A closing writer waits for the removals it has already accepted.
+    pub(in crate::selection::local::journal) fn finish_retirement(&mut self) {
+        while self.retry_retirement() {
+            let Some(check) = self.disk.as_mut().and_then(|disk| disk.checking.take()) else {
+                return;
+            };
+            let (prefix, pending) = (check.prefix, self.pending_retirements());
+            self.release_retired(Some((prefix, (*check).finish())));
+            if self.pending_retirements() == pending {
+                // Authority is gone. Leave the files to their next owner.
+                return;
+            }
+        }
+    }
+
+    fn pending_retirements(&self) -> usize {
+        self.disk.as_ref().map_or(0, |disk| disk.pending.len())
     }
 }

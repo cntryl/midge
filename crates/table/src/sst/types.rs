@@ -77,6 +77,24 @@ pub(crate) fn range_tombstone_memory_bound(data: &[u8]) -> usize {
         .saturating_add(data.len())
 }
 
+/// One encoded tombstone, borrowed from its block.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RangeTombstoneRef<'a> {
+    pub start: &'a [u8],
+    pub end: &'a [u8],
+    pub seq: u64,
+}
+
+impl<'a> From<&'a RangeTombstone> for RangeTombstoneRef<'a> {
+    fn from(tombstone: &'a RangeTombstone) -> Self {
+        Self {
+            start: &tombstone.start,
+            end: &tombstone.end,
+            seq: tombstone.seq,
+        }
+    }
+}
+
 /// Decode serialized range tombstones.
 ///
 /// # Errors
@@ -85,73 +103,81 @@ pub(crate) fn range_tombstone_memory_bound(data: &[u8]) -> usize {
 pub fn decode_range_tombstones(
     data: &[u8],
 ) -> cntryl_midge_core::common::MidgeResult<Vec<RangeTombstone>> {
+    let mut tombstones = Vec::with_capacity(range_tombstone_count(data)?);
+    visit_range_tombstones(data, |tombstone| {
+        tombstones.push(RangeTombstone::new(
+            tombstone.start.to_vec(),
+            tombstone.end.to_vec(),
+            tombstone.seq,
+        ));
+    })?;
+    Ok(tombstones)
+}
+
+/// The declared entry count, refused when the block cannot hold that many.
+fn range_tombstone_count(data: &[u8]) -> cntryl_midge_core::common::MidgeResult<usize> {
     if data.len() < 4 {
         return Err(cntryl_midge_core::common::MidgeError::Corruption(
             "Range tombstone block too short".into(),
         ));
     }
-
-    let mut offset = 0;
     let count = usize::try_from(read_range_tombstone_u32(
         data,
-        &mut offset,
+        &mut 0,
         "Range tombstone count truncated",
     )?)
     .map_err(|_| {
         cntryl_midge_core::common::MidgeError::Corruption("Range tombstone count overflow".into())
     })?;
-    let remaining = data.len().saturating_sub(offset);
-    if count > remaining / 16 {
+    if count > (data.len() - 4) / 16 {
         return Err(cntryl_midge_core::common::MidgeError::Corruption(
             "Range tombstone count exceeds remaining bytes".into(),
         ));
     }
-    let mut tombstones = Vec::with_capacity(count);
+    Ok(count)
+}
 
+/// Validate and visit every tombstone without copying its bounds. A caller
+/// must discard what it collected when this returns an error.
+pub(crate) fn visit_range_tombstones<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(RangeTombstoneRef<'a>),
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    let count = range_tombstone_count(data)?;
+    let mut offset = 4;
     for _ in 0..count {
-        let start_len = usize::try_from(read_range_tombstone_u32(
+        let start = read_range_tombstone_bound(
             data,
             &mut offset,
             "Range tombstone start length truncated",
-        )?)
-        .map_err(|_| {
-            cntryl_midge_core::common::MidgeError::Corruption(
-                "Range tombstone start length overflow".into(),
-            )
-        })?;
-        let start = read_range_tombstone_slice(
-            data,
-            &mut offset,
-            start_len,
             "Range tombstone start bytes truncated",
-        )?
-        .to_vec();
-
-        let end_len = usize::try_from(read_range_tombstone_u32(
+        )?;
+        let end = read_range_tombstone_bound(
             data,
             &mut offset,
             "Range tombstone end length truncated",
-        )?)
-        .map_err(|_| {
-            cntryl_midge_core::common::MidgeError::Corruption(
-                "Range tombstone end length overflow".into(),
-            )
-        })?;
-        let end = read_range_tombstone_slice(
-            data,
-            &mut offset,
-            end_len,
             "Range tombstone end bytes truncated",
-        )?
-        .to_vec();
-
+        )?;
         let seq =
             read_range_tombstone_u64(data, &mut offset, "Range tombstone sequence truncated")?;
-
-        tombstones.push(RangeTombstone::new(start, end, seq));
+        visit(RangeTombstoneRef { start, end, seq });
     }
+    Ok(())
+}
 
-    Ok(tombstones)
+fn read_range_tombstone_bound<'a>(
+    data: &'a [u8],
+    offset: &mut usize,
+    length_message: &str,
+    bytes_message: &str,
+) -> cntryl_midge_core::common::MidgeResult<&'a [u8]> {
+    let len =
+        usize::try_from(read_range_tombstone_u32(data, offset, length_message)?).map_err(|_| {
+            cntryl_midge_core::common::MidgeError::Corruption(format!(
+                "{length_message}: length overflow"
+            ))
+        })?;
+    read_range_tombstone_slice(data, offset, len, bytes_message)
 }
 
 fn read_range_tombstone_slice<'a>(
@@ -430,6 +456,28 @@ mod tests {
             result,
             Err(cntryl_midge_core::common::MidgeError::Corruption(_))
         ));
+    }
+
+    #[test]
+    fn should_reject_a_range_tombstone_block_when_it_is_truncated_at_any_byte() {
+        // Arrange
+        let encoded = encode_range_tombstones(&[
+            RangeTombstone::new(b"a".to_vec(), b"c".to_vec(), 1),
+            RangeTombstone::new(b"m".to_vec(), b"z".to_vec(), 2),
+        ]);
+
+        // Act
+        let results: Vec<_> = (0..encoded.len())
+            .map(|len| visit_range_tombstones(&encoded[..len], |_| {}))
+            .collect();
+
+        // Assert
+        for result in results {
+            assert!(matches!(
+                result,
+                Err(cntryl_midge_core::common::MidgeError::Corruption(_))
+            ));
+        }
     }
 
     // =========== KeyState Tests ===========

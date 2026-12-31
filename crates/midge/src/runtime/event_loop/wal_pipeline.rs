@@ -14,6 +14,7 @@ use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod buffered;
 mod family;
 mod reservation;
 
@@ -59,6 +60,7 @@ pub(super) struct WalCommitPipeline {
     pending: Option<PendingGroup>,
     grant: Option<reservation::PendingGrant>,
     family: Option<Box<family::PendingFamily>>,
+    buffered_sync: Option<buffered::BufferedSync>,
     deferred: VecDeque<DeferredMutation>,
     memory: ResourceBudget,
     queued_memory: ResourceBudget,
@@ -82,6 +84,7 @@ impl WalCommitPipeline {
             pending: None,
             grant: None,
             family: None,
+            buffered_sync: None,
             deferred: VecDeque::new(),
             memory,
             queued_memory,
@@ -438,12 +441,12 @@ impl EventLoop {
 
     pub(super) fn start_wal_pipeline_batch(
         &mut self,
-        batch: CoalescedTransactionBatch,
+        mut batch: CoalescedTransactionBatch,
         retained: usize,
         policy: DurabilityPolicy,
     ) -> usize {
         let handled = batch.accepted_request_count();
-        let result = self.start_wal_pipeline_io(&batch, retained, policy);
+        let result = self.start_wal_pipeline_io(&mut batch, retained, policy);
         match result {
             Ok(StartedGroup {
                 io,
@@ -582,7 +585,7 @@ impl EventLoop {
 
     fn start_wal_pipeline_io(
         &mut self,
-        batch: &CoalescedTransactionBatch,
+        batch: &mut CoalescedTransactionBatch,
         retained: usize,
         policy: DurabilityPolicy,
     ) -> MidgeResult<StartedGroup> {
@@ -598,7 +601,7 @@ impl EventLoop {
                 .begin_append(self.state.wal.open_segment())?;
             return match self.actors.wal_actor.begin_cloud_group_append(
                 &mut self.state,
-                &batch.prepared,
+                &mut batch.prepared,
                 &ticket,
             ) {
                 Ok(append) => Ok(StartedGroup {
@@ -621,7 +624,7 @@ impl EventLoop {
         let ticket = self.pipeline.wal_transition.begin_sync(generation)?;
         match self.actors.wal_actor.begin_strict_group_submission(
             &mut self.state,
-            &batch.prepared,
+            &mut batch.prepared,
             &ticket,
         ) {
             Ok(io) => Ok(StartedGroup {
@@ -645,6 +648,7 @@ impl EventLoop {
     }
 
     pub(super) fn progress_wal_pipeline(&mut self) {
+        self.progress_buffered_sync();
         self.progress_cache_grant();
         self.progress_cloud_family();
         self.progress_memtable_apply_group();

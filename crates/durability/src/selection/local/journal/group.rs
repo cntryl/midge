@@ -1,6 +1,8 @@
 //! Engine transaction groups are validated before their first physical write.
 //! A receipt names the precise prefix that the worker may select after sync.
-use super::{invalid, successor, Identity, Journal, MidgeResult, Transaction};
+use super::{
+    invalid, successor, Identity, Journal, MidgeResult, OverlappedSync, Root, Transaction,
+};
 use crate::selection::{wal, Prefix};
 use crate::wal::{
     append_completion::{WalAppendCompletion, WalAppendPrefix},
@@ -9,6 +11,8 @@ use crate::wal::{
     traits::{WalSyncCompletion, WalSyncPrefix},
 };
 use std::time::Instant;
+
+const RETAINED_FRAME_BYTES: usize = 1024 * 1024;
 
 pub struct AppendedGroup {
     database: Identity,
@@ -62,14 +66,21 @@ impl Journal {
             previous = txn.commit;
         }
         let mut last_record_offset = start.end;
-        self.append_under_lease(|log| {
-            let mut frame = Vec::with_capacity(frame_bytes);
+        let mut frame = std::mem::take(&mut self.frame);
+        frame.clear();
+        frame.reserve(frame_bytes);
+        let appended = self.append_under_lease(|log| {
             for unit in units {
                 last_record_offset = log.prefix()?.end;
                 log.append_unit(unit, &mut frame)?;
             }
             Ok(())
-        })?;
+        });
+        // A larger frame is rare and not worth holding on to.
+        if frame.capacity() <= RETAINED_FRAME_BYTES {
+            self.frame = frame;
+        }
+        appended?;
         self.receipt(expected, start, last_record_offset, started)
     }
 
@@ -131,8 +142,36 @@ impl Journal {
         ticket: WalSyncPrefix,
         publication: Identity,
     ) -> MidgeResult<WalSyncCompletion> {
-        self.ready()?;
         let started = Instant::now();
+        let candidate = self.sync_candidate(group, ticket, publication)?;
+        self.sync_selection(candidate, ticket.last_sequence)?;
+        let completed_at = Instant::now();
+        Ok(WalSyncCompletion {
+            prefix: ticket,
+            elapsed: completed_at.saturating_duration_since(started),
+            completed_at,
+        })
+    }
+
+    /// `sync_sequenced` with the barrier and selection left to the caller.
+    pub(super) fn begin_sync(
+        &mut self,
+        group: &AppendedGroup,
+        ticket: WalSyncPrefix,
+        publication: Identity,
+    ) -> MidgeResult<OverlappedSync> {
+        let candidate = self.sync_candidate(group, ticket, publication)?;
+        self.begin_overlap(candidate, ticket.last_sequence)
+    }
+
+    /// The ROOT that selects exactly the prefix `ticket` names.
+    fn sync_candidate(
+        &self,
+        group: &AppendedGroup,
+        ticket: WalSyncPrefix,
+        publication: Identity,
+    ) -> MidgeResult<Root> {
+        self.ready()?;
         let current = &self.selector.selected;
         let append = group.completion.prefix;
         let active = current
@@ -156,12 +195,6 @@ impl Journal {
         }
         let mut candidate = successor(current, publication)?;
         candidate.active = Some(group.prefix);
-        self.sync_selection(candidate, ticket.last_sequence)?;
-        let completed_at = Instant::now();
-        Ok(WalSyncCompletion {
-            prefix: ticket,
-            elapsed: completed_at.saturating_duration_since(started),
-            completed_at,
-        })
+        Ok(candidate)
     }
 }

@@ -11,6 +11,8 @@ use cntryl_midge_core::io::{scope_read_fs, Fs, ReadFs};
 
 pub struct CloudInspection {
     _pin: Arc<super::CloudSelection>,
+    // The installed view can be older than the root that inspection reads.
+    _history: Arc<super::retirement::Cut>,
     _private: Arc<()>,
     store: ControlStore,
     control: Control,
@@ -85,6 +87,7 @@ impl Writer {
         self.cache_worker(&deadline)?;
         Ok(CloudInspection {
             _pin: checkpoint.installed.clone(),
+            _history: self.retirement.pin(self.selected.generation, true)?,
             _private: self.inspections.clone(),
             store: self.store.clone(),
             control: self.current.clone(),

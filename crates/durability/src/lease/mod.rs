@@ -49,6 +49,7 @@ pub use scoped_leader_store::scoped_leader_store;
 pub use traits::LeaderRecord;
 pub use traits::{LeaderStore, LeaseGuard, PrimaryLease};
 pub use traits::{LeaseError, LeaseValidity};
+pub(crate) use writer_effect_groups::Admission;
 pub use writer_effect_groups::{
     ActiveWriterEffect, WriterEffectGroup, WriterEffectGroupContext, WriterEffectGroups,
     WriterEffectTicket,

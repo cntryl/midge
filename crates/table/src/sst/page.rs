@@ -14,11 +14,56 @@ pub struct PendingEntry {
     pub expiration: Option<u64>,
 }
 
+/// The distinct keys of one page, in order, in one reused allocation.
+#[derive(Default)]
+pub(crate) struct PageKeys {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl PageKeys {
+    /// Versions of one key are adjacent, so only the previous key can repeat.
+    fn push(&mut self, key: &[u8]) {
+        if self.last() != Some(key) {
+            self.bytes.extend_from_slice(key);
+            self.ends.push(self.bytes.len());
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(crate) fn last(&self) -> Option<&[u8]> {
+        let start = self
+            .ends
+            .len()
+            .checked_sub(2)
+            .map_or(0, |index| self.ends[index]);
+        self.ends.last().map(|end| &self.bytes[start..*end])
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |end| {
+            let key = &self.bytes[start..*end];
+            start = *end;
+            key
+        })
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+}
+
 /// The page being filled, and the ordering state carried across pages.
 #[derive(Default)]
 pub(crate) struct PageBuilder {
     current_block: Vec<u8>,
-    current_block_keys: Vec<Vec<u8>>,
+    current_block_keys: PageKeys,
+    current_block_rows: usize,
     previous_key: Vec<u8>,
     restart_offsets: Vec<u32>,
     last_key: Option<Vec<u8>>,
@@ -32,7 +77,7 @@ impl PageBuilder {
 
     pub(crate) fn append_row(
         &mut self,
-        entry: PendingEntry,
+        entry: &PendingEntry,
         block_size: usize,
         flush: impl FnOnce(&mut Self, bool) -> MidgeResult<()>,
     ) -> MidgeResult<()> {
@@ -54,15 +99,14 @@ impl PageBuilder {
 
         let target_block_size = Self::clamp_block_size(block_size);
         let restart = self
-            .current_block_keys
-            .len()
+            .current_block_rows
             .is_multiple_of(crate::sst::data_block::RESTART_INTERVAL);
         let mut continued =
             restart && !self.current_block.is_empty() && self.previous_key == entry.key;
         if restart {
             self.previous_key.clear();
         }
-        let mut prepared = Self::prepare_pending_entry(&self.previous_key, &entry)?;
+        let mut prepared = Self::prepare_pending_entry(&self.previous_key, entry)?;
         if !self.current_block.is_empty()
             && self
                 .current_block
@@ -76,12 +120,11 @@ impl PageBuilder {
             flush(self, duplicate)?;
             self.previous_key.clear();
             continued = false;
-            prepared = Self::prepare_pending_entry(&self.previous_key, &entry)?;
+            prepared = Self::prepare_pending_entry(&self.previous_key, entry)?;
         }
 
         if self
-            .current_block_keys
-            .len()
+            .current_block_rows
             .is_multiple_of(crate::sst::data_block::RESTART_INTERVAL)
         {
             let offset = u32::try_from(self.current_block.len()).map_err(|_| {
@@ -105,16 +148,20 @@ impl PageBuilder {
             self.current_block.reserve_exact(prepared.encoded_len() + 8);
         }
         prepared.append_to(&mut self.current_block);
-        self.current_block_keys.push(entry.key.clone());
+        self.current_block_keys.push(&entry.key);
+        self.current_block_rows += 1;
         self.previous_key.clone_from(&entry.key);
         self.last_sequence = entry.sequence;
-        self.last_key = Some(entry.key);
+        match &mut self.last_key {
+            Some(last_key) => last_key.clone_from(&entry.key),
+            None => self.last_key = Some(entry.key.clone()),
+        }
         Ok(())
     }
 
     pub(crate) fn drain_page(
         &mut self,
-        emit: impl FnOnce(&[u8], &[Vec<u8>], u64) -> MidgeResult<()>,
+        emit: impl FnOnce(&[u8], &PageKeys, u64) -> MidgeResult<()>,
     ) -> MidgeResult<()> {
         if self.current_block.is_empty() {
             return Ok(());
@@ -129,6 +176,7 @@ impl PageBuilder {
             self.last_sequence,
         )?;
         self.current_block_keys.clear();
+        self.current_block_rows = 0;
         self.current_block.clear();
         self.restart_offsets.clear();
         Ok(())

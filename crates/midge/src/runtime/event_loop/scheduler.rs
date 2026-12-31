@@ -134,6 +134,7 @@ impl EventLoop {
             // batched WAL sync deadline still applies.
             return [
                 self.batched_sync_deadline_timeout(),
+                self.buffered_sync_timeout(),
                 authority_poll,
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
@@ -144,6 +145,7 @@ impl EventLoop {
 
         [
             self.batched_sync_deadline_timeout(),
+            self.buffered_sync_timeout(),
             self.retry_deadlines().min(),
             authority_poll,
             CompactionCoordinator::manual_compaction_wait_timeout(self),
@@ -436,6 +438,7 @@ impl EventLoop {
         let validation = validation_rx.as_ref().map(|rx| select.recv(rx));
         let wal = self.pipeline.wal_commits.register_receipt(&mut select);
         self.register_selected_receipt(&mut select);
+        self.register_buffered_sync(&mut select);
         self.pipeline
             .memtable_apply
             .register_completion(&mut select);

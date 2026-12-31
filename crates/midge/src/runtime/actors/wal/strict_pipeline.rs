@@ -63,7 +63,7 @@ impl WalActor {
     pub(crate) fn begin_strict_group_submission(
         &mut self,
         state: &mut RuntimeState,
-        prepared: &[PreparedTransactionAppend],
+        prepared: &mut [PreparedTransactionAppend],
         ticket: &WalSyncTicket,
     ) -> MidgeResult<PendingStrictIo> {
         if prepared.is_empty()

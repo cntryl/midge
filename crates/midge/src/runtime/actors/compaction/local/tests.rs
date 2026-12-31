@@ -123,7 +123,7 @@ fn should_refuse_a_stale_replacement_when_another_compaction_retires_the_inputs(
     let stale = candidate(&catalog, &budget)?;
     let first = candidate(&catalog, &budget)?;
     let winner = first.outputs[0].clone();
-    let Some(SelectedReceipt::Local(selected)) = first.run().selected else {
+    let Some(SelectedReceipt::Local(selected, _)) = first.run().selected else {
         panic!("missing local compaction receipt");
     };
     assert_eq!(selected.root().epoch, stale.installed.root().epoch);
@@ -232,7 +232,7 @@ fn should_keep_wal_progress_when_the_catalog_is_unchanged_during_compaction() ->
     // Assert
     completion.result?;
     assert_eq!(writer.selected_prefix(), Some(rotated));
-    let Some(SelectedReceipt::Local(selected)) = completion.selected else {
+    let Some(SelectedReceipt::Local(selected, _)) = completion.selected else {
         panic!("missing local compaction receipt");
     };
     assert_eq!(selected.catalog().family_frontier(0)?, 3);

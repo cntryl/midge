@@ -3,17 +3,19 @@
 use super::{segment_path, Journal, LeaderStore, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT};
 use crate::selection::{history, local, Identity, Prefix};
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
-use cntryl_midge_core::io::stream::FileReader;
+use crossbeam::channel::{Receiver, RecvError};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 mod metadata;
 mod tables;
+mod verify;
 pub(super) use tables::{Tables, Views};
+pub(super) use verify::{next_request, Verification};
 
-/// The caller holds the writer epoch lock and has re-read the exact ROOT.
-/// A selected prefix may have a longer, unselected suffix. Require the
-/// entire physical file to match before removing it.
-pub(super) fn remove_exact(selector: &Selector, prefix: Prefix) -> bool {
+/// The caller holds the writer epoch lock, has re-read the exact ROOT and has
+/// seen that the file held exactly the selected bytes.
+pub(super) fn unlink_verified(selector: &Selector, prefix: Prefix) -> bool {
     let current = &selector.selected;
     if selector.fenced
         || prefix.segment > current.retired
@@ -25,17 +27,9 @@ pub(super) fn remove_exact(selector: &Selector, prefix: Prefix) -> bool {
     }
     let fs = selector.fs.as_ref();
     let path = segment_path(prefix.segment);
-    let Ok(file) = local::required_file(fs, &path) else {
-        return false;
-    };
-    if !file.len().is_ok_and(|length| length == prefix.end) {
-        return false;
-    }
-    let Ok(reader) = FileReader::new(file) else {
-        return false;
-    };
-    // Prefix verification streams through a fixed 8 KiB scratch buffer.
-    if prefix.verify(reader).is_err() {
+    if !local::required_file(fs, &path)
+        .is_ok_and(|file| file.len().is_ok_and(|length| length == prefix.end))
+    {
         return false;
     }
     if current.remote_ancestor.is_some() {
@@ -43,6 +37,9 @@ pub(super) fn remove_exact(selector: &Selector, prefix: Prefix) -> bool {
     }
     fs.remove_file(&path).is_ok()
 }
+
+/// How soon to look again at files that a reader still pins.
+const RETRY: Duration = Duration::from_millis(100);
 
 struct Pending {
     prefix: Prefix,
@@ -54,6 +51,7 @@ pub(super) struct Retirement {
     first_owned: u64,
     readers: Vec<Weak<Root>>,
     pending: Vec<Pending>,
+    checking: Option<Verification>,
     tables: Tables,
     metadata: metadata::Metadata,
     inherited: Option<tables::Inherited>,
@@ -66,6 +64,7 @@ impl Retirement {
             first_owned,
             readers: Vec::new(),
             pending: Vec::new(),
+            checking: None,
             tables: Tables::default(),
             metadata: metadata::Metadata::new(journal),
             inherited: tables::Inherited::capture(journal),
@@ -116,33 +115,65 @@ impl Retirement {
         !self.pending.is_empty() || !self.tables.is_empty() || !self.metadata.is_empty()
     }
 
+    /// Sleep until a request arrives or there may be more to reclaim.
+    pub(super) fn next_request<T>(
+        &mut self,
+        requests: &Receiver<T>,
+    ) -> Result<Option<T>, RecvError> {
+        next_request(requests, self.checking.as_mut(), RETRY)
+    }
+
+    fn pinned(&self, segment: u64) -> bool {
+        self.readers.iter().filter_map(Weak::upgrade).any(|root| {
+            root.retired < segment && root.active.is_some_and(|active| segment <= active.segment)
+        })
+    }
+
+    fn removable(&self, segment: u64) -> bool {
+        !self.pinned(segment)
+            && self
+                .pending
+                .iter()
+                .any(|entry| entry.prefix.segment == segment)
+    }
+
+    fn oldest_reader(&self) -> u64 {
+        self.readers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|root| root.generation)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Remove what is ready without waiting, and hand the next retired segment
+    /// to the helper.
     pub(super) fn reclaim(&mut self, journal: &Journal) {
         let selector = &journal.selector;
         if !self.pending() || selector.fenced {
             return;
         }
         self.readers.retain(|pin| pin.strong_count() != 0);
-        let pinned = |entry: &Pending| {
-            self.readers.iter().filter_map(Weak::upgrade).any(|root| {
-                root.retired < entry.prefix.segment
-                    && root
-                        .active
-                        .is_some_and(|active| entry.prefix.segment <= active.segment)
-            })
-        };
-        let oldest = self
-            .readers
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|root| root.generation)
-            .min()
-            .unwrap_or(u64::MAX);
-        if self.pending.iter().all(pinned)
-            && !self.tables.ready(oldest)
-            && !self.metadata.ready(oldest)
-        {
-            return;
+        let oldest = self.oldest_reader();
+        let finished = self.checking.as_mut().and_then(Verification::outcome);
+        if finished.is_some() || self.tables.ready(oldest) || self.metadata.ready(oldest) {
+            self.remove_ready(journal, oldest, finished);
         }
+        // A refused removal keeps its finished check for the next attempt.
+        if finished.is_some_and(|(prefix, _)| !self.removable(prefix.segment)) {
+            self.checking = None;
+        }
+        if self.checking.is_none() {
+            self.checking = self
+                .pending
+                .iter()
+                .find(|entry| !self.pinned(entry.prefix.segment))
+                .and_then(|entry| Verification::start(selector.fs.clone(), entry.prefix));
+        }
+    }
+
+    fn remove_ready(&mut self, journal: &Journal, oldest: u64, finished: Option<(Prefix, bool)>) {
+        let selector = &journal.selector;
         let current = &selector.selected;
         let fs = selector.fs.as_ref();
         let _ = selector.lease.with_writer_epoch(
@@ -157,15 +188,42 @@ impl Retirement {
                 }
                 self.tables.reclaim(journal, oldest, &self.views);
                 self.metadata.reclaim(selector, oldest);
-                self.pending.retain(|entry| {
-                    if pinned(entry) {
-                        return true;
+                // A reader can have pinned the segment during the check.
+                if let Some((prefix, exact)) = finished.filter(|(p, _)| !self.pinned(p.segment)) {
+                    if exact {
+                        let _ = unlink_verified(selector, prefix);
                     }
-                    let _ = remove_exact(selector, entry.prefix);
-                    false
-                });
+                    self.pending
+                        .retain(|entry| entry.prefix.segment != prefix.segment);
+                }
             },
         );
         self.pending.shrink_to_fit();
+    }
+
+    /// A closing writer waits for its own removals: no successor owns them.
+    pub(super) fn finish(&mut self, journal: &Journal) {
+        if journal.selector.fenced {
+            return;
+        }
+        let checked = self.checking.take().map(|check| {
+            let prefix = check.prefix;
+            (prefix, check.finish())
+        });
+        self.readers.retain(|pin| pin.strong_count() != 0);
+        let fs = journal.selector.fs.as_ref();
+        if let Some((prefix, exact)) = checked {
+            self.remove_ready(journal, self.oldest_reader(), Some((prefix, exact)));
+        }
+        let unpinned: Vec<Prefix> = self
+            .pending
+            .iter()
+            .map(|entry| entry.prefix)
+            .filter(|prefix| !self.pinned(prefix.segment))
+            .collect();
+        for prefix in unpinned {
+            let exact = verify::holds_exactly(fs, prefix);
+            self.remove_ready(journal, self.oldest_reader(), Some((prefix, exact)));
+        }
     }
 }

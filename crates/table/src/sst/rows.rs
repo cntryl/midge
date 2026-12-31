@@ -3,6 +3,7 @@
 
 use crate::sst::data_block::DataBlockLayout;
 use crate::sst::encoding;
+use crate::sst::key_buffer::KeyBuffer;
 use crate::sst::read_memory::ReadMemory;
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
@@ -148,8 +149,7 @@ pub(crate) fn visit_point_page(
 #[derive(Default)]
 struct BlockEntryDecoder {
     offset: usize,
-    previous_key: Vec<u8>,
-    key_reservation: Option<ResourceReservation>,
+    previous_key: KeyBuffer,
     data_end: Option<usize>,
     restart_count: usize,
     next_restart: usize,
@@ -284,7 +284,8 @@ impl BlockEntryDecoder {
         if let Some(continued) = restart {
             if entry.shared_len != 0
                 || (!self.skip_initial_continuation
-                    && continued != (self.offset > 0 && self.previous_key == entry.key_delta))
+                    && continued
+                        != (self.offset > 0 && self.previous_key.as_slice() == entry.key_delta))
             {
                 return Err(MidgeError::Corruption(
                     "invalid independent SST restart key".into(),
@@ -297,30 +298,25 @@ impl BlockEntryDecoder {
                 "SST entry crosses a restart offset".into(),
             ));
         }
-        let shared_len = shared_prefix_len(usize::from(entry.shared_len), self.previous_key.len())?;
-        let key_len = shared_len
+        let previous_len = self.previous_key.as_slice().len();
+        let shared_len = shared_prefix_len(usize::from(entry.shared_len), previous_len)?;
+        shared_len
             .checked_add(entry.key_delta.len())
             .ok_or_else(|| {
                 MidgeError::Corruption("SST reconstructed key length overflow".into())
             })?;
-        if let Some(budget) = budget.filter(|_| key_len > self.previous_key.capacity()) {
-            let reservation = budget.reserve(key_len, resource)?;
-            let mut key = Vec::with_capacity(key_len);
-            key.extend_from_slice(&self.previous_key[..shared_len]);
-            key.extend_from_slice(entry.key_delta);
-            self.previous_key = key;
-            self.key_reservation = Some(reservation);
-        } else {
-            self.previous_key.truncate(shared_len);
-            self.previous_key.extend_from_slice(entry.key_delta);
-        }
+        self.previous_key
+            .replace_tail(shared_len, entry.key_delta, |len| match budget {
+                Some(budget) => Ok((len, Some(budget.reserve(len, resource)?))),
+                None => Ok((len.next_power_of_two(), None)),
+            })?;
         self.offset = next_offset;
         self.entries_in_interval += 1;
         Ok(Some(entry))
     }
 
     fn key(&self) -> &[u8] {
-        &self.previous_key
+        self.previous_key.as_slice()
     }
 }
 

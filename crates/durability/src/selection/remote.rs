@@ -256,6 +256,8 @@ pub struct Writer {
     catalog: Arc<Catalog>,
     retirement: retirement::Retirement,
     owned_catalog: Option<[ObjectMetadata; 2]>,
+    /// The selected history head, kept so that an append need not reread it.
+    history_head: Option<history::Head>,
     recovered_intents: usize,
     tip: Option<Link>,
     sequence_floor: u64,
@@ -832,10 +834,13 @@ impl ControlStore {
             creating && pause(deadline, failures)
         })?;
         let takeover = current.epoch != snapshot.root.epoch;
+        let mut catalog = snapshot.catalog;
+        catalog.adopt_tables(&self.stores.sst);
         let writer = Writer {
             store: self.clone(),
             retirement: retirement::Retirement::new(&self.edit_memory),
             owned_catalog: None,
+            history_head: None,
             recovered_intents: 0,
             current,
             version,
@@ -857,7 +862,7 @@ impl ControlStore {
                 0
             },
             selected: snapshot.root,
-            catalog: Arc::new(snapshot.catalog),
+            catalog: Arc::new(catalog),
             valid_until,
             fenced: false,
         };

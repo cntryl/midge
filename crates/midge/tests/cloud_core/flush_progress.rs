@@ -153,3 +153,45 @@ fn should_acknowledge_a_later_strict_commit_while_cloud_flush_verifies_hot_key_v
     assert_eq!(read.get(b"later")?.as_deref(), Some(b"sealed".as_slice()));
     Ok(())
 }
+
+/// Build and upload may use almost all of the storage budget. Proving and
+/// publishing the uploaded output must not inherit what is left of it.
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_publish_a_cloud_flush_when_staging_leaves_no_budget_for_coverage() -> MidgeResult<()> {
+    use cntryl_midge_core::failpoints::test_failpoint_guard;
+    // Open, commit and publication do real local fsyncs, so only the
+    // injected delay may be able to use up a budget.
+    const BUDGET: Duration = Duration::from_secs(10);
+
+    // Arrange
+    let _guard = test_failpoint_guard();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir()?;
+    let mut engine = Engine::open(
+        options(cache.path(), &store, &clock, 32 * MIB)
+            .storage_io_timeout(BUDGET)
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").expect("default family");
+    let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
+    tx.commit(WriteOptions::cloud_strict())?;
+    // Outlasts the budget that staging started with.
+    let delay = format!(
+        "sleep({})",
+        (BUDGET + Duration::from_millis(500)).as_millis()
+    );
+    let failpoint = fail::FailGuard::new("midge::flush_worker::after_cloud_sst_upload", &delay)
+        .expect("configure upload delay");
+
+    // Act
+    let flushed = engine.flush_cf(&family);
+    drop(failpoint);
+
+    // Assert
+    flushed?;
+    assert!(!super::selected_sst_names(&engine).is_empty());
+    engine.shutdown(Duration::from_secs(30))
+}

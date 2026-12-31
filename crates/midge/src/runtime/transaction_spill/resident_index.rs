@@ -25,11 +25,6 @@ pub(super) struct ResidentIndex {
 }
 
 impl ResidentIndex {
-    pub(super) fn clear(&mut self) {
-        self.points.clear();
-        self.ranges.clear();
-    }
-
     /// Records an operation whose ordinal is newer than every recorded one.
     pub(super) fn record(&mut self, ordinal_op: &OrdinalOp) {
         match &ordinal_op.op {

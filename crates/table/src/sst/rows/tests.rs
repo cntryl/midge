@@ -26,7 +26,7 @@ fn pages(page_bytes: usize, rows: impl IntoIterator<Item = PendingEntry>) -> Vec
     let mut pages = Vec::new();
     for row in rows {
         builder
-            .append_row(row, page_bytes, |builder, _| {
+            .append_row(&row, page_bytes, |builder, _| {
                 builder.drain_page(|data, _, _| {
                     pages.push(Bytes::copy_from_slice(data));
                     Ok(())

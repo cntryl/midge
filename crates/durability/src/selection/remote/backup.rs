@@ -26,6 +26,8 @@ pub struct BackupCapture {
 /// and never looks up the current control record again.
 pub struct CloudBackupCut {
     _pin: Arc<super::CloudSelection>,
+    // The installed view can be older than the root that the copy reads.
+    _history: Arc<super::retirement::Cut>,
     source: ControlStore,
     namespace: Identity,
     selected: Selected,
@@ -74,6 +76,7 @@ impl Writer {
         self.cache_worker(deadline)?;
         Ok(CloudBackupCut {
             _pin: request.checkpoint.installed.clone(),
+            _history: self.retirement.pin(self.selected.generation, true)?,
             source: self.store.clone(),
             namespace: self.current.namespace,
             selected,

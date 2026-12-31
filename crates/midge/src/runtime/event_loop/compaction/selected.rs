@@ -181,7 +181,7 @@ impl CompactionCoordinator {
             receipt.ok_or_else(|| MidgeError::Fenced("missing compaction receipt".into()))?;
         let token = &pending.token;
         let (epoch, catalog) = match &selected {
-            SelectedReceipt::Local(cut) => (cut.root().epoch, cut.catalog()),
+            SelectedReceipt::Local(cut, _) => (cut.root().epoch, cut.catalog()),
             SelectedReceipt::Cloud(view) if view.family() == token.cf_id => {
                 (view.selected().root().epoch, view.selected().catalog())
             }
@@ -195,7 +195,7 @@ impl CompactionCoordinator {
                 !catalog.tables().any(|(level, table)| {
                     level == token.target_level
                         && output.local.as_ref().is_some_and(|proof| match &selected {
-                            SelectedReceipt::Local(_) => proof == table,
+                            SelectedReceipt::Local(..) => proof == table,
                             SelectedReceipt::Cloud(_) => proof.same_content(table),
                         })
                 })
@@ -204,9 +204,11 @@ impl CompactionCoordinator {
             return Err(MidgeError::Fenced("unexpected compaction receipt".into()));
         }
         match selected {
-            SelectedReceipt::Local(cut) => {
+            SelectedReceipt::Local(cut, pins) => {
                 let budget = event_loop.state.local_view_budget()?;
-                event_loop.state.install_local_views(cut, &budget)
+                event_loop
+                    .state
+                    .install_local_publication(cut, &budget, &pins)
             }
             SelectedReceipt::Cloud(view) => event_loop.state.install_cloud_view(view),
         }
