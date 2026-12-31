@@ -5,7 +5,7 @@ use super::{
     MAX_RECENT_DELETE_RANGES,
 };
 use crate::runtime::{
-    read_snapshot::{OutputPins, PreparedCloudView, SelectedTables},
+    read_snapshot::{KnownTables, OutputPins, PreparedCloudView, SelectedTables},
     sst_read_view::SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -226,8 +226,10 @@ impl RuntimeState {
                     0,
                     budget,
                     state.memory.as_ref(),
-                    state.installed_local_view(family),
-                    outputs,
+                    &KnownTables {
+                        previous: state.installed_local_view(family),
+                        outputs,
+                    },
                 )?;
                 selection.protect_view(&view.pinned_sst_names())?;
                 Ok(view)

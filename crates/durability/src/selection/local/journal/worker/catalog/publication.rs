@@ -31,6 +31,14 @@ pub enum CatalogEdit {
     RetireCovered,
 }
 
+/// What the submitting thread and earlier publications already established.
+#[derive(Clone, Copy)]
+pub(super) struct Proofs<'a> {
+    pub flush: Option<&'a CheckedFlush>,
+    pub retirement: Option<&'a PendingFlushRetirement>,
+    pub outputs: &'a [DurableTable],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogOutcome {
     Created(u32),
@@ -111,12 +119,15 @@ impl CatalogEdit {
         journal: &mut Journal,
         id: Identity,
         deadline: OperationDeadline,
-        flush: Option<&CheckedFlush>,
-        retirement: Option<&PendingFlushRetirement>,
-        proven: &[DurableTable],
+        proofs: Proofs<'_>,
         operation: Option<&crate::metadata::accounting::Operation>,
     ) -> MidgeResult<CatalogOutcome> {
         remaining(deadline)?;
+        let Proofs {
+            flush,
+            retirement,
+            outputs: proven,
+        } = proofs;
         match self {
             Self::CreateFamily(name) => {
                 return journal

@@ -126,6 +126,14 @@ fn check_read_authority(installed: &CloudSelection, selected: &CloudSelection) -
 /// New outputs already hashed through the handle that will serve them.
 pub(crate) type OutputPins = [DurableTable];
 
+/// Tables that need not be read again: those an installed view holds from its
+/// own catalog, and those their publisher already hashed.
+#[derive(Default)]
+pub(crate) struct KnownTables<'a> {
+    pub previous: Option<(&'a SstReadView, &'a Catalog)>,
+    pub outputs: &'a OutputPins,
+}
+
 pub(crate) struct SelectedTables {
     readers: Arc<cache::Readers>,
     pub(super) memory: ReadMemory,
@@ -256,9 +264,7 @@ impl SelectedTables {
     }
     /// The caller has verified that the catalog belongs to the pinned root.
     /// Building this shared view performs all potentially failing table opens.
-    /// Tables that `previous` holds from its own catalog, or that the publisher
-    /// already hashed into `outputs`, are not read again.
-    #[allow(clippy::too_many_arguments)]
+    /// `known` tables are not read again.
     pub(crate) fn open(
         fs: &dyn Fs,
         catalog: &Catalog,
@@ -266,10 +272,11 @@ impl SelectedTables {
         replayed_through: u64,
         budget: &ResourceBudget,
         pools: Option<&crate::runtime::memory::EngineMemory>,
-        previous: Option<(&SstReadView, &Catalog)>,
-        outputs: &OutputPins,
+        known: &KnownTables<'_>,
     ) -> MidgeResult<Arc<SstReadView>> {
-        let pinned = previous.and_then(|(view, old)| Pinned::new(view, old));
+        let pinned = known
+            .previous
+            .and_then(|(view, old)| Pinned::new(view, old));
         Self::open_pinned(
             catalog,
             family,
@@ -277,7 +284,7 @@ impl SelectedTables {
             budget,
             pools,
             pinned.as_ref(),
-            |table, memory| match outputs.iter().find(|proof| proof.table() == table) {
+            |table, memory| match known.outputs.iter().find(|proof| proof.table() == table) {
                 Some(proof) => Ok(proof.pin().clone()),
                 None => table.pin_local(fs, memory),
             },
@@ -486,8 +493,7 @@ impl ReadSnapshot {
             recovered.through,
             budget,
             None,
-            None,
-            &[],
+            &KnownTables::default(),
         )?;
         Ok(Self::from_recovered_view(
             recovered,
