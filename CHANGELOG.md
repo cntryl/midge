@@ -9,6 +9,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Fixed
+
+- Cloud WAL seals can complete while a flush verifies its frozen rows (#1549).
+- Whole-object cloud uploads use bounded SST partitions so a large memtable
+  can flush within the upload budget (#1546).
+
 ## [0.12.1]
 
 ### Added

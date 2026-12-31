@@ -38,6 +38,9 @@ mod metadata_outage;
 #[path = "cloud_core/remote_block_cache.rs"]
 mod remote_block_cache;
 
+#[path = "cloud_core/flush_progress.rs"]
+mod flush_progress;
+
 use common::selected_cloud_root;
 
 fn private_cache_root(directory: &std::path::Path) -> cntryl_midge_durability::selection::Root {

@@ -8,6 +8,40 @@ use cntryl_midge_core::types::KeyState;
 use local::{CatalogEdit, CatalogOutcome, TableFactory};
 use std::time::Duration;
 
+#[test]
+fn should_check_each_hot_key_version_once_when_verifying_local_flush_coverage() {
+    use crate::selection::table::POINT_WORK;
+
+    // Arrange
+    let check = |versions| {
+        let device = CrashDevice::new();
+        let memory = ResourceBudget::new(4 * 1024 * 1024);
+        let mut journal = journal(&device);
+        journal.reserve([19; 16], versions + 2, 0).unwrap();
+        journal
+            .append(
+                super::batch(1, versions),
+                (2..versions + 2).map(|seq| Ok([super::row(seq)])),
+            )
+            .unwrap();
+        journal.sync_group([21; 16]).unwrap();
+        let source = local::recover_memtables(&device.fs(), DATABASE, &memory).unwrap();
+        let factory = TableFactory::new(&journal, 0, 4096, CompressionPolicy::None).unwrap();
+        let proof = factory
+            .flush(&source.memtables[&0], versions + 2, &memory)
+            .unwrap();
+        POINT_WORK.set(0);
+        journal.prepare_flush([20; 16], proof).unwrap();
+        POINT_WORK.get()
+    };
+
+    // Act
+    let (short, long) = (check(512), check(1024));
+
+    // Assert: one indexed row and one exact lookup for each version.
+    assert_eq!((short, long), (1024, 2048));
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_allow_wal_progress_when_flush_coverage_is_paused() {

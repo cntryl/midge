@@ -122,6 +122,193 @@ fn should_admit_a_flush_when_later_writes_keep_the_private_wal_busy() -> MidgeRe
 }
 
 #[test]
+fn should_require_complete_wal_coverage_when_flushing_partitions() -> MidgeResult<()> {
+    use cntryl_midge_core::types::KeyState;
+
+    // Arrange. One immutable contains enough bytes to roll several SSTs.
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let handle = owner.flush_handle();
+    append_one(worker.as_ref(), 11);
+    worker.sync_with_timeout(DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let source = |omit| -> MidgeResult<_> {
+        let table = Arc::new(SkipListMemtable::new());
+        for seq in [2_u64, 5, 8, 12] {
+            if Some(seq) != omit {
+                let value = if matches!(seq, 2 | 12) {
+                    Vec::new()
+                } else {
+                    vec![0x65; 48 * 1024]
+                };
+                table.put_with_seq(b"key".to_vec(), value, seq, None)?;
+            }
+        }
+        Ok(table)
+    };
+    let publish = |omit, through| {
+        handle.publish(
+            CloudFlush {
+                installed: installed.clone(),
+                fs: fs.clone(),
+                family: 0,
+                through,
+                memtable: source(omit)?,
+                page_bytes: 4096,
+                compression: CompressionPolicy::None,
+            },
+            &memory,
+            &deadline,
+        )
+    };
+
+    // Act
+    let missing_shared = publish(Some(2), 13);
+    let missing_private = publish(Some(12), 13);
+    let split = publish(None, 12);
+    let private = publish(None, 13);
+    let unchanged = store.read(&deadline)?;
+    owner
+        .seal(None)?
+        .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+        .unwrap()?
+        .publication
+        .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+        .unwrap()?;
+    let (selected, _) = publish(None, 13)?;
+
+    // Assert
+    for omitted in [missing_shared, missing_private] {
+        assert!(matches!(omitted, Err(MidgeError::Corruption(message))
+            if message.contains("omits a selected WAL row")));
+    }
+    assert!(matches!(split, Err(MidgeError::Corruption(message))
+        if message.contains("splits selected transaction")));
+    assert!(matches!(private, Err(MidgeError::Busy(_))));
+    assert_eq!(unchanged, *installed.root());
+    assert_eq!(selected.catalog().family_frontier(0)?, 13);
+    let versions = selected
+        .catalog()
+        .tables()
+        .map(|(_, table)| {
+            let pin = selected.pin(table.id(), fs.clone(), &deadline)?;
+            Ok(pin
+                .reader(memory.clone().into())?
+                .raw_state_at(b"key", 8)?
+                .0)
+        })
+        .collect::<MidgeResult<Vec<_>>>()?;
+    assert!(versions.len() >= 2);
+    assert!(versions
+        .iter()
+        .any(|state| matches!(state, KeyState::Value(value, 8, None, _)
+        if value.as_ref() == vec![0x65; 48 * 1024])));
+    let mut replayed = Vec::new();
+    store.replay(&deadline, |_, row| {
+        replayed.push(row.seq);
+        Ok(())
+    })?;
+    assert!(
+        replayed.is_empty(),
+        "covered rows still replay: {replayed:?}"
+    );
+    drop(worker);
+    owner.release(&deadline)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_finish_a_flush_beyond_the_shared_tip_when_a_later_seal_advances_the_cache(
+) -> MidgeResult<()> {
+    use cntryl_midge_core::failpoints::{test_failpoint_guard, worker_gate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CHECK: &str = "midge::selection::before_cloud_flush_wal_check";
+    const WATCHDOG: Duration = Duration::from_secs(5);
+
+    // Arrange
+    let _guard = test_failpoint_guard();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let memory = ResourceBudget::new(1024 * 1024);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let flush = owner.flush_handle();
+    let source = Arc::new(SkipListMemtable::new());
+    source.put_with_seq(b"key".to_vec(), Vec::new(), 2, None)?;
+    source.put_with_seq(b"unlogged".to_vec(), b"value".to_vec(), 6, None)?;
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: 6,
+        memtable: source,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let (entered, checking) = crossbeam::channel::bounded(1);
+    let (release, resume) = crossbeam::channel::bounded(1);
+    let pause = AtomicBool::new(true);
+    fail::cfg_callback(CHECK, move || {
+        if pause.swap(false, Ordering::Relaxed) {
+            entered.send(()).unwrap();
+            resume.recv_timeout(WATCHDOG).unwrap();
+        }
+    })
+    .unwrap();
+
+    // Act
+    let gate = worker_gate();
+    let (flushed, sealed) = std::thread::scope(|scope| {
+        let flush = scope.spawn(|| gate.run(|| flush.publish(task, &memory, &deadline)));
+        checking.recv_timeout(WATCHDOG).unwrap();
+        let sealed = (|| {
+            append_one(worker.as_ref(), 7);
+            owner
+                .seal(None)?
+                .recv_timeout(WATCHDOG)
+                .unwrap()?
+                .publication
+                .recv_timeout(WATCHDOG)
+                .unwrap()
+        })();
+        release.send(()).unwrap();
+        (flush.join().unwrap(), sealed)
+    });
+    fail::remove(CHECK);
+
+    // Assert
+    sealed?;
+    let (selected, _) = flushed?;
+    assert_eq!(selected.catalog().family_frontier(0)?, 6);
+    let mut replay = Vec::new();
+    store.replay(&deadline, |_, row| {
+        replay.push(row.seq);
+        Ok(())
+    })?;
+    assert_eq!(replay, [8]);
+    drop(worker);
+    owner.release(&deadline)
+}
+
+#[test]
 fn should_refuse_a_cloud_flush_before_upload_when_the_sst_namespace_changes() -> MidgeResult<()> {
     use crate::selection::remote::{ControlStore, RemoteStores};
     use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};

@@ -154,7 +154,7 @@ impl<'a> TableFactory<'a> {
         self
     }
 
-    fn identity(&self, path: &Path) -> MidgeResult<TableId> {
+    pub(in crate::selection) fn identity(&self, path: &Path) -> MidgeResult<TableId> {
         let name = path
             .to_str()
             .ok_or_else(|| invalid("invalid V12 filename"))?;

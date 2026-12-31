@@ -1,5 +1,6 @@
 //! Flushes and compactions share one admission path and one ordered
 //! prepare/commit protocol. Only the live writer can select staged outputs.
+use super::super::WalRetirement;
 use super::{
     bounded, stopped, thread, Arc, CacheOwner, CloudSelection, Command, Duration, Fs, Identity,
     Instant, Mailbox, MidgeError, MidgeResult, OperationDeadline, Sender, TrySendError, Weak,
@@ -84,6 +85,17 @@ impl TableHandle {
         deadline: &OperationDeadline,
         command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
     ) -> MidgeResult<T> {
+        self.request(deadline, command, || {
+            MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
+        })
+    }
+
+    pub(super) fn request<T>(
+        &self,
+        deadline: &OperationDeadline,
+        command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
+        unavailable: impl FnOnce() -> MidgeError,
+    ) -> MidgeResult<T> {
         if deadline.is_expired() {
             return Err(MidgeError::Timeout("cloud table staging expired".into()));
         }
@@ -106,9 +118,9 @@ impl TableHandle {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        receipt.recv_timeout(deadline.remaining()).map_err(|_| {
-            MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
-        })?
+        receipt
+            .recv_timeout(deadline.remaining())
+            .map_err(|_| unavailable())?
     }
 }
 
@@ -131,6 +143,7 @@ impl Writer {
         &mut self,
         installed: &CloudSelection,
         deadline: &OperationDeadline,
+        checked: Option<&super::super::history::CheckedWal>,
         prepare: impl FnOnce(&mut Self, Identity) -> MidgeResult<()>,
         verify: impl FnOnce(&CloudSelection) -> MidgeResult<()>,
     ) -> MidgeResult<Arc<CloudSelection>> {
@@ -152,7 +165,7 @@ impl Writer {
             );
         }
         let remove_only = self.catalog.remove_only(intent);
-        let publication = self.settle_table_edit(intent, flush, deadline)?;
+        let publication = self.settle_table_edit(intent, checked, deadline)?;
         if remove_only {
             cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_committed");
         }
@@ -164,14 +177,15 @@ impl Writer {
     fn settle_table_edit(
         &mut self,
         intent: Identity,
-        flush: bool,
+        checked: Option<&super::super::history::CheckedWal>,
         deadline: &OperationDeadline,
     ) -> MidgeResult<Identity> {
         let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
         let mut failures = 0_u32;
         loop {
             let publication = *uuid::Uuid::new_v4().as_bytes();
-            let result = self.publish_catalog(publication, deadline, flush, |catalog| {
+            let retirement = checked.map_or(WalRetirement::Keep, WalRetirement::Checked);
+            let result = self.publish_catalog(publication, deadline, retirement, |catalog| {
                 catalog.settle(intent)
             });
             let Err(error) = result else {

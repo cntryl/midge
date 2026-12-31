@@ -49,6 +49,16 @@ impl FlushCoordinator {
         }
 
         let frontier = event_loop.state.sequence;
+        if let Some(error) = event_loop.state.get_cf(cf_id).and_then(|family| {
+            family
+                .immutable_flushes
+                .iter()
+                .filter(|flush| flush.sequence <= frontier)
+                .find_map(|flush| flush.permanent_error.as_ref().map(|error| error.replay()))
+        }) {
+            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
+            return HandleOutcome::Continue;
+        }
         if let Err(error) = event_loop.freeze_active_memtable(cf_id) {
             event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
             return HandleOutcome::Continue;

@@ -90,34 +90,28 @@ impl CloudFlushTask {
             .publish_observed(self.flush, budget, deadline, on_staged)?;
         // The remote edit is durable. A failed open must keep the source
         // frozen and force reconciliation, never a second publication.
-        check_flush_delta(
-            &installed,
-            &selected,
-            table,
-            self.identity,
-            self.handle.output_count(),
-        )
-        .and_then(|output_bytes| {
-            let view = PreparedCloudView::open(
-                installed,
-                selected,
-                table.family,
-                &self.previous,
-                &fs,
-                &self.memory,
-                deadline,
-            )?;
-            Ok(CloudFlushReceipt {
-                table,
-                view,
-                output_bytes,
+        check_flush_delta(&installed, &selected, table, self.identity)
+            .and_then(|output_bytes| {
+                let view = PreparedCloudView::open(
+                    installed,
+                    selected,
+                    table.family,
+                    &self.previous,
+                    &fs,
+                    &self.memory,
+                    deadline,
+                )?;
+                Ok(CloudFlushReceipt {
+                    table,
+                    view,
+                    output_bytes,
+                })
             })
-        })
-        .map_err(|error| {
-            MidgeError::OutcomeUnknown(format!(
-                "published cloud flush cannot be installed ({error})"
-            ))
-        })
+            .map_err(|error| {
+                MidgeError::OutcomeUnknown(format!(
+                    "published cloud flush cannot be installed ({error})"
+                ))
+            })
     }
 }
 
@@ -128,20 +122,17 @@ fn check_flush_delta(
     selected: &CloudSelection,
     table: TableId,
     identity: FlushIdentity,
-    expected: usize,
 ) -> MidgeResult<u64> {
     let old = installed.catalog();
     let new = selected.catalog();
     let mut originals = old.tables().peekable();
     let mut found = false;
-    let mut count = 0;
     let mut bytes = 0_u64;
     for (level, file) in new.tables() {
         if originals.peek() == Some(&(level, file)) {
             originals.next();
         } else if level == 0 && file.id().family == identity.cf_id {
             found |= file.id() == table;
-            count += 1;
             bytes = bytes.saturating_add(file.length());
         } else {
             return Err(MidgeError::Fenced("foreign cloud flush output".into()));
@@ -154,7 +145,6 @@ fn check_flush_delta(
         || old.family_frontier(table.family)? >= identity.sequence
         || new.family_frontier(table.family)? != identity.sequence
         || originals.next().is_some()
-        || count != expected
         || !found
     {
         return Err(MidgeError::Fenced("unexpected cloud flush catalog".into()));

@@ -2,7 +2,8 @@
 //! same ancestor and the exact last overlapping segment, including its digest.
 use super::{
     history, invalid, BlockingCloud, Catalog, ControlStore, Identity, MidgeError, MidgeResult,
-    Namespace, OperationDeadline, Root, Selected, Snapshot, StoreIo, Writer, MAX_ROOT_BYTES,
+    Namespace, OperationDeadline, Root, Selected, Snapshot, StoreIo, WalRetirement, Writer,
+    MAX_ROOT_BYTES,
 };
 use crate::lease::{fs_leader_store::FsLeaderStore, LeaderRecord};
 use crate::selection::{
@@ -93,8 +94,13 @@ impl Writer {
     ) -> MidgeResult<T> {
         let cache = self.cache.clone();
         let memory = self.store.edit_memory.clone();
+        let retirement = if retire_covered {
+            WalRetirement::Scan
+        } else {
+            WalRetirement::Keep
+        };
         let (value, families) =
-            self.publish_catalog(publication, deadline, retire_covered, |catalog| {
+            self.publish_catalog(publication, deadline, retirement, |catalog| {
                 let value = edit(catalog)?;
                 let families = cache
                     .as_ref()
@@ -111,31 +117,99 @@ impl Writer {
     // Freezing or retiring even one private transaction would prevent
     // publication of its whole segment. Pin the family through the remote
     // decision, leaving later writes free to proceed above a flush cut.
-    pub(super) fn pin_private_family<'a>(
+    pub(super) fn pin_private_family(
         &self,
-        cache: &'a CacheAuthority,
+        cache: &CacheAuthority,
         family: u32,
         through: u64,
         deadline: &OperationDeadline,
         check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
-    ) -> MidgeResult<FamilyPin<'a>> {
+    ) -> MidgeResult<FamilyPin> {
         let pin = cache.pin_family(family, through, deadline)?;
-        let fs = cache.fs.as_ref();
-        let root = local::read(fs, self.selected.database)?;
         let io = self.store.io(deadline);
+        PrivateFlushRead::capture(cache, &self.selected, self.tip)?.verify(
+            &io,
+            &self.selected,
+            &self.catalog,
+            family,
+            through,
+            check,
+        )?;
+        Ok(pin)
+    }
+}
+
+pub(super) struct PrivateFlushRead {
+    fs: Arc<dyn Fs>,
+    root: Root,
+    tip: Option<super::Link>,
+}
+
+impl PrivateFlushRead {
+    pub(super) fn capture(
+        cache: &CacheAuthority,
+        selected: &Root,
+        tip: Option<super::Link>,
+    ) -> MidgeResult<Self> {
+        Ok(Self {
+            fs: cache.fs.clone(),
+            root: local::read(cache.fs.as_ref(), selected.database)?,
+            tip,
+        })
+    }
+
+    pub(super) fn check(
+        &self,
+        io: &StoreIo<'_>,
+        selected: &Root,
+        catalog: &Catalog,
+        family: u32,
+        through: u64,
+        check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<bool> {
+        match self.verify(io, selected, catalog, family, through, check) {
+            Ok(()) => Ok(true),
+            // A concurrent seal may have removed files from this snapshot.
+            // Capture the new cut before deciding whether the flush is safe.
+            Err(_)
+                if local::read(self.fs.as_ref(), selected.database)
+                    .is_ok_and(|current| current != self.root) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn verify(
+        &self,
+        io: &StoreIo<'_>,
+        selected: &Root,
+        catalog: &Catalog,
+        family: u32,
+        through: u64,
+        check: impl Fn(Transaction, &TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        let root = &self.root;
         // Every segment body was proven when this writer selected it.
-        let base = cache_base(&io, &root, &self.selected, None)?;
-        if history::tip(&io.wal, &base)? != crate::selection::history::anchor(&root) {
+        let base = cache_base(io, root, selected, None)?;
+        if history::tip(&io.wal, &base)? != crate::selection::history::anchor(root) {
             return Err(invalid("cache anchor disagrees with the selected ancestor"));
         }
         let mut pending = None;
-        crate::selection::history::cache_suffix(fs, &root, self.tip, &self.catalog, |txn, row| {
-            if txn.family == family && txn.begin <= through {
-                check(txn, &row)?;
-                pending.get_or_insert(txn.begin);
-            }
-            Ok(())
-        })?;
+        crate::selection::history::cache_suffix(
+            self.fs.as_ref(),
+            root,
+            self.tip,
+            catalog,
+            |txn, row| {
+                if txn.family == family && txn.begin <= through {
+                    check(txn, &row)?;
+                    pending.get_or_insert(txn.begin);
+                }
+                Ok(())
+            },
+        )?;
         // Validate the whole suffix and its ancestry before reporting a
         // retryable conflict. A missing row or split cut is still corruption.
         if let Some(begin) = pending {
@@ -144,9 +218,11 @@ impl Writer {
                 self.tip.map(|link| link.last_sequence)
             )));
         }
-        Ok(pin)
+        Ok(())
     }
+}
 
+impl Writer {
     /// Bind one private cache to this writer's confirmed reservation.
     ///
     /// # Errors

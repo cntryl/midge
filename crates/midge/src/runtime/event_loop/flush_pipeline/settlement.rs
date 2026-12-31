@@ -18,7 +18,15 @@ impl EventLoop {
         if let Some((_, flush)) = self.state.immutable_flush_by_id(flush_id) {
             cntryl_midge_core::telemetry::spans::record_failure(&flush.span, error);
         }
-        let retry_after = self.state.mark_immutable_flush_failed(flush_id);
+        let retry_after =
+            if cntryl_midge_core::common::resource_budget::ResourceBudget::is_capacity_refusal(
+                error,
+            ) {
+                self.state.retain_failed_flush(flush_id, error);
+                None
+            } else {
+                self.state.mark_immutable_flush_failed(flush_id)
+            };
         tracing::warn!(flush_id, ?retry_after, %error, "flush pipeline failed; immutable retained");
         if let Some((cf_id, sequence)) = identity {
             self.fail_flush_waiters(cf_id, sequence, error);

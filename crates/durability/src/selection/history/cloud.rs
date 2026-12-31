@@ -6,7 +6,7 @@ use super::{
 };
 use crate::selection::{objects, Catalog};
 use crate::wal::frame::WAL_MAX_RECORD_LEN;
-use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::telemetry::recovery_progress::WorkProgress;
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use std::io::{self, BufReader, Read};
@@ -348,6 +348,14 @@ pub(in crate::selection) fn retire(
         }
         Ok(covered)
     })?;
+    write_checkpoint(io, candidate, checkpoint)
+}
+
+fn write_checkpoint(
+    io: &BlockingCloud<'_>,
+    candidate: &mut Root,
+    checkpoint: Option<super::Checkpoint>,
+) -> MidgeResult<Option<Pages>> {
     let Some(checkpoint) = checkpoint else {
         return Ok(None);
     };
@@ -359,6 +367,107 @@ pub(in crate::selection) fn retire(
     })?;
     let chain = check_extent(io, candidate)?;
     Ok(Some(Pages { stored, chain }))
+}
+
+/// Body verification belongs to the flush worker. Settlement can retire only
+/// the matching prefix of the current history, even if a seal added a suffix.
+pub(in crate::selection) struct CheckedWal {
+    segments: Vec<(Prefix, Summary, ObjectMetadata)>,
+    _charge: ResourceReservation,
+}
+
+impl CheckedWal {
+    pub(in crate::selection) fn read(
+        io: &BlockingCloud<'_>,
+        root: &Root,
+        catalog: &Catalog,
+        budget: &ResourceBudget,
+        mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
+    ) -> MidgeResult<Self> {
+        let pages = load_pages(root, |reference| read_page(io, root, reference))?;
+        let window = (budget.limit() / 32).clamp(WINDOW, 1024 * 1024);
+        let read_window = budget
+            .reserve(4 * window, "cloud flush WAL read window")
+            .ok()
+            .map(|charge| WalReadWindow::new(window, charge))
+            .transpose()?;
+        let limits = ScanLimits {
+            window: read_window.as_ref(),
+            ..ScanLimits::DEFAULT
+        };
+        let mut previous = super::anchor(root);
+        let mut charge = budget.reserve(0, "checked cloud flush WAL")?;
+        let mut segments = Vec::new();
+        for entry in pages.iter().flat_map(|page| &page.entries) {
+            let head = entry_identity(io, entry)?;
+            let prefix = entry.prefix();
+            let summary = scan(
+                io,
+                root,
+                prefix,
+                previous,
+                head.clone(),
+                limits,
+                |txn, row| {
+                    if catalog.needs_replay(txn)? {
+                        visit(txn, row)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if summary.link != entry.link {
+                return Err(invalid("selected cloud WAL link"));
+            }
+            // Include spare vector and map capacity and owned identity strings.
+            let bytes = 2 * size_of::<(Prefix, Summary, ObjectMetadata)>()
+                + summary.maxima.len().saturating_mul(64)
+                + head.etag.capacity()
+                + head
+                    .generation
+                    .as_ref()
+                    .map_or(0, |generation| generation.id().len());
+            charge.resize(
+                charge.bytes().saturating_add(bytes),
+                "checked cloud flush WAL",
+            )?;
+            segments.push((prefix, summary, head));
+            previous = Some(entry.link);
+        }
+        Ok(Self {
+            segments,
+            _charge: charge,
+        })
+    }
+
+    pub(in crate::selection) fn retire(
+        &self,
+        io: &BlockingCloud<'_>,
+        candidate: &mut Root,
+        catalog: &Catalog,
+        mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
+    ) -> MidgeResult<Option<Pages>> {
+        let pages = load_pages(candidate, |reference| read_page(io, candidate, reference))?;
+        let checkpoint = super::covered(pages, |entry| {
+            let prefix = entry.prefix();
+            let Ok(slot) = self
+                .segments
+                .binary_search_by_key(&prefix.segment, |(prefix, _, _)| prefix.segment)
+            else {
+                return Ok(false);
+            };
+            let (checked, summary, head) = &self.segments[slot];
+            if *checked != prefix
+                || summary.link != entry.link
+                || entry.version.as_ref() != Some(&objects::version(head)?)
+                || !catalog.covers(&summary.maxima)?
+            {
+                return Ok(false);
+            }
+            prepare(prefix, head)?;
+            Ok(true)
+        })?;
+        write_checkpoint(io, candidate, checkpoint)
+    }
 }
 
 pub(in crate::selection) fn walk(

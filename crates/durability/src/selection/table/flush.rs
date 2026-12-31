@@ -16,13 +16,18 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 mod index;
+mod partition;
 pub(in crate::selection) use index::FlushRows;
+#[cfg(test)]
+pub(in crate::selection) use index::POINT_WORK;
+pub(in crate::selection) use partition::PartitionedFlush;
 
 /// This proof is deliberately in-memory. A decoded manifest entry alone
 /// cannot authorize a new flush. The owner keeps its memtable frozen until
 /// the publication attempt ends.
 pub struct FrozenFlush<'a> {
     table: VerifiedTable,
+    extra: Vec<VerifiedTable>,
     through: u64,
     source: Source<'a>,
     points: Fingerprint,
@@ -108,6 +113,27 @@ impl TableId {
     ) -> MidgeResult<FrozenFlush<'a>> {
         let expected = frozen_points(source, budget)?;
         let (ranges, charge) = frozen_ranges(source, budget)?;
+        let table = self.verify_flush_rows(fs, through, expected, &ranges, budget)?;
+        Ok(FrozenFlush {
+            table,
+            extra: Vec::new(),
+            through,
+            source: Source::Borrowed(source),
+            points: expected,
+            budget: budget.clone(),
+            ranges,
+            range_charge: charge,
+        })
+    }
+
+    fn verify_flush_rows(
+        self,
+        fs: &dyn ReadFs,
+        through: u64,
+        expected: Fingerprint,
+        ranges: &[RangeTombstone],
+        budget: &ResourceBudget,
+    ) -> MidgeResult<VerifiedTable> {
         let mut remaining = ranges.iter();
         let mut actual = Sha256::new();
         let (table, _) = self.verify_with(fs, budget.clone().into(), |reader| {
@@ -136,15 +162,7 @@ impl TableId {
         {
             return Err(invalid("flush differs from frozen source or cut"));
         }
-        Ok(FrozenFlush {
-            table,
-            through,
-            source: Source::Borrowed(source),
-            points: expected,
-            budget: budget.clone(),
-            ranges,
-            range_charge: charge,
-        })
+        Ok(table)
     }
 }
 
@@ -154,7 +172,10 @@ impl FrozenFlush<'_> {
     }
 
     pub(in crate::selection) fn max_sequence(&self) -> u64 {
-        self.table.max_sequence
+        self.tables()
+            .map(|table| table.max_sequence)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(in crate::selection) fn through(&self) -> u64 {
@@ -184,6 +205,7 @@ impl FrozenFlush<'_> {
             .upload_and_bind(local, cloud, deadline, &self.budget)?;
         Ok(FrozenFlush {
             table,
+            extra: self.extra,
             through: self.through,
             source: Source::Held(source),
             points: self.points,
@@ -261,6 +283,25 @@ impl FrozenFlush<'_> {
     /// # Errors
     /// Rejects a changed source or insufficient memory for revalidation.
     pub fn into_verified(self) -> MidgeResult<VerifiedTable> {
+        if !self.extra.is_empty() {
+            return Err(invalid("partitioned flush requires all outputs"));
+        }
+        self.recheck_source()?;
+        Ok(self.table)
+    }
+
+    pub(in crate::selection) fn tables(&self) -> impl Iterator<Item = &VerifiedTable> {
+        std::iter::once(&self.table).chain(&self.extra)
+    }
+
+    pub(in crate::selection) fn into_tables(
+        self,
+    ) -> MidgeResult<impl Iterator<Item = VerifiedTable>> {
+        self.recheck_source()?;
+        Ok(std::iter::once(self.table).chain(self.extra))
+    }
+
+    fn recheck_source(&self) -> MidgeResult<()> {
         // A shared memtable reference permits interior mutation. Recheck after
         // WAL membership so a late insert cannot stand in for a missing row.
         if frozen_points(self.source.get(), &self.budget)? != self.points {
@@ -274,6 +315,6 @@ impl FrozenFlush<'_> {
         if count != self.ranges.len() {
             return Err(invalid("frozen ranges changed during flush"));
         }
-        Ok(self.table)
+        Ok(())
     }
 }
