@@ -834,7 +834,7 @@ impl ControlStore {
         let takeover = current.epoch != snapshot.root.epoch;
         let mut catalog = snapshot.catalog;
         catalog.adopt_tables(&self.stores.sst);
-        let writer = Writer {
+        let mut writer = Writer {
             store: self.clone(),
             retirement: retirement::Retirement::new(&self.edit_memory),
             owned_catalog: None,
@@ -863,6 +863,7 @@ impl ControlStore {
             valid_until,
             fenced: false,
         };
+        writer.adopt_selection(deadline);
         writer.check()?;
         Ok(writer)
     }

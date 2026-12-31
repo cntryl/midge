@@ -126,8 +126,8 @@ impl Writer {
         Ok(self.selected.retired)
     }
 
-    // Only this writer knows every outstanding pin on its own output. A
-    // predecessor may still be copying the manifest we inherited from it.
+    // Only this writer's pins hold a replaced catalog. A predecessor that is
+    // still copying one is fenced, and fails when it is gone.
     pub(super) fn defer_owned_catalog(
         &mut self,
         generation: u64,

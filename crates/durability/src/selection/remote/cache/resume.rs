@@ -496,6 +496,7 @@ impl ControlStore {
             (writer, lock, CacheClaim::Fresh(claim))
         };
         drop(staging);
+        writer.retire_replaced(&previous, old.selected.clone(), deadline);
         writer.recovered_intents = recovered_intents;
         writer.sequence_floor = previous.sequence_limit;
         writer.segment_floor = previous.segment_limit;

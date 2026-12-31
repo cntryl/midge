@@ -9,6 +9,7 @@ use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use parking_lot::Mutex;
 use std::{collections::BTreeSet, sync::Weak};
 
+mod inherited;
 mod objects;
 mod sweep;
 #[cfg(test)]
@@ -82,11 +83,8 @@ pub(super) struct Retirement {
     pending: Vec<Candidate>,
     /// Confirmed deletions whose catalog entries are still selected.
     deleted: BTreeSet<Identity>,
-    /// Selected history pages that this writer uploaded.
+    /// Selected history pages with their recorded identities.
     pages: Vec<(crate::selection::Reference, ObjectMetadata)>,
-    /// The current root came from this writer. A predecessor may still have
-    /// readers for its own.
-    owns_root: bool,
     sweep: Option<sweep::Sweep>,
     next_check: Option<Instant>,
     not_before: Option<Instant>,
@@ -101,7 +99,6 @@ impl Retirement {
             pending: Vec::new(),
             deleted: BTreeSet::new(),
             pages: Vec::new(),
-            owns_root: false,
             sweep: None,
             next_check: None,
             not_before: None,
@@ -142,7 +139,12 @@ impl Retirement {
         self.defer_history(previous, batch.pages);
     }
 
-    /// Retire this writer's pages that the confirmed chain no longer names.
+    /// The pages that the selection named when this writer was installed.
+    fn adopt_pages(&mut self, pages: Vec<(crate::selection::Reference, ObjectMetadata)>) {
+        self.pages = pages;
+    }
+
+    /// Retire recorded pages that the confirmed chain no longer names.
     pub(super) fn defer_history(&mut self, previous: u64, pages: super::history::Pages) {
         self.pages.extend(pages.stored);
         let (selected, replaced) = std::mem::take(&mut self.pages)
@@ -161,19 +163,17 @@ impl Retirement {
     }
 
     pub(super) fn defer_root(&mut self, previous: u64, replaced: super::Selected) {
-        if std::mem::replace(&mut self.owns_root, true) {
-            self.defer(
-                previous,
-                Tier::Root,
-                super::Selected::key(replaced.digest),
-                ObjectMetadata {
-                    size: replaced.length,
-                    etag: replaced.etag,
-                    generation: replaced.generation,
-                },
-                replaced.digest,
-            );
-        }
+        self.defer(
+            previous,
+            Tier::Root,
+            super::Selected::key(replaced.digest),
+            ObjectMetadata {
+                size: replaced.length,
+                etag: replaced.etag,
+                generation: replaced.generation,
+            },
+            replaced.digest,
+        );
     }
 
     fn prepare(

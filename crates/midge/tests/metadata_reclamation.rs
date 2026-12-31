@@ -532,3 +532,46 @@ fn should_delete_inherited_tables_when_compaction_replaces_them_after_a_restart(
     assert_rows(&reopened, 2)?;
     reopened.shutdown(TIMEOUT)
 }
+
+fn selection_metadata(objects: &SimulatedObjectStore) -> Vec<String> {
+    ["roots/", "HISTORY-", "MANIFEST-", "INTENTS-"]
+        .iter()
+        .flat_map(|kind| keys_under(objects, kind))
+        .collect()
+}
+
+#[test]
+fn should_delete_inherited_selection_metadata_when_each_successor_replaces_it() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let open = |cache: &str| open_writer(&directory.path().join(cache), &objects.process(), &clock);
+    let mut engine = open("first")?;
+    put_and_flush(&engine, 0)?;
+    put(&engine, 1, WriteOptions::cloud_strict())?;
+    engine.shutdown(TIMEOUT)?;
+
+    // Act and assert: one successor reuses the cache and one starts fresh.
+    for (key, cache) in [(2, "first"), (4, "second")] {
+        let inherited = selection_metadata(&objects);
+        let mut engine = open(cache)?;
+        put_and_flush(&engine, key)?;
+        put_and_flush(&engine, key + 1)?;
+        let deleted = settles(|| {
+            let live = objects.keys();
+            inherited.iter().all(|name| !live.contains(name))
+        });
+        let left: Vec<_> = inherited
+            .iter()
+            .filter(|name| objects.keys().contains(name))
+            .collect();
+        assert!(deleted, "cache {cache} left {left:#?}");
+        put(&engine, key + 1, WriteOptions::cloud_strict())?;
+        engine.shutdown(TIMEOUT)?;
+    }
+
+    let mut reopened = open("third")?;
+    assert_rows(&reopened, 6)?;
+    reopened.shutdown(TIMEOUT)
+}
