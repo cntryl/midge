@@ -463,8 +463,10 @@ fn should_export_the_error_category_when_a_commit_assertion_fails() -> MidgeResu
 #[cfg(feature = "cloud-common")]
 mod upload_links {
     use super::*;
+    #[cfg(feature = "failpoints")]
+    use cntryl_midge::__internal::simulation::SimulatedClock;
     use cntryl_midge::__internal::simulation::{
-        Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
+        Failure, Fate, Operation, Schedule, SimulatedObjectStore,
     };
     use cntryl_midge::{CloudWritePolicy, ConflictPolicy};
     use opentelemetry::trace::SpanId;
@@ -476,6 +478,7 @@ mod upload_links {
 
     const LINKS_PER_SEGMENT: usize = 128;
     const RETAINED_COMMITS: usize = 1024;
+    #[cfg(feature = "failpoints")]
     const LEASE_TTL: Duration = Duration::from_secs(30);
     /// How long a test waits on durability that cannot arrive. A caller's
     /// timeout also bounds the seal it starts, so it must not be tight.

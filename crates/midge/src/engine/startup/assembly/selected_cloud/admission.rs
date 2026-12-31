@@ -28,7 +28,7 @@ pub(in crate::engine) struct Admission {
 }
 
 fn root(opts: &OpenOptions, path: &Path) -> MidgeResult<Arc<dyn Fs>> {
-    if let Some(fs) = opts.injected_filesystem() {
+    if let Some(fs) = OpenOptions::injected_filesystem(opts) {
         return Ok(fs);
     }
     if !path.try_exists()? {
@@ -138,7 +138,7 @@ pub(in crate::engine) fn resolve(
         Storage::CloudSimulated {
             local_cache_path, ..
         } => {
-            let Some(backend) = opts.injected_object_store() else {
+            let Some(backend) = OpenOptions::injected_object_store(opts) else {
                 return simulated(opts, &root(opts, local_cache_path)?, deadline);
             };
             let cloud =

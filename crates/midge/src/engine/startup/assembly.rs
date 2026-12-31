@@ -323,7 +323,7 @@ impl FacadeAssembly {
                 Storage::Cloud { .. } | Storage::CloudSimulated { .. }
             ),
             simulated_cloud_mode: matches!(opts.storage(), Storage::CloudSimulated { .. }),
-            backup_source: if opts.injected_object_store().is_some() {
+            backup_source: if OpenOptions::injected_object_store(opts).is_some() {
                 None
             } else if matches!(opts.storage(), Storage::CloudSimulated { .. }) {
                 // The simulator serves shared objects beside the private cache.

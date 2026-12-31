@@ -675,15 +675,19 @@ impl OpenOptions {
     }
 
     /// The filesystem a test injected in place of the host root, if any.
-    pub(crate) fn injected_filesystem(&self) -> Option<Arc<dyn cntryl_midge_core::io::Fs>> {
+    pub(crate) fn injected_filesystem(
+        options: &Self,
+    ) -> Option<Arc<dyn cntryl_midge_core::io::Fs>> {
         #[cfg(feature = "internal-testing")]
         {
-            self.filesystem
+            options
+                .filesystem
                 .as_ref()
                 .map(|injected| Arc::clone(&injected.0))
         }
         #[cfg(not(feature = "internal-testing"))]
         {
+            let _ = options;
             None
         }
     }
@@ -691,16 +695,18 @@ impl OpenOptions {
     /// The object store a test injected in place of every cloud object store,
     /// if any.
     pub(crate) fn injected_object_store(
-        &self,
+        options: &Self,
     ) -> Option<Arc<dyn cntryl_midge_storage::cloud::CloudBackend>> {
         #[cfg(feature = "internal-testing")]
         {
-            self.object_store
+            options
+                .object_store
                 .as_ref()
                 .map(|injected| Arc::clone(&injected.0))
         }
         #[cfg(not(feature = "internal-testing"))]
         {
+            let _ = options;
             None
         }
     }

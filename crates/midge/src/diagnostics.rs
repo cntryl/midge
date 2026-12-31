@@ -262,7 +262,9 @@ impl RuntimeDiagnostics {
     }
 
     #[cfg(not(any(test, feature = "internal-testing")))]
-    pub(crate) fn record_write_admission_rejection(&self, _: WriteAdmissionRejection) {}
+    pub(crate) fn record_write_admission_rejection(&self, reason: WriteAdmissionRejection) {
+        let _ = (self, reason);
+    }
 
     pub(crate) fn record_ingest_hint_pressure(&self, mask: u8) {
         use crate::runtime::write_admission::{

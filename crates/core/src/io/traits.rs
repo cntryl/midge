@@ -198,7 +198,6 @@ pub trait ReadFile: Send + Sync {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::len`].
-    #[cfg(feature = "internal-testing")]
     fn is_empty(&self) -> FsResult<bool> {
         self.len().map(|len| len == 0)
     }
