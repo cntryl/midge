@@ -552,7 +552,7 @@ fn should_delete_inherited_selection_metadata_when_each_successor_replaces_it() 
     put(&engine, 1, WriteOptions::cloud_strict())?;
     engine.shutdown(TIMEOUT)?;
 
-    // Act and assert: one successor reuses the cache and one starts fresh.
+    // Act: one successor reuses the cache and one starts fresh.
     for (key, cache) in [(2, "first"), (4, "second")] {
         let inherited = selection_metadata(&objects);
         let mut engine = open(cache)?;
@@ -562,6 +562,8 @@ fn should_delete_inherited_selection_metadata_when_each_successor_replaces_it() 
             let live = objects.keys();
             inherited.iter().all(|name| !live.contains(name))
         });
+
+        // Assert: each deletes what it inherited before the next one opens.
         let left: Vec<_> = inherited
             .iter()
             .filter(|name| objects.keys().contains(name))
