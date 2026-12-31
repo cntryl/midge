@@ -489,3 +489,46 @@ fn should_fence_a_replaced_writers_reads_when_the_successor_deletes_its_wal() ->
     let _ = first.shutdown(Duration::from_millis(200));
     second.shutdown(TIMEOUT)
 }
+
+fn put_and_flush(engine: &Engine, key: u32) -> MidgeResult<()> {
+    put(engine, key, WriteOptions::cloud_strict())?;
+    flush_default(engine)
+}
+
+fn tables(objects: &SimulatedObjectStore) -> Vec<String> {
+    keys_under(objects, ".sst")
+}
+
+#[test]
+fn should_delete_inherited_tables_when_compaction_replaces_them_after_a_restart() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(&directory.path().join("first"), &objects.process(), &clock)?;
+    // Every table holds the same key, so compaction has to rewrite them.
+    for _ in 0..6 {
+        put_and_flush(&engine, 0)?;
+    }
+    engine.shutdown(TIMEOUT)?;
+    let inherited = tables(&objects);
+    assert_eq!(inherited.len(), 6, "{:#?}", objects.keys());
+
+    // Act
+    let mut engine = open_writer(&directory.path().join("second"), &objects.process(), &clock)?;
+    engine.compact_all()?;
+    put_and_flush(&engine, 1)?;
+    let deleted = settles(|| {
+        let live = objects.keys();
+        inherited.iter().all(|name| !live.contains(name))
+    });
+
+    // Assert
+    assert!(deleted, "{:#?}", tables(&objects));
+    assert_rows(&engine, 2)?;
+    engine.shutdown(TIMEOUT)?;
+    let mut reopened = open_writer(&directory.path().join("third"), &objects.process(), &clock)?;
+    assert_rows(&reopened, 2)?;
+    reopened.shutdown(TIMEOUT)
+}

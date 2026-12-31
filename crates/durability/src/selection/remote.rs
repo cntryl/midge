@@ -832,6 +832,8 @@ impl ControlStore {
             creating && pause(deadline, failures)
         })?;
         let takeover = current.epoch != snapshot.root.epoch;
+        let mut catalog = snapshot.catalog;
+        catalog.adopt_tables(&self.stores.sst);
         let writer = Writer {
             store: self.clone(),
             retirement: retirement::Retirement::new(&self.edit_memory),
@@ -857,7 +859,7 @@ impl ControlStore {
                 0
             },
             selected: snapshot.root,
-            catalog: Arc::new(snapshot.catalog),
+            catalog: Arc::new(catalog),
             valid_until,
             fenced: false,
         };
