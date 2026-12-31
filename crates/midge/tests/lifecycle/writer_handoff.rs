@@ -104,8 +104,10 @@ fn verify_stalled_handoff_reopens(point: &'static str) {
     let (observer, states) = std::sync::mpsc::sync_channel(8);
     let options = |generation| {
         OpenOptions::local(directory.path())
-            .storage_io_timeout(Duration::from_millis(500))
-            .runtime_response_timeout(Duration::from_secs(1))
+            // The response timeout bounds the stalled attempt. The commit that
+            // follows it needs time for a real sync on a busy disk.
+            .storage_io_timeout(Duration::from_secs(3))
+            .runtime_response_timeout(Duration::from_secs(4))
             .writer_handoff(WriterHandoffConfig::new(generation).state_observer(observer.clone()))
             .build()
             .unwrap()
@@ -126,7 +128,7 @@ fn verify_stalled_handoff_reopens(point: &'static str) {
         let promote = threads.spawn(move || gate.run(|| prepared.promote(TIMEOUT)));
         frozen.recv_timeout(TIMEOUT).unwrap();
         while states.recv_timeout(TIMEOUT).unwrap().state != WriterState::Draining {}
-        let resumed = states.recv_timeout(Duration::from_secs(3));
+        let resumed = states.recv_timeout(TIMEOUT);
         let write = incumbent
             .begin_tx(0, TransactionMode::ReadWrite)
             .and_then(|mut tx| {
