@@ -10,7 +10,7 @@ use cntryl_midge_core::{
 };
 use cntryl_midge_durability::selection::{
     local::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, TableFactory},
-    table::{DurableTable, TableId, VerifiedTable},
+    table::{BuiltFlush, DurableTable, TableId},
     Identity,
 };
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -32,7 +32,7 @@ pub(crate) struct LocalBuildTask {
 
 pub(crate) struct LocalBuildCompletion {
     pub identity: FlushIdentity,
-    pub result: MidgeResult<Arc<VerifiedTable>>,
+    pub result: MidgeResult<Arc<BuiltFlush>>,
 }
 
 impl LocalBuildTask {
@@ -55,7 +55,7 @@ impl LocalBuildTask {
         );
     }
 
-    fn build(self, budget: &ResourceBudget) -> MidgeResult<Arc<VerifiedTable>> {
+    fn build(self, budget: &ResourceBudget) -> MidgeResult<Arc<BuiltFlush>> {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_build");
         let factory = TableFactory::from_selection(
             &self.installed,
@@ -65,14 +65,13 @@ impl LocalBuildTask {
         )?
         .with_write_limiter(self.limiter);
         let output = factory.flush(&self.memtable, self.identity.sequence, budget)?;
-        output.into_verified().map(Arc::new)
+        output.retain(self.memtable.clone()).map(Arc::new)
     }
 }
 
 pub(crate) struct LocalFlushTask {
     pub identity: FlushIdentity,
-    pub table: Arc<VerifiedTable>,
-    pub memtable: Arc<SkipListMemtable>,
+    pub table: Arc<BuiltFlush>,
     pub catalog: CatalogHandle,
     pub installed: Arc<LocalSelection>,
     pub timeout: Duration,
@@ -158,19 +157,18 @@ impl Submission {
         {
             return Err(MidgeError::WriteConflict("stale local flush cut".into()));
         }
-        // Verify the complete file and selected WAL against this same frozen
-        // source before submitting the prepare to the journal.
-        let table = task.table.id();
+        // The build compared the file with this frozen source. Publication
+        // hashes it again and checks the selected WAL against the source.
+        let table = task.table.table().id();
         if table.family != family || table.database != root.database {
             return Err(MidgeError::Fenced("foreign retained local flush".into()));
         }
         // The one hash of the finished file: the journal accepts this proof and
         // installation serves queries through the handle that was hashed.
-        let pins = task.catalog.make_durable([task.table.as_ref()])?;
+        let pins = task.catalog.make_durable([task.table.table()])?;
         let intent = *uuid::Uuid::new_v4().as_bytes();
         let edit = CatalogEdit::PrepareFlush {
-            table,
-            source: task.memtable.clone(),
+            built: task.table.as_ref().clone(),
             through,
         };
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
@@ -229,7 +227,7 @@ impl Submission {
             || !selected
                 .catalog()
                 .tables()
-                .any(|(level, file)| level == 0 && file == self.task.table.as_ref())
+                .any(|(level, file)| level == 0 && file == self.task.table.table())
         {
             return Err(MidgeError::Fenced("local flush selection changed".into()));
         }

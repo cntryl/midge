@@ -15,6 +15,12 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// Output decodes made by the current thread.
+#[cfg(test)]
+pub(in crate::selection) mod decodes {
+    thread_local!(pub(in crate::selection) static COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+}
+
 mod index;
 mod partition;
 pub(in crate::selection) use index::FlushRows;
@@ -34,6 +40,30 @@ pub struct FrozenFlush<'a> {
     budget: ResourceBudget,
     ranges: Vec<RangeTombstone>,
     range_charge: ResourceReservation,
+}
+
+/// A finished build: the verified table and the frozen source it was decoded
+/// and compared with. Only [`FrozenFlush::retain`] creates it, so a retried
+/// publication need not decode the output again. Publication still hashes the
+/// file and checks the selected WAL.
+#[derive(Clone)]
+pub struct BuiltFlush {
+    table: VerifiedTable,
+    source: Arc<SkipListMemtable>,
+    points: Fingerprint,
+    ranges: usize,
+}
+
+impl BuiltFlush {
+    #[must_use]
+    pub fn table(&self) -> &VerifiedTable {
+        &self.table
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &Arc<SkipListMemtable> {
+        &self.source
+    }
 }
 
 enum Source<'a> {
@@ -134,6 +164,8 @@ impl TableId {
         ranges: &[RangeTombstone],
         budget: &ResourceBudget,
     ) -> MidgeResult<VerifiedTable> {
+        #[cfg(test)]
+        decodes::COUNT.set(decodes::COUNT.get() + 1);
         let mut remaining = ranges.iter();
         let mut actual = Sha256::new();
         let (table, _) = self.verify_with(fs, budget.clone().into(), |reader| {
@@ -166,7 +198,48 @@ impl TableId {
     }
 }
 
+impl FrozenFlush<'static> {
+    /// Bind a finished build to a publication cut, without reading its table.
+    pub(in crate::selection) fn resume(
+        built: &BuiltFlush,
+        through: u64,
+        budget: &ResourceBudget,
+    ) -> MidgeResult<Self> {
+        let (ranges, charge) = frozen_ranges(&built.source, budget)?;
+        if ranges.len() != built.ranges || built.table.max_sequence > through {
+            return Err(invalid("flush differs from frozen source or cut"));
+        }
+        Ok(Self {
+            table: built.table.clone(),
+            extra: Vec::new(),
+            through,
+            source: Source::Held(built.source.clone()),
+            points: built.points,
+            budget: budget.clone(),
+            ranges,
+            range_charge: charge,
+        })
+    }
+}
+
 impl FrozenFlush<'_> {
+    /// Keep the finished build for publication, after checking the source.
+    ///
+    /// # Errors
+    /// Rejects another source, a changed source and partitioned output.
+    pub fn retain(self, source: Arc<SkipListMemtable>) -> MidgeResult<BuiltFlush> {
+        if !std::ptr::eq(self.source.get(), source.as_ref()) {
+            return Err(invalid("wrong frozen flush source"));
+        }
+        let (points, ranges) = (self.points, self.ranges.len());
+        Ok(BuiltFlush {
+            table: self.into_verified()?,
+            source,
+            points,
+            ranges,
+        })
+    }
+
     pub(in crate::selection) fn verified(&self) -> &VerifiedTable {
         &self.table
     }

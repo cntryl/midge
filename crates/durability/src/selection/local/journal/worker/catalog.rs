@@ -9,7 +9,7 @@ use crate::lease::LeaderStore;
 use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::selection::{
     history, local,
-    table::{DurableTable, VerifiedTable},
+    table::{DurableTable, FrozenFlush, VerifiedTable},
     Catalog, Identity, Root, MAX_ROOT_BYTES,
 };
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
@@ -339,11 +339,7 @@ impl CatalogHandle {
             return Err(invalid("expected a local catalog root"));
         }
         let flush = match &edit {
-            CatalogEdit::PrepareFlush {
-                table,
-                source,
-                through,
-            } => {
+            CatalogEdit::PrepareFlush { built, through } => {
                 let (selection, check) =
                     self.submit(deadline, |effect, response| CatalogRequest::ReadFlush {
                         effect,
@@ -355,12 +351,13 @@ impl CatalogHandle {
                     return Err(MidgeError::WriteConflict("stale catalog selection".into()));
                 }
                 let fs = selection.fs.as_ref();
+                let table = built.table().id();
                 if table.database != selection.root().database
                     || !selection.catalog().is_live(table.family)
                 {
                     return Err(invalid("foreign flush output"));
                 }
-                let proof = table.verify_flush(fs, source, *through, flush_memory)?;
+                let proof = FrozenFlush::resume(built, *through, flush_memory)?;
                 let retirement =
                     history::check_flush(fs, selection.root(), selection.catalog(), &proof)?;
                 let table = proof.into_verified()?;

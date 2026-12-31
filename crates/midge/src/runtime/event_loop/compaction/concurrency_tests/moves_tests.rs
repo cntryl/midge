@@ -18,7 +18,7 @@ fn range_tombstone_file(fixture: &mut ConcurrentFixture) -> MidgeResult<String> 
     let source = Arc::new(SkipListMemtable::new());
     source.put_with_seq(b"m".to_vec(), b"stale".to_vec(), 1, None)?;
     source.delete_range_with_seq(b"a", b"z", 2)?;
-    fixture.flush_table(0, source, 2)
+    fixture.flush_table(0, &source, 2)
 }
 
 fn current_level(fixture: &ConcurrentFixture, name: &str) -> u32 {
