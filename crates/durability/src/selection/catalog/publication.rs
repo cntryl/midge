@@ -81,6 +81,17 @@ impl Catalog {
         }
     }
 
+    /// A writer that takes over may delete the tables it later replaces.
+    pub(in crate::selection) fn adopt_tables(
+        &mut self,
+        cloud: &std::sync::Arc<cntryl_midge_storage::cloud::CloudStorage>,
+    ) {
+        let selected = self.live.tables.values_mut().map(|place| &mut place.table);
+        for table in selected.chain(self.live.retired.values_mut()) {
+            table.adopt(cloud);
+        }
+    }
+
     pub(in crate::selection) fn retired_tables_mut(
         &mut self,
     ) -> impl Iterator<Item = &mut VerifiedTable> {

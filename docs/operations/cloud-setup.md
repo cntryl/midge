@@ -224,6 +224,14 @@ publishes a root without the segment, and deletes it later. It deletes only
 the exact object version that it retired, after a check of the digest and of its
 own lease. Whenever a check fails or gets no answer, the object stays.
 
+This includes the segments of an earlier writer, which the writer that replaced
+it deletes after it flushes their rows. The replaced writer is fenced, so a
+backup or other read of its that needs a deleted object fails.
+
+A writer remembers only in memory what it has still to delete. Segments that
+were retired just before it crashed can remain in the bucket. Midge never
+deletes an object that it finds by listing.
+
 ## Qualification
 
 The repository uses Sqrzl as the authoritative, self-contained environment for
