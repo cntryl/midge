@@ -40,14 +40,12 @@ impl<'r, 'f> BatchFrames<'r, 'f> {
 
     pub fn load(&mut self, child: Child, pending: &[Request]) -> MidgeResult<Bytes> {
         let cached = self.reader.cached_child_bytes(child, self.kind);
-        if let Some(frame) = self.pending.take_if(|frame| frame.child == child) {
-            return match (cached, frame.read) {
-                (Some(data), Ok(_)) => Ok(data),
-                (_, read) => self.consume_read(child, read),
-            };
-        }
+        let prefetched = self.pending.take_if(|frame| frame.child == child);
         if let Some(data) = cached {
             return Ok(data);
+        }
+        if let Some(frame) = prefetched {
+            return self.consume_read(child, frame.read);
         }
         if self
             .window

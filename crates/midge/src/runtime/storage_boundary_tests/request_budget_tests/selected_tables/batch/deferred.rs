@@ -5,9 +5,9 @@ use cntryl_midge_core::common::{
 use cntryl_midge_core::io::traits::{ChargedRead, ReadObserver};
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_storage::cloud::{
-    CloudBackend, CloudCallback, CloudDeleteCapability, CloudEvent, CloudHeadCapability,
-    CloudListCapability, CloudReadCapability, CloudRequestOptions, CloudStorage,
-    CloudWriteCapability, ObjectMetadata,
+    CloudBackend, CloudCallback, CloudDeleteCapability, CloudError, CloudEvent,
+    CloudHeadCapability, CloudListCapability, CloudReadCapability, CloudRequestOptions,
+    CloudStorage, CloudWriteCapability, ObjectMetadata,
 };
 use cntryl_midge_storage::{StorageBackend, StorageErrorKind, StoragePrecondition, StorageRequest};
 use cntryl_midge_table::sst::read_memory::{IdleReadMemory, ReadMemory, ReadShare};
@@ -40,6 +40,17 @@ impl DeferredRange {
 
     fn complete(self, provider: &dyn CloudBackend) {
         let _ = self.reply.send(self.native_response(provider));
+    }
+
+    fn fail(self, error: CloudError) {
+        self.reply
+            .send(CloudEvent::GetRange {
+                key: self.key,
+                start: self.extent.start,
+                end: Some(self.extent.end),
+                result: Err(error),
+            })
+            .expect("receiver of the failed range");
     }
 }
 
@@ -152,6 +163,64 @@ fn should_submit_the_second_scattered_frame_before_the_first_reply() -> MidgeRes
         |state| matches!(state, KeyState::Value(bytes, 1, ..) if bytes.as_ref() == [1; 1024])
     ));
     assert!(overlapped, "the second GET waited for the first reply");
+    drop((values, reader));
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn should_use_validated_cached_frame_when_its_paired_read_failed() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let budget = ResourceBudget::new(4 * 1024 * 1024);
+    let (provider, requests) = deferred_provider(&fixture);
+    let view = remote_view_with_backend(&fixture, provider.clone());
+    let reader = view.reader(budget.clone().into())?;
+    let frames = point_frames(&reader);
+    let first = frames[0].offset..frames[0].offset + frames[0].size;
+    let second = frames[2].offset..frames[2].offset + frames[2].size;
+    assert!(first.end < second.start);
+    *provider.extents.lock().unwrap() = vec![first.clone(), second.clone()];
+    let initial_decodes = reader.read_counts().1;
+
+    // Act
+    let result = std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| batch(&reader, &[0, 6]));
+        let held = requests.recv_timeout(WATCHDOG).expect("first data GET");
+        let failed = requests.recv_timeout(WATCHDOG).expect("paired data GET");
+        assert_eq!(held.extent, first);
+        assert_eq!(failed.extent, second);
+        failed.fail(CloudError::Transport("injected paired GET failure".into()));
+        provider
+            .extents
+            .lock()
+            .unwrap()
+            .retain(|extent| extent != &second);
+
+        // The held first reply keeps the batch from demanding the second
+        // frame until a separate lookup validates and caches it.
+        let key = 6_u32.to_be_bytes();
+        let (state, cover) = reader.raw_state_at(&key, 1).expect("warm the data page");
+        assert!(matches!(
+            state,
+            KeyState::Value(bytes, 1, ..) if bytes.as_ref() == [1; 1024]
+        ));
+        assert!(cover.is_none());
+        assert_eq!(reader.read_counts().1, initial_decodes + 1);
+        assert_eq!(reader.raw_state_at(&key, 1).unwrap().1, None);
+        assert_eq!(reader.read_counts().1, initial_decodes + 1);
+
+        held.complete(provider.inner.as_ref());
+        lookup.join().unwrap()
+    });
+
+    // Assert
+    let values = result.expect("the validated cached frame must satisfy the batch");
+    assert_eq!(values.len(), 2);
+    assert!(values.iter().all(
+        |state| matches!(state, KeyState::Value(bytes, 1, ..) if bytes.as_ref() == [1; 1024])
+    ));
+    assert_eq!(reader.read_counts().1, initial_decodes + 2);
     drop((values, reader));
     assert_eq!(budget.used(), 0);
     Ok(())
