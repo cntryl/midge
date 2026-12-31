@@ -4,6 +4,7 @@ use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition::WalSyncTicket;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_durability::wal::traits::{WalPendingSync, WalSyncCompletion, WalSyncPrefix};
 use cntryl_midge_durability::wal::DurabilityPolicy;
 use std::time::{Duration, Instant};
 
@@ -220,14 +221,7 @@ impl WalActor {
                     // Success
                 }
                 Ok(Err(e)) => {
-                    if matches!(e, MidgeError::NoSpace(_)) {
-                        Self::record_no_space_event(&self.counters);
-                    }
-                    self.fence_with_cause(
-                        state,
-                        format!("WAL fsync failed: {e}"),
-                        Self::is_authority_failure(&e),
-                    );
+                    self.fail_sync(state, &e);
                     return Err(e);
                 }
                 Err(panic_info) => {
@@ -243,43 +237,146 @@ impl WalActor {
                 }
             }
 
-            self.sync_calls += 1;
-            self.sync_total += elapsed;
-            self.last_sync_instant = Instant::now();
-
-            // Record the logical WAL sync here. The writer runner owns the
-            // physical fsync count and latency metrics at the filesystem call
-            // boundary so one barrier is never counted at multiple layers.
-            self.counters.record(|m| {
-                m.record_wal_sync();
-                m.record_wal_fsync_latency(elapsed);
-            });
-
-            if std::env::var_os("MIDGE_TRACE_WAL_SYNC").is_some()
-                && self.sync_calls.is_multiple_of(1000)
-            {
-                let avg_ms =
-                    (self.sync_total.as_secs_f64() * 1000.0) / Self::u64_to_f64(self.sync_calls);
-                eprintln!(
-                    "[midge] wal.sync: calls={} total_ms={:.2} avg_ms={:.3}",
-                    self.sync_calls,
-                    self.sync_total.as_secs_f64() * 1000.0,
-                    avg_ms
-                );
-            }
-
-            if let Err(error) = Self::after_fsync_boundary() {
-                self.fence_transition(state, error.to_string());
-                return Err(error);
-            }
-            if let Err(error) = WalTransitionBoundary::AfterFsync.check() {
-                self.fence_transition(state, error.to_string());
-                return Err(error);
-            }
+            self.record_completed_sync(elapsed);
+            self.check_after_fsync(state)?;
         }
 
         self.record_exact_sync_boundary(state, receipt)?;
         Ok(receipt)
+    }
+
+    fn record_completed_sync(&mut self, elapsed: Duration) {
+        self.sync_calls += 1;
+        self.sync_total += elapsed;
+        self.last_sync_instant = Instant::now();
+
+        // Record the logical WAL sync here. The writer runner owns the
+        // physical fsync count and latency metrics at the filesystem call
+        // boundary so one barrier is never counted at multiple layers.
+        self.counters.record(|m| {
+            m.record_wal_sync();
+            m.record_wal_fsync_latency(elapsed);
+        });
+
+        if std::env::var_os("MIDGE_TRACE_WAL_SYNC").is_some()
+            && self.sync_calls.is_multiple_of(1000)
+        {
+            let avg_ms =
+                (self.sync_total.as_secs_f64() * 1000.0) / Self::u64_to_f64(self.sync_calls);
+            eprintln!(
+                "[midge] wal.sync: calls={} total_ms={:.2} avg_ms={:.3}",
+                self.sync_calls,
+                self.sync_total.as_secs_f64() * 1000.0,
+                avg_ms
+            );
+        }
+    }
+
+    /// The barrier is done, so a failure from here on leaves the actor unable
+    /// to say what is durable.
+    fn check_after_fsync(&mut self, state: &mut RuntimeState) -> MidgeResult<()> {
+        let checked =
+            Self::after_fsync_boundary().and_then(|()| WalTransitionBoundary::AfterFsync.check());
+        if let Err(error) = &checked {
+            self.fence_transition(state, error.to_string());
+        }
+        checked
+    }
+
+    /// Submit the appended prefix to a sync that runs beside later appends.
+    /// The actor stays open. None when nothing is appended beyond the
+    /// selection or the writer cannot overlap.
+    pub(crate) fn submit_batched_sync(
+        &mut self,
+        state: &mut RuntimeState,
+    ) -> MidgeResult<Option<(WalPendingSync, WalSyncReceipt)>> {
+        let Some(prefix) = self.unselected_prefix() else {
+            return Ok(None);
+        };
+        self.validate_sync_authority(state)?;
+        WalTransitionBoundary::BeforeFsync.check()?;
+        if let Err(error) = Self::sync_failure_boundary() {
+            self.fence_transition(state, error.to_string());
+            return Err(error);
+        }
+        let receipt = self.capture_sync_receipt(state);
+        let timeout = self.storage_io_timeout;
+        let Some(writer) = self.writer() else {
+            return Ok(None);
+        };
+        match writer.submit_overlapped_sync(prefix, timeout) {
+            Ok(pending) => Ok(Some((pending, receipt))),
+            Err(error) => {
+                self.fail_sync(state, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// The appended records that the current selection does not name.
+    fn unselected_prefix(&self) -> Option<WalSyncPrefix> {
+        let writer = self.writer().filter(|writer| writer.overlaps_sync())?;
+        let selected = writer.selected_prefix()?;
+        let end_offset = writer.current_pos();
+        if end_offset == selected.end_offset {
+            return None;
+        }
+        Some(WalSyncPrefix {
+            barrier_id: 1,
+            writer_epoch: selected.writer_epoch,
+            segment_id: selected.segment_id,
+            first_sequence: selected.through.saturating_add(1),
+            last_sequence: writer.tail().last_seq?,
+            end_offset,
+        })
+    }
+
+    /// Publish the receipt of a sync from `submit_batched_sync`. Appends since
+    /// its submission stay counted for the next one.
+    pub(crate) fn finish_batched_sync(
+        &mut self,
+        state: &mut RuntimeState,
+        receipt: WalSyncReceipt,
+        completion: MidgeResult<WalSyncCompletion>,
+        _ticket: &WalSyncTicket,
+    ) -> MidgeResult<()> {
+        self.ensure_filesystem_wal_available(state)?;
+        let completion = match completion {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.fail_sync(state, &error);
+                return Err(error);
+            }
+        };
+        if let Some(writer) = self.writer() {
+            writer.claim_overlapped_sync();
+        }
+        self.record_completed_sync(completion.elapsed);
+        self.check_after_fsync(state)?;
+        self.record_exact_sync_boundary(state, receipt)?;
+        self.check_sync_receipt(state, receipt)?;
+        self.apply_sync_receipt(state, receipt);
+        Ok(())
+    }
+
+    fn fail_sync(&mut self, state: &mut RuntimeState, error: &MidgeError) {
+        if matches!(error, MidgeError::NoSpace(_)) {
+            Self::record_no_space_event(&self.counters);
+        }
+        self.fence_with_cause(
+            state,
+            format!("WAL fsync failed: {error}"),
+            Self::is_authority_failure(error),
+        );
+    }
+
+    /// WAL bytes appended since the sync with this receipt was submitted.
+    pub(crate) fn bytes_appended_after(&self, receipt: &WalSyncReceipt) -> u64 {
+        self.writer().map_or(0, |writer| {
+            writer
+                .current_pos()
+                .saturating_sub(receipt.end_offset.unwrap_or(0))
+        })
     }
 
     pub(super) fn capture_sync_receipt(&self, state: &RuntimeState) -> WalSyncReceipt {
@@ -351,6 +448,20 @@ impl WalActor {
         state: &mut RuntimeState,
         receipt: WalSyncReceipt,
     ) -> MidgeResult<()> {
+        self.check_sync_receipt(state, receipt)?;
+        self.finish_io_transition().inspect_err(|error| {
+            state.mark_persistence_anomaly();
+            tracing::error!(%error, "WAL sync could not return to open state");
+        })?;
+        self.apply_sync_receipt(state, receipt);
+        Ok(())
+    }
+
+    fn check_sync_receipt(
+        &mut self,
+        state: &mut RuntimeState,
+        receipt: WalSyncReceipt,
+    ) -> MidgeResult<()> {
         if state.sequence < receipt.durable_sequence
             || state.wal.pending_writes < receipt.pending_writes
             || self.pending_sync_count < receipt.pending_sync_count
@@ -364,10 +475,10 @@ impl WalActor {
             self.fence_transition(state, error.to_string());
             return Err(error);
         }
-        self.finish_io_transition().inspect_err(|error| {
-            state.mark_persistence_anomaly();
-            tracing::error!(%error, "WAL sync could not return to open state");
-        })?;
+        Ok(())
+    }
+
+    fn apply_sync_receipt(&mut self, state: &mut RuntimeState, receipt: WalSyncReceipt) {
         state
             .wal
             .frontiers
@@ -379,8 +490,6 @@ impl WalActor {
             self.bytes_since_sync -= receipt.bytes_since_sync;
         }
         self.pending_sync_count -= receipt.pending_sync_count;
-
-        Ok(())
     }
 
     // The failpoint expands to an early return only with the `failpoints`

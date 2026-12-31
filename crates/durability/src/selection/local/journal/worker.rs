@@ -23,6 +23,7 @@ use std::time::Duration;
 mod cache;
 pub(in crate::selection) use cache::CacheHandle;
 mod catalog;
+mod overlap;
 pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
 
 impl Journal {
@@ -135,6 +136,9 @@ struct Progress {
     tail: SegmentTail,
     position: u64,
     selected: SelectedWalPrefix,
+    /// The selection of a finished overlapped sync that the caller, who still
+    /// compares against `selected`, has not claimed.
+    unclaimed: Option<SelectedWalPrefix>,
     pressure: HistoryPressure,
     stopped: bool,
 }
@@ -173,6 +177,11 @@ enum Request {
         effect: PendingWriterEffect,
         response: Sender<MidgeResult<WalSyncCompletion>>,
     },
+    OverlappedSync {
+        prefix: WalSyncPrefix,
+        effect: PendingWriterEffect,
+        response: Sender<MidgeResult<WalSyncCompletion>>,
+    },
 }
 
 struct BufferedAppends {
@@ -187,6 +196,8 @@ struct Worker {
     flush_check: std::sync::Weak<catalog::FlushCheck>,
     flush_retirement: Option<catalog::PendingFlushRetirement>,
     progress: Arc<Mutex<Progress>>,
+    /// Absent for a cloud cache, which syncs on this thread.
+    overlap: Option<overlap::Overlap>,
 }
 
 impl Worker {
@@ -299,7 +310,11 @@ impl Worker {
             })?;
         }
         let mut progress = self.progress.lock();
-        progress.selected.sequence_limit = journal.selector.selected.sequence_limit;
+        let limit = journal.selector.selected.sequence_limit;
+        progress.selected.sequence_limit = limit;
+        if let Some(unclaimed) = &mut progress.unclaimed {
+            unclaimed.sequence_limit = limit;
+        }
         Ok(progress.selected)
     }
 
@@ -357,6 +372,15 @@ impl Worker {
     }
 
     fn receive(&mut self, requests: &Receiver<Request>) -> Option<Request> {
+        while let Some(done) = self.overlap.as_ref().and_then(overlap::Overlap::pending) {
+            let outcome = crossbeam::channel::select_biased! {
+                recv(done) -> outcome => outcome,
+                recv(requests) -> request => return request.ok(),
+            };
+            if self.finish_overlapped(outcome) {
+                return None;
+            }
+        }
         if let Log::Cache(cache) = &mut self.log {
             while cache.retry_retirement() {
                 if let Some(request) = cache.next_request(requests).transpose() {
@@ -387,74 +411,22 @@ impl Worker {
 
     fn run(mut self, requests: &Receiver<Request>) {
         while let Some(request) = self.receive(requests) {
-            if let Log::Local(journal) = &self.log {
-                self.retirement.reclaim(journal);
+            // Only an append may run beside an overlapped sync. Everything
+            // else reads or replaces ROOT, or needs the barrier to itself.
+            if !matches!(request, Request::Append { .. }) && self.settle() {
+                break;
             }
-            let failed = match request {
-                Request::Stop => {
-                    self.finish_retirement();
-                    break;
+            if let Log::Local(journal) = &self.log {
+                if !self.overlapping() {
+                    self.retirement.reclaim(journal);
                 }
-                Request::Catalog(request) => self.catalog(request),
-                Request::Spill {
-                    group,
-                    chunks,
-                    effect,
-                    response,
-                } => {
-                    let result = self.append_spill(effect, group, chunks);
-                    let failed = result.is_err();
-                    let _ = response.send(result);
-                    failed
-                }
-                Request::SealCache(request) => self.seal_cache(request),
-                Request::ExtendCache(request) => self.extend_cache(request),
-                Request::Edit {
-                    edit,
-                    effect,
-                    response,
-                } => {
-                    let result = match edit {
-                        Edit::Reserve(through) => self.reserve(through, effect),
-                        Edit::Rotate(expected) => self.rotate(expected, effect),
-                        Edit::Barrier(expected) => self.idle_barrier(expected, effect),
-                    };
-                    let failed = result
-                        .as_ref()
-                        .is_err_and(|err| !matches!(err, MidgeError::Busy(_)));
-                    let _ = response.send(result);
-                    failed
-                }
-                Request::Append {
-                    prefix,
-                    units,
-                    charge,
-                    effect,
-                    response,
-                } => {
-                    let result = self.append(effect, prefix, &units);
-                    cntryl_midge_core::failpoints::fail_point!("midge::wal::before_append_receipt");
-                    drop(units);
-                    drop(charge);
-                    let failed = result.is_err();
-                    let _ = response.send(result);
-                    failed
-                }
-                Request::Sync {
-                    prefix,
-                    effect,
-                    response,
-                } => {
-                    let result = self.sync(effect, prefix);
-                    let failed = result.is_err();
-                    let _ = response.send(result);
-                    failed
-                }
-            };
-            if failed {
+            }
+            if self.handle(request) {
                 break;
             }
         }
+        // Never leave a ROOT replacement running past the writer's lease.
+        self.settle();
         // A queued request owns its completion sender and possibly a lease
         // ticket. Close admission before dropping these requests so callers
         // can observe the failure immediately, even with the writer alive.
@@ -463,10 +435,81 @@ impl Worker {
             drop(request);
         }
     }
+
+    /// Whether the worker must stop after this request.
+    fn handle(&mut self, request: Request) -> bool {
+        match request {
+            Request::Stop => {
+                self.finish_retirement();
+                true
+            }
+            Request::Catalog(request) => self.catalog(request),
+            Request::Spill {
+                group,
+                chunks,
+                effect,
+                response,
+            } => {
+                let result = self.append_spill(effect, group, chunks);
+                let failed = result.is_err();
+                let _ = response.send(result);
+                failed
+            }
+            Request::SealCache(request) => self.seal_cache(request),
+            Request::ExtendCache(request) => self.extend_cache(request),
+            Request::Edit {
+                edit,
+                effect,
+                response,
+            } => {
+                let result = match edit {
+                    Edit::Reserve(through) => self.reserve(through, effect),
+                    Edit::Rotate(expected) => self.rotate(expected, effect),
+                    Edit::Barrier(expected) => self.idle_barrier(expected, effect),
+                };
+                let failed = result
+                    .as_ref()
+                    .is_err_and(|err| !matches!(err, MidgeError::Busy(_)));
+                let _ = response.send(result);
+                failed
+            }
+            Request::Append {
+                prefix,
+                units,
+                charge,
+                effect,
+                response,
+            } => {
+                let result = self.append(effect, prefix, &units);
+                cntryl_midge_core::failpoints::fail_point!("midge::wal::before_append_receipt");
+                drop(units);
+                drop(charge);
+                let failed = result.is_err();
+                let _ = response.send(result);
+                failed
+            }
+            Request::Sync {
+                prefix,
+                effect,
+                response,
+            } => {
+                let result = self.sync(effect, prefix);
+                let failed = result.is_err();
+                let _ = response.send(result);
+                failed
+            }
+            Request::OverlappedSync {
+                prefix,
+                effect,
+                response,
+            } => self.sync_overlapped(effect, prefix, response),
+        }
+    }
 }
 
 struct JournalWriter {
     requests: Sender<Request>,
+    overlaps: bool,
     thread: Option<std::thread::JoinHandle<()>>,
     progress: Arc<Mutex<Progress>>,
     memory: ResourceBudget,
@@ -516,6 +559,7 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
         position: active.end,
         pressure: journal.history_pressure()?,
         stopped: false,
+        unclaimed: None,
         selected: SelectedWalPrefix {
             writer_epoch: root.epoch,
             segment_id: active.segment,
@@ -525,7 +569,13 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
         },
     }));
     let retirement = super::retirement::Retirement::new(active.segment, journal);
+    let overlap = match &log {
+        Log::Local(_) => Some(overlap::Overlap::start()?),
+        Log::Cache(_) => None,
+    };
+    let overlaps = overlap.is_some();
     let worker = Worker {
+        overlap,
         log,
         retirement,
         buffered: None,
@@ -533,10 +583,10 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
         flush_retirement: None,
         progress: progress.clone(),
     };
-    // The WAL actor and the catalog (or private-cache owner) each await one
-    // receipt at a time. Allow both requests to arrive before the worker
-    // wakes, while preserving one FIFO order across publication and append.
-    let (requests, receiver) = bounded(2);
+    // The WAL actor awaits an append while its overlapped sync is queued, and
+    // the catalog (or private-cache owner) awaits one receipt. Allow all three
+    // to arrive before the worker wakes, in one FIFO order.
+    let (requests, receiver) = bounded(3);
     let gate = cntryl_midge_core::failpoints::worker_gate();
     let thread = std::thread::Builder::new()
         .name("midge-journal".into())
@@ -544,6 +594,7 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
         .map_err(MidgeError::Io)?;
     Ok(JournalWriter {
         requests,
+        overlaps,
         thread: Some(thread),
         progress,
         memory,
@@ -717,6 +768,25 @@ impl WalWriter for JournalWriter {
         group: Option<&WriterEffectGroup>,
     ) -> Option<MidgeResult<WalPendingSync>> {
         Some(self.sync(prefix, timeout, group))
+    }
+
+    fn overlaps_sync(&self) -> bool {
+        self.overlaps
+    }
+
+    fn submit_overlapped_sync(
+        &self,
+        prefix: WalSyncPrefix,
+        timeout: Duration,
+    ) -> MidgeResult<WalPendingSync> {
+        self.overlapped_sync(prefix, timeout)
+    }
+
+    fn claim_overlapped_sync(&self) {
+        let mut progress = self.progress.lock();
+        if let Some(selected) = progress.unclaimed.take() {
+            progress.selected = selected;
+        }
     }
 
     fn current_pos(&self) -> u64 {

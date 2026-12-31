@@ -126,6 +126,13 @@ pub(crate) struct PreparedTransactionAppend {
     memory_growth: Option<crate::runtime::memory::MemtableGrowth>,
 }
 
+impl PreparedTransactionAppend {
+    /// Payload bytes this append adds to the WAL.
+    pub(crate) fn wal_bytes(&self) -> usize {
+        self.wal_batch.total_wal_bytes
+    }
+}
+
 /// A streamed transaction whose WAL records are appended but whose durable
 /// sync and memtable publication are owned by the event-loop pipeline.
 pub(crate) struct PreparedSpilledAppend {

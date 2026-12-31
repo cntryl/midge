@@ -14,6 +14,7 @@ use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod buffered;
 mod family;
 mod reservation;
 
@@ -59,6 +60,7 @@ pub(super) struct WalCommitPipeline {
     pending: Option<PendingGroup>,
     grant: Option<reservation::PendingGrant>,
     family: Option<Box<family::PendingFamily>>,
+    buffered_sync: Option<buffered::BufferedSync>,
     deferred: VecDeque<DeferredMutation>,
     memory: ResourceBudget,
     queued_memory: ResourceBudget,
@@ -82,6 +84,7 @@ impl WalCommitPipeline {
             pending: None,
             grant: None,
             family: None,
+            buffered_sync: None,
             deferred: VecDeque::new(),
             memory,
             queued_memory,
@@ -645,6 +648,7 @@ impl EventLoop {
     }
 
     pub(super) fn progress_wal_pipeline(&mut self) {
+        self.progress_buffered_sync();
         self.progress_cache_grant();
         self.progress_cloud_family();
         self.progress_memtable_apply_group();

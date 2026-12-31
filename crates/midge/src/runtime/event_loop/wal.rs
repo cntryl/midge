@@ -123,6 +123,10 @@ impl WalCoordinator {
         if let Some(response_tx) = response_tx {
             event_loop.register_inline_response(request_id, response_tx);
         }
+        // A failure fences the writer, which then refuses the spill.
+        if let Err(error) = event_loop.settle_buffered_sync() {
+            tracing::warn!(%error, "failed to sync batched WAL");
+        }
         let prepared = Self::prepare_spilled_transaction(event_loop, request);
         let (request, touched_cfs) = match prepared {
             Ok(Some(prepared)) => prepared,
@@ -245,6 +249,9 @@ impl WalCoordinator {
         };
         let request_id = request.request_id;
         let touched_cfs = EventLoop::transaction_cf_ids(&request.ops);
+
+        // Before either append path below: both can sync or pass the cap.
+        event_loop.settle_buffered_sync_before_append(request.durability_policy);
 
         // Admission first: memtable preparation reserves flush headroom and
         // may freeze memtables, which a rejected write must not trigger.

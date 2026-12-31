@@ -291,6 +291,27 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
+    /// Whether a sync can run beside later appends.
+    fn overlaps_sync(&self) -> bool {
+        false
+    }
+
+    /// Like `submit_sync_prefix`, but later appends proceed while the barrier
+    /// runs. The writer reports the old selection until
+    /// `claim_overlapped_sync`.
+    fn submit_overlapped_sync(
+        &self,
+        _prefix: WalSyncPrefix,
+        _timeout: Duration,
+    ) -> MidgeResult<WalPendingSync> {
+        Err(MidgeError::Internal(
+            "this WAL writer cannot overlap a sync".into(),
+        ))
+    }
+
+    /// Take over the selection of an overlapped sync that completed.
+    fn claim_overlapped_sync(&self) {}
+
     /// Install the authority fence held around each background storage effect.
     fn set_write_authority(&self, _authority: Option<WriteAuthority>) {}
 

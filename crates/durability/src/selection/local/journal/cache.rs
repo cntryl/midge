@@ -5,7 +5,7 @@ use super::{
     MidgeError, MidgeResult, Namespace, Root, Selector, Transaction, TxnBatchRecord,
     DEFAULT_STORAGE_IO_TIMEOUT,
 };
-use crate::lease::LeaseClock;
+use crate::lease::{Admission, LeaseClock};
 use crate::selection::cache_authority::{CacheAuthority, CacheGrant};
 use crate::selection::{catalog::Encoded, wal::Link, Catalog, Prefix};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -115,6 +115,7 @@ impl CacheJournal {
                 Some(&selector.selected),
                 &next,
                 &selector.syncs,
+                Admission::Join,
             )?;
             selector.selected = next;
             selector.fenced = false;
@@ -210,13 +211,21 @@ impl CacheJournal {
             previous,
             sequence_floor,
         } = prepared;
-        let (log, selector) = match claim {
+        let ((log, sync_file), selector) = match claim {
             CacheClaim::Resume(old, lease, namespace) => {
                 let log = create(fs.as_ref(), &lease, &initial, &bodies, Some(old))?;
                 // Ordinary local successors cannot change their remote ancestor.
                 // Here the new remote grant already selects the entire old WAL.
                 let syncs = crate::wal::syncs::PublicationSyncs::default();
-                super::super::replace(&fs, &lease, namespace, Some(old), &initial, &syncs)?;
+                super::super::replace(
+                    &fs,
+                    &lease,
+                    namespace,
+                    Some(old),
+                    &initial,
+                    &syncs,
+                    Admission::Join,
+                )?;
                 let history = crate::selection::history::Retained::read(fs.as_ref(), &initial)?;
                 (
                     log,
@@ -266,6 +275,7 @@ impl CacheJournal {
                 catalog: families,
                 selector,
                 log,
+                sync_file: Some(sync_file),
                 sequence_floor,
                 selected_through: sequence_floor,
                 frame: Vec::new(),

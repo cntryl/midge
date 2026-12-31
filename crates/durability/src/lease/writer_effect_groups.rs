@@ -57,6 +57,17 @@ pub trait WriterEffectGroups: Send + Sync {
     ) -> Result<(), LeaseError>;
 }
 
+/// How a new root relates to the cohort that exists when it asks.
+#[derive(Clone, Copy)]
+pub(crate) enum Admission {
+    /// Join the live cohort of the same writer, or create one.
+    Join,
+    /// Join or create, and keep the cohort joinable for this root's life.
+    /// For an effect that runs for a long time beside short ones: otherwise
+    /// they wait for it to end once the root that created the cohort leaves.
+    Anchor,
+}
+
 /// Opaque incoming operation scope, separate from an acquisition-stage timeout.
 #[derive(Clone, Default)]
 pub struct WriterEffectGroupContext {
@@ -160,6 +171,7 @@ impl WriterEffectCoordinator {
 
     pub(super) fn begin(
         self: &Arc<Self>,
+        admission: Admission,
         holder: &str,
         epoch: u64,
         timeout: Duration,
@@ -171,7 +183,7 @@ impl WriterEffectCoordinator {
             epoch,
         };
         let deadline = effect_deadline(timeout, &context)?;
-        let (generation, root) = self.admit_root(&key, deadline, &context)?;
+        let (generation, root) = self.admit_root(admission, &key, deadline, &context)?;
         if let Some(generation) = generation {
             let mut admission = AdmissionPermit {
                 coordinator: Arc::clone(self),
@@ -226,6 +238,7 @@ impl WriterEffectCoordinator {
 
     fn admit_root(
         &self,
+        admission: Admission,
         key: &WriterKey,
         deadline: OperationDeadline,
         context: &WriterEffectGroupContext,
@@ -253,6 +266,9 @@ impl WriterEffectCoordinator {
                         unreachable!()
                     };
                     grant.roots.insert(root, thread);
+                    if matches!(admission, Admission::Anchor) {
+                        grant.creator = root;
+                    }
                     return Ok((None, root));
                 }
                 Phase::Active(grant) if grant.key != *key => {

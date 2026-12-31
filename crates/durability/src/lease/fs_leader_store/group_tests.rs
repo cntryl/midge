@@ -468,6 +468,70 @@ fn should_finish_descendant_jobs_when_the_creating_root_has_left() {
 }
 
 #[test]
+fn should_admit_new_roots_when_an_anchoring_root_outlives_the_creating_root() {
+    // Arrange: a long effect joins the cohort that a short one created.
+    let (store, epoch) = owner_store();
+    let mut creator = Some(store.begin_group("writer", epoch, BUDGET).unwrap());
+    let independent = |timeout| {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.begin_group("writer", epoch, timeout).map(drop))
+            .join()
+            .unwrap()
+    };
+
+    // Act: the creator leaves while the long effect is still running.
+    let mut admitted = None;
+    store
+        .with_anchoring_writer_epoch("writer", epoch, BUDGET, &mut || {
+            creator = None;
+            admitted = Some(independent(BUDGET));
+        })
+        .unwrap();
+
+    // Assert
+    assert!(matches!(admitted, Some(Ok(()))), "{admitted:?}");
+    store.begin_group("writer", epoch, BUDGET).unwrap();
+}
+
+#[test]
+fn should_admit_an_append_after_the_transition_when_a_sync_holds_the_cohort() {
+    // Arrange: a sync on its own thread anchors the cohort, and a lease
+    // transition waits behind it.
+    let (store, epoch) = owner_store();
+    let (entered, entering) = mpsc::sync_channel(1);
+    let (finish, finishing) = mpsc::sync_channel::<()>(1);
+    let sync_store = Arc::clone(&store);
+    let sync = std::thread::spawn(move || {
+        sync_store.with_anchoring_writer_epoch("writer", epoch, BUDGET, &mut || {
+            entered.send(()).unwrap();
+            finishing.recv().unwrap();
+        })
+    });
+    entering.recv().unwrap();
+    let transition_store = Arc::clone(&store);
+    let transition = std::thread::spawn(move || transition_store.release_if_owner("other", epoch));
+    store.writer_effects.wait_for_transition_waiters(1);
+    let append_store = Arc::clone(&store);
+    let (admitted, admission) = mpsc::sync_channel(1);
+    let append = std::thread::spawn(move || {
+        let result = append_store.begin_group("writer", epoch, BUDGET).map(drop);
+        admitted.send(result).unwrap();
+    });
+
+    // Act
+    let early = admission.recv_timeout(Duration::from_millis(50));
+    finish.send(()).unwrap();
+
+    // Assert: the append waits its turn and is not refused.
+    assert!(early.is_err(), "{early:?}");
+    let result = admission.recv().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    sync.join().unwrap().unwrap();
+    let _ = transition.join().unwrap();
+    append.join().unwrap();
+}
+
+#[test]
 fn should_keep_transition_fenced_when_an_activated_job_outlives_its_root() {
     // Arrange: root cancellation/drop cannot release a queued or running job.
     let (store, epoch) = owner_store();

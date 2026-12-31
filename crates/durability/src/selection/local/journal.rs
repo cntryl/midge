@@ -5,6 +5,7 @@ use super::{
     MidgeError, MidgeResult, Namespace, Root, Selector, DEFAULT_STORAGE_IO_TIMEOUT, ROOT,
 };
 use super::{Catalog, Genesis};
+use crate::lease::Admission;
 use crate::metadata::{accounted_fs::account_fs, accounting::Operation};
 use crate::selection::table::{DurableTable, FrozenFlush, VerifiedTable};
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
@@ -51,20 +52,85 @@ fn sync_wal_with(
     counters: &CounterSink,
     barrier: impl FnOnce(&mut FileWriter) -> MidgeResult<()>,
 ) -> MidgeResult<crate::selection::Prefix> {
-    log.sync(|file| {
-        cntryl_midge_core::failpoints::fail_point!("midge::wal::before_physical_sync");
-        cntryl_midge_core::failpoints::fail_point!("midge::wal::inject_no_space_on_sync", |_| Err(
-            MidgeError::NoSpace("failpoint: no space on WAL sync".into())
-        ));
-        let started = Instant::now();
-        barrier(file)?;
-        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        counters.record(|metrics| {
-            metrics.record_wal_fsync_ns(nanos);
-            metrics.record_wal_fsync_count();
-        });
-        Ok(())
-    })
+    log.sync(|file| counted_barrier(file, counters, barrier))
+}
+
+fn counted_barrier(
+    file: &mut FileWriter,
+    counters: &CounterSink,
+    barrier: impl FnOnce(&mut FileWriter) -> MidgeResult<()>,
+) -> MidgeResult<()> {
+    cntryl_midge_core::failpoints::fail_point!("midge::wal::before_physical_sync");
+    cntryl_midge_core::failpoints::fail_point!("midge::wal::inject_no_space_on_sync", |_| Err(
+        MidgeError::NoSpace("failpoint: no space on WAL sync".into())
+    ));
+    let started = Instant::now();
+    barrier(file)?;
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    counters.record(|metrics| {
+        metrics.record_wal_fsync_ns(nanos);
+        metrics.record_wal_fsync_count();
+    });
+    Ok(())
+}
+
+/// The barrier that must precede a ROOT naming the synced prefix. With a
+/// `volume`, the directory sync that follows the ROOT replacement completes it.
+fn selection_barrier(file: &mut FileWriter, volume: Option<u64>) -> MidgeResult<()> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(volume) = volume {
+        return file.sync_before_rename(volume).map_err(MidgeError::Io);
+    }
+    let _ = volume;
+    durable(file)
+}
+
+/// A new segment's append handle and a second handle for its barriers. The
+/// second one is open before the first append, so that the operating system
+/// reports every later writeback error on it too.
+fn new_segment(fs: &dyn Fs, id: u64) -> MidgeResult<(Box<dyn File>, FileWriter)> {
+    let path = segment_path(id);
+    let append = new_file(fs, &path)?;
+    let sync = open_persistent_handle(
+        fs,
+        &path,
+        OpenOptions {
+            mode: OpenMode::ReadWrite,
+            create: false,
+            create_new: false,
+            truncate: false,
+        },
+    )
+    .map_err(FsError::into_midge)?;
+    Ok((append, FileWriter::new(sync)))
+}
+
+/// One segment's writer and the handle that syncs it beside further appends.
+type Segment = (SegmentWriter<FileWriter>, FileWriter);
+
+/// A batched barrier and ROOT replacement that run beside later appends.
+pub(super) struct OverlappedSync {
+    file: FileWriter,
+    volume: Option<u64>,
+    counters: CounterSink,
+    root: super::PendingRoot,
+    through: u64,
+}
+
+impl OverlappedSync {
+    /// Both the barrier and the replacement: on some devices the replacement's
+    /// directory sync is the only full flush.
+    pub(super) fn run(&mut self) -> MidgeResult<()> {
+        let volume = self.volume;
+        counted_barrier(&mut self.file, &self.counters, |file| {
+            selection_barrier(file, volume)
+        })?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::wal::inject_overlapped_sync_failure",
+            |_| Err(MidgeError::Io(std::io::Error::other("lost WAL writeback")))
+        );
+        self.root.replace(Admission::Anchor)
+    }
 }
 
 pub(in crate::selection) fn new_file(fs: &dyn Fs, path: &FsPath) -> MidgeResult<Box<dyn File>> {
@@ -87,7 +153,7 @@ fn create(
     initial: &Root,
     records: &super::catalog::Encoded,
     predecessor: Option<&Root>,
-) -> MidgeResult<SegmentWriter<FileWriter>> {
+) -> MidgeResult<Segment> {
     let mut result = Err(invalid("initial WAL creation did not run"));
     lease
         .with_writer_epoch(
@@ -108,7 +174,7 @@ fn create(
                         .active
                         .ok_or_else(|| invalid("missing active prefix"))?;
                     let previous = super::history::anchor(initial);
-                    let file = new_file(fs, &segment_path(prefix.segment))?;
+                    let (file, sync) = new_segment(fs, prefix.segment)?;
                     let mut log = SegmentWriter::start(
                         FileWriter::new(file),
                         initial,
@@ -120,7 +186,7 @@ fn create(
                     }
                     fs.sync_dir(&FsPath::new("."), Durability::Durable)
                         .map_err(FsError::into_midge)?;
-                    Ok(log)
+                    Ok((log, sync))
                 })();
             },
         )
@@ -138,6 +204,8 @@ pub struct Journal {
     pub(super) catalog: Catalog,
     pub(super) selector: Selector,
     log: SegmentWriter<FileWriter>,
+    /// The second handle of the active segment. Absent while a sync owns it.
+    sync_file: Option<FileWriter>,
     counters: CounterSink,
     sequence_floor: u64,
     selected_through: u64,
@@ -177,7 +245,7 @@ fn install(
     next: u64,
     end: u64,
     summary: crate::selection::wal::Summary,
-) -> MidgeResult<SegmentWriter<FileWriter>> {
+) -> MidgeResult<Segment> {
     let current = &selector.selected;
     let publication = candidate.publication;
     let mut pending = Some(summary);
@@ -217,7 +285,7 @@ fn install(
                             "replacement WAL unavailable".into()
                         ))
                     );
-                    let file = new_file(fs, &segment_path(next))?;
+                    let (file, sync) = new_segment(fs, next)?;
                     let mut log =
                         SegmentWriter::start(FileWriter::new(file), current, next, Some(previous))?;
                     candidate.active = Some(sync_wal(&mut log, counters)?);
@@ -229,16 +297,16 @@ fn install(
                     );
                     fs.sync_dir(&FsPath::new("."), Durability::Durable)
                         .map_err(FsError::into_midge)?;
-                    Ok(log)
+                    Ok((log, sync))
                 })();
             },
         )
         .map_err(|e| e.into_writer_effect_error("WAL rotation"))?;
-    let log = result?;
+    let segment = result?;
     candidate.validate_after(current)?;
     selector.fenced = false;
     selector.publish(candidate)?;
-    Ok(log)
+    Ok(segment)
 }
 
 impl Journal {
@@ -269,7 +337,7 @@ impl Journal {
         let (mut initial, catalog, records) = genesis.prepare()?;
         initial.active = Some(initial_prefix(&initial, 1, None)?);
         initial.validate()?;
-        let log = create(fs.as_ref(), lease.as_ref(), &initial, &records, None)?;
+        let (log, sync_file) = create(fs.as_ref(), lease.as_ref(), &initial, &records, None)?;
         let selector = Selector::initialize(fs, lease, claim, initial)?;
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
@@ -278,6 +346,7 @@ impl Journal {
             catalog,
             selector,
             log,
+            sync_file: Some(sync_file),
             counters: CounterSink::default(),
             sequence_floor: 0,
             selected_through: 0,
@@ -331,7 +400,7 @@ impl Journal {
         selector.publish(reserved)?;
         let selected = successor(&selector.selected, restart.publication)?;
         let counters = CounterSink::default();
-        let log = install(&mut selector, &counters, selected, next, end, summary)?;
+        let (log, sync_file) = install(&mut selector, &counters, selected, next, end, summary)?;
         Ok(Self {
             edit_memory: ResourceBudget::new(crate::selection::CONTROL_LIMIT),
             recovered_intents: 0,
@@ -339,6 +408,7 @@ impl Journal {
             catalog,
             selector,
             log,
+            sync_file: Some(sync_file),
             counters,
             sequence_floor,
             selected_through: sequence_floor,
@@ -477,7 +547,7 @@ impl Journal {
         if requires_sync {
             sync_wal(&mut self.log, &self.counters)?;
         }
-        self.log = install(
+        let (log, sync_file) = install(
             &mut self.selector,
             &self.counters,
             candidate,
@@ -485,6 +555,8 @@ impl Journal {
             prefix.end,
             self.log.summary()?,
         )?;
+        self.log = log;
+        self.sync_file = Some(sync_file);
         self.selected_through = self.log.last_sequence().max(self.sequence_floor);
         Ok(&self.selector.selected)
     }
@@ -740,21 +812,59 @@ impl Journal {
     }
 
     fn sync_wal_for_selection(&mut self) -> MidgeResult<()> {
+        let volume = self.ordered_volume();
+        sync_wal_with(&mut self.log, &self.counters, |file| {
+            selection_barrier(file, volume)
+        })
+        .map(drop)
+    }
+
+    /// The volume on which a ROOT replacement may complete the WAL barrier.
+    /// `replace` checks the predecessor and durably syncs this directory after
+    /// replacing ROOT, so Darwin only has to order the WAL before that rename.
+    fn ordered_volume(&self) -> Option<u64> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.selector.selected.remote_ancestor.is_none() {
-            if let Some(volume) = self
+            return self
                 .selector
                 .fs
-                .ordered_publication_volume(&FsPath::new("."))
-            {
-                // Publish checks the predecessor and durably syncs this directory
-                // after replacing ROOT. Darwin orders the WAL before that rename.
-                return sync_wal_with(&mut self.log, &self.counters, |file| {
-                    file.sync_before_rename(volume).map_err(MidgeError::Io)
-                })
-                .map(drop);
-            }
+                .ordered_publication_volume(&FsPath::new("."));
         }
-        sync_wal(&mut self.log, &self.counters).map(drop)
+        None
+    }
+
+    /// Hand the barrier and ROOT replacement of `candidate` to another thread.
+    /// Appends may continue. Every other effect must wait for `finish_overlap`.
+    fn begin_overlap(&mut self, candidate: Root, through: u64) -> MidgeResult<OverlappedSync> {
+        let volume = self.ordered_volume();
+        let root = self.selector.prepare(candidate)?;
+        let file = self
+            .sync_file
+            .take()
+            .ok_or_else(|| invalid("a WAL sync is already in flight"))?;
+        Ok(OverlappedSync {
+            file,
+            volume,
+            counters: self.counters.clone(),
+            root,
+            through,
+        })
+    }
+
+    /// Select the prefix a returned sync covered, or fence on its failure.
+    pub(super) fn finish_overlap(
+        &mut self,
+        sync: OverlappedSync,
+        outcome: MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        self.selector.complete(sync.root, outcome)?;
+        self.selected_through = sync.through;
+        self.sync_file = Some(sync.file);
+        Ok(())
+    }
+
+    /// Fence after a sync whose outcome can no longer arrive.
+    pub(super) fn abandon_overlap(&mut self) {
+        self.selector.fenced = true;
     }
 }
