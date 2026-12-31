@@ -428,6 +428,7 @@ struct PendingCut {
     commits: Option<Arc<CommitLinks>>,
     completed: Sender<MidgeResult<CacheBarrier>>,
     failures: u32,
+    pressure_failures: u32,
     due: Instant,
 }
 
@@ -593,6 +594,7 @@ impl Coordinator {
                 commits,
                 completed,
                 failures: 0,
+                pressure_failures: 0,
                 due: Instant::now(),
             },
             deadline,
@@ -605,6 +607,7 @@ impl Coordinator {
         deadline: &OperationDeadline,
     ) -> Option<PendingCut> {
         let mut retryable_upload = false;
+        let mut retryable_pressure = false;
         let result = self
             .writer
             .drive_publication(&pending.cut, deadline, |writer, upload| {
@@ -632,18 +635,20 @@ impl Coordinator {
                 // After successful staging the writer may submit a control
                 // mutation. A deadline there has an uncertain outcome.
                 if staged.is_ok() {
+                    pending.pressure_failures = 0;
                     self.retrying.store(false, Ordering::Release);
                 }
                 retryable_upload = matches!(
                     staged,
                     Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
-                ) || staged.as_ref().is_err_and(|error| {
+                );
+                retryable_pressure = staged.as_ref().is_err_and(|error| {
                     // Back off only for a staging refusal that can fit when
                     // other work releases memory. Bound this separately from
                     // provider recovery so permanent pressure still surfaces.
                     matches!(error, MidgeError::ResourceLimit(_))
                         && !ResourceBudget::is_capacity_refusal(error)
-                        && pending.failures
+                        && pending.pressure_failures
                             < cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries
                 });
                 staged
@@ -652,11 +657,17 @@ impl Coordinator {
         // uncertain was submitted, and the same cut can be published later.
         retryable_upload |=
             self.writer.check().is_ok() && result.as_ref().err().is_some_and(super::is_temporary);
-        self.retrying.store(retryable_upload, Ordering::Release);
-        if retryable_upload {
+        let retrying = retryable_upload || retryable_pressure;
+        self.retrying.store(retrying, Ordering::Release);
+        if retrying {
             let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
-            pending.failures = pending.failures.saturating_add(1);
-            pending.due = Instant::now() + policy.delay_after(pending.failures);
+            let failures = if retryable_pressure {
+                &mut pending.pressure_failures
+            } else {
+                &mut pending.failures
+            };
+            *failures = failures.saturating_add(1);
+            pending.due = Instant::now() + policy.delay_after(*failures);
             return Some(pending);
         }
         let _ = pending.completed.send(result);

@@ -13,6 +13,21 @@ const FATES: [Fate; 4] = [
     Fate::Late,
 ];
 
+fn unanswered_attempts(first: &RequestId, count: u64) -> Schedule {
+    let failed = (0..count)
+        .map(|offset| {
+            (
+                RequestId {
+                    occurrence: first.occurrence + offset,
+                    ..first.clone()
+                },
+                Fate::FailBefore(Failure::Server),
+            )
+        })
+        .collect();
+    Schedule::Scripted(failed)
+}
+
 struct Fixture {
     cloud: SimulatedObjectStore,
     store: ControlStore,
@@ -312,18 +327,20 @@ fn should_keep_the_writer_when_one_flush_request_fails_temporarily() -> MidgeRes
 fn should_stop_retrying_an_unanswered_namespace_when_open_has_no_deadline() {
     // Arrange
     let first = fixture().cloud.trace()[0].0.clone();
-    let retries = cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries;
-    let failures = (0..=u64::from(retries))
-        .map(|occurrence| {
-            let id = RequestId {
-                occurrence,
-                ..first.clone()
-            };
-            (id, Fate::FailBefore(Failure::Server))
-        })
-        .collect();
-    let cloud = SimulatedObjectStore::versioned(Schedule::Scripted(failures));
-    let store = control(&cloud, &SimulatedClock::new());
+    let cloud = SimulatedObjectStore::versioned(unanswered_attempts(&first, 16));
+    let storage = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new_with_timeout(
+        Arc::new(cloud.process()),
+        "db".into(),
+        Duration::from_millis(200),
+    ));
+    let store = ControlStore::new(
+        storage,
+        cloud_root().database,
+        Arc::new(SimulatedClock::new()),
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+    )
+    .unwrap();
 
     // Act
     let created = store.initialize([7; 16], cloud_root(), &OperationDeadline::unbounded());
@@ -334,6 +351,109 @@ fn should_stop_retrying_an_unanswered_namespace_when_open_has_no_deadline() {
         "the unanswered namespace must exhaust its retries"
     );
     assert!(cloud.image().objects.is_empty());
+}
+
+#[test]
+fn should_finish_cloud_creation_when_the_initial_control_has_a_brief_outage() -> MidgeResult<()> {
+    // Arrange
+    let first = fixture()
+        .cloud
+        .trace()
+        .into_iter()
+        .map(|(id, _)| id)
+        .find(|id| {
+            id.operation == Operation::Put
+                && id
+                    .key
+                    .ends_with(cntryl_midge_core::CloudObjectLayout::LEASE_OBJECT_KEY)
+        })
+        .expect("initial CONTROL write");
+    let cloud = SimulatedObjectStore::versioned(unanswered_attempts(&first, 4));
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::unbounded();
+
+    // Act
+    let writer = store.initialize([7; 16], cloud_root(), &deadline);
+    let opened = store.read(&deadline);
+
+    // Assert
+    let writer = writer.expect("the creator must finish its own recoverable publication");
+    assert_eq!(&opened?, writer.read_selection()?.root());
+    writer.release(&deadline)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_retry_wal_upload_pressure_after_provider_errors() -> MidgeResult<()> {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    };
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (_, requests) = sealed_publication(None);
+    let first = requests
+        .into_iter()
+        .find(|id| id.operation == Operation::Put && id.key.contains("/wal/"))
+        .expect("sealed WAL upload request");
+    let cloud = SimulatedObjectStore::versioned(unanswered_attempts(&first, 3));
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])?
+        .into_writer(ResourceBudget::new(1024 * 1024))?;
+    let uploads = ResourceBudget::new(1024 * 1024);
+    let owner = writer.into_cache_owner(uploads.clone(), TIMEOUT)?;
+    append_one(worker.as_ref(), 1);
+    let attempts = Arc::new(AtomicU32::new(0));
+    let calls = attempts.clone();
+    let held = Mutex::new(None);
+    fail::cfg_callback("midge::cloud::before_wal_upload", move || {
+        match calls.fetch_add(1, Ordering::AcqRel) {
+            3 => {
+                *held.lock().unwrap() =
+                    Some(uploads.reserve(uploads.limit(), "upload pressure").unwrap());
+            }
+            4 => drop(held.lock().unwrap().take()),
+            _ => {}
+        }
+    })
+    .unwrap();
+
+    // Act
+    let seal = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
+    let publication = seal.publication.recv_timeout(TIMEOUT).unwrap();
+    fail::remove("midge::cloud::before_wal_upload");
+
+    // Assert
+    assert_eq!(
+        cloud
+            .trace()
+            .iter()
+            .filter(|(_, fate)| *fate == Fate::FailBefore(Failure::Server))
+            .count(),
+        3
+    );
+    let committed = publication.expect("the original cut must survive the temporary pressure");
+    assert_eq!(committed.next, seal.next);
+    assert_eq!(committed.tip.unwrap().last_sequence, 3);
+    assert_eq!(attempts.load(Ordering::Acquire), 5);
+    append_one(worker.as_ref(), 4);
+    let next = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
+    let next = next.publication.recv_timeout(TIMEOUT).unwrap()?;
+    assert_eq!(next.tip.unwrap().last_sequence, 6);
+    drop(worker);
+    owner.release(&deadline)?;
+    let mut rows = Vec::new();
+    store.replay(&deadline, |_, row| {
+        rows.push(row.seq);
+        Ok(())
+    })?;
+    assert_eq!(rows, [2, 5]);
+    Ok(())
 }
 
 #[test]

@@ -689,6 +689,15 @@ impl ControlStore {
         }
         // Reject a bad request before touching the provider.
         genesis.prepare()?;
+        // Once creation can leave a namespace marker, only this attempt
+        // can complete it. Give its reconciled writes an I/O budget even
+        // when the caller has no aggregate deadline for open and recovery.
+        let creation_deadline = if deadline.is_bounded() {
+            *deadline
+        } else {
+            OperationDeadline::from_budget(self.stores.control.callback_timeout())
+        };
+        let deadline = &creation_deadline;
         self.claim_namespaces(Purpose::Shared, attempt, deadline)?;
         let io = self.io(deadline).control;
         let (root, catalog, selected) = until_answered(deadline, || {
