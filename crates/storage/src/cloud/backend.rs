@@ -146,7 +146,7 @@ fn normalize_range_read_headers(
     expected: &StorageObjectMetadata,
 ) -> Result<Vec<(String, String)>, CloudError> {
     let (identity_name, identity_value) =
-        crate::conditional_object_identity(&expected.etag, expected.generation.as_deref())
+        crate::conditional_object_identity(&expected.etag, expected.gcs_generation())
             .ok_or_else(|| CloudError::Protocol("range request lacks object identity".into()))?;
     if range.start >= range.end || range.end > expected.size {
         return Err(CloudError::Protocol("invalid object byte range".into()));
@@ -174,8 +174,7 @@ fn normalize_range_read_headers(
             && (value.trim() == "*" || value.trim() == expected.etag.trim()))
             || (name.eq_ignore_ascii_case("x-goog-if-generation-not-match")
                 && expected
-                    .generation
-                    .as_deref()
+                    .gcs_generation()
                     .is_some_and(|generation| generation.trim() == value.trim()))
         {
             return Err(CloudError::PreconditionFailed(
@@ -188,7 +187,7 @@ fn normalize_range_read_headers(
             let selected = if name.eq_ignore_ascii_case("if-match") {
                 Some(expected.etag.as_str())
             } else {
-                expected.generation.as_deref()
+                expected.gcs_generation()
             };
             if selected.is_none_or(|selected| {
                 selected.trim().is_empty() || selected.trim() != value.trim()

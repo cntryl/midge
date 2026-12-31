@@ -4,7 +4,7 @@ use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_core::common::MidgeResult;
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_storage::providers::multipart_contract_tests::{
-    upload_fixture, Protocol, UploadFault, UploadPath,
+    upload_fixture, Protocol, UploadFault,
 };
 use cntryl_midge_table::sst::SstFactory;
 
@@ -12,7 +12,7 @@ fn finalized_sst_source(directory: &std::path::Path) -> MidgeResult<(Vec<u8>, u6
     let fs = std::sync::Arc::new(
         cntryl_midge_core::io::RealFs::new(directory).map_err(FsError::into_midge)?,
     );
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+    let factory = crate::compaction::v12_test_factory::V12Factory::new(fs.clone(), 4096);
     let mut writer = factory.create_for_compaction(ResourceBudget::new(64 * 1024 * 1024))?;
     let mut value = vec![0_u8; 4096];
     let mut random = 0x9e37_79b9_u32;
@@ -32,15 +32,13 @@ fn finalized_sst_source(directory: &std::path::Path) -> MidgeResult<(Vec<u8>, u6
             None,
         )?;
     }
-    let finalized = writer
-        .finish_to_path_with_summary(std::path::Path::new("source"))?
-        .expect("filesystem writer returns finalized SST identity");
+    writer.finish_to_path(std::path::Path::new("source"))?;
+    let finalized = crate::compaction::v12_test_factory::summarize(fs, "source")?;
+    let bytes = std::fs::read(directory.join("source"))?;
     assert!(finalized.size_bytes >= (cntryl_midge_storage::FILE_UPLOAD_PART_BYTES * 2) as u64);
-    Ok((
-        std::fs::read(directory.join("source"))?,
-        finalized.size_bytes,
-        finalized.content_crc32c,
-    ))
+    assert_eq!(finalized.size_bytes, bytes.len() as u64);
+    let checksum = crc32c::crc32c(&bytes);
+    Ok((bytes, finalized.size_bytes, checksum))
 }
 
 #[test]
@@ -54,12 +52,7 @@ fn should_stream_finalized_sst_once_when_native_providers_publish_files() -> Mid
     ] {
         // Act: publish through the native multipart path.
         // Assert: the fixture checks exact bytes and one source pass.
-        upload_fixture(
-            protocol,
-            UploadFault::None,
-            UploadPath::Provider,
-            finalized_sst_source,
-        )?;
+        upload_fixture(protocol, UploadFault::None, finalized_sst_source)?;
     }
     Ok(())
 }
@@ -74,14 +67,9 @@ fn should_reject_changed_finalized_files_before_commit_when_streaming_upload_rea
         Protocol::GcsJson,
         Protocol::GcsXml,
     ] {
-        // Act: try to publish the mutated file through hybrid storage.
+        // Act: try to publish the mutated file.
         // Assert: the fixture requires rejection before the object is committed.
-        upload_fixture(
-            protocol,
-            UploadFault::MutatedSource,
-            UploadPath::Hybrid,
-            finalized_sst_source,
-        )?;
+        upload_fixture(protocol, UploadFault::MutatedSource, finalized_sst_source)?;
     }
     Ok(())
 }

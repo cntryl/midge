@@ -3,6 +3,45 @@
 pub mod crash;
 pub mod metadata_fixtures;
 
+/// Read the simulator's selected remote history independently of the cache.
+pub fn selected_cloud_root(
+    directory: &std::path::Path,
+) -> cntryl_midge_durability::selection::Root {
+    use cntryl_midge_storage::{cloud::CloudStorage, simulated::SimulatedCloud};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let timeout = Duration::from_secs(20);
+    let objects = SimulatedCloud::Host(directory.join("cloud_store"))
+        .open_existing()
+        .unwrap()
+        .expect("shared objects");
+    selected_remote_root(Arc::new(CloudStorage::from_object_store(objects, timeout)))
+}
+
+pub fn selected_remote_root(
+    cloud: std::sync::Arc<cntryl_midge_storage::cloud::CloudStorage>,
+) -> cntryl_midge_durability::selection::Root {
+    use cntryl_midge_core::OperationDeadline;
+    use cntryl_midge_durability::selection::remote::{ControlStore, RemoteStores};
+    use std::sync::Arc;
+
+    let timeout = Duration::from_secs(20);
+    let deadline = OperationDeadline::from_budget(timeout);
+    let stores = RemoteStores::new(cloud.clone(), cloud.clone(), cloud);
+    ControlStore::probe(
+        stores,
+        Arc::new(cntryl_midge::SystemClock),
+        timeout,
+        Duration::ZERO,
+        &deadline,
+    )
+    .unwrap()
+    .expect("claimed cloud")
+    .read(&deadline)
+    .expect("verified shared selection")
+}
+
 #[cfg(feature = "sqrzl-tests")]
 use cntryl_midge_storage::test_support::sqrzl;
 
@@ -88,6 +127,12 @@ impl MidgeOptions {
     }
 
     pub fn to_open_options(&self) -> OpenOptions {
+        self.open_builder()
+            .build()
+            .expect("build test open options")
+    }
+
+    pub fn open_builder(&self) -> cntryl_midge::OpenOptionsBuilder {
         let storage = match &self.storage_mode {
             StorageMode::Memory => Storage::InMemory,
             StorageMode::LocalDisk { db_path } => Storage::Local {
@@ -131,7 +176,7 @@ impl MidgeOptions {
         if let Some(timeout) = self.shutdown_cloud_drain_timeout {
             open_opts = open_opts.shutdown_cloud_drain_timeout_for_testing(timeout);
         }
-        open_opts.build().expect("build test open options")
+        open_opts
     }
 }
 
@@ -328,11 +373,16 @@ pub fn bulk_put(
     Ok(())
 }
 
-/// Segment files in the local WAL directory of the database at `db_path`,
-/// ordered by id. `wal/LEDGER` and anything else that is not a segment is
-/// left out.
+/// Physical FORMAT 12 WAL files ordered by segment ID. A host simulator
+/// stores the private selection in the cache beside its provider objects.
 pub fn wal_segment_files(db_path: &std::path::Path) -> Vec<(u64, PathBuf)> {
-    let entries = match std::fs::read_dir(db_path.join("wal")) {
+    let cache = db_path.join("cache");
+    let root = if !db_path.join("NAMESPACE").is_file() && cache.join("NAMESPACE").is_file() {
+        cache.as_path()
+    } else {
+        db_path
+    };
+    let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => panic!("read WAL directory {}: {error}", db_path.display()),
@@ -342,19 +392,16 @@ pub fn wal_segment_files(db_path: &std::path::Path) -> Vec<(u64, PathBuf)> {
         .filter(|entry| entry.file_type().expect("WAL file type").is_file())
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            Some((
-                cntryl_midge::__internal::wal::parse_segment_file_name(&name)?,
-                entry.path(),
-            ))
+            let id = name.strip_prefix("WAL-")?.parse().ok()?;
+            (name == cntryl_midge_durability::selection::local::segment_path(id).0)
+                .then(|| (id, entry.path()))
         })
         .collect();
     segments.sort();
     segments
 }
 
-/// The open WAL segment of the local database at `db_path`: its newest
-/// segment file, which is the segment ledger's open segment unless a crash
-/// left an unrecorded one past it.
+/// Newest physical WAL in a fixture with no abandoned successor files.
 pub fn open_wal_segment(db_path: &std::path::Path) -> PathBuf {
     wal_segment_files(db_path)
         .pop()
@@ -364,9 +411,7 @@ pub fn open_wal_segment(db_path: &std::path::Path) -> PathBuf {
 
 /// The WAL segment a new local database at `db_path` appends to first.
 pub fn first_wal_segment(db_path: &std::path::Path) -> PathBuf {
-    db_path
-        .join("wal")
-        .join(cntryl_midge::__internal::wal::segment_file_name(1))
+    db_path.join(cntryl_midge_durability::selection::local::segment_path(1).0)
 }
 
 /// Sealed WAL segment files of the local database at `db_path`: every

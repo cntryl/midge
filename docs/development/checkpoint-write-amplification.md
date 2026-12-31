@@ -32,10 +32,12 @@ processes on three fresh hosted Ubuntu runners: nine preregistered attempts.
 
 Each cycle commits one transaction with `WriteOptions::sync()` and explicitly
 flushes its selected family. Values are deterministic 1 KiB pseudorandom
-payloads; keys and encoding overhead are additional bytes. Families rotate in
-cell B. The first ceiling-rounded 10% of cycles is warmup. Compaction remains
-enabled and at least one genuine compaction must complete inside the measured
-ingestion window. Resolved options and actual completion counts are retained.
+payloads. Families rotate in cell B. In the FORMAT 12 comparison, each
+family's keys sort by row first and cycle second. Consecutive flushes within
+the family cover overlapping key ranges with unique keys. The first
+ceiling-rounded 10% of cycles is warmup. At least one rewrite must publish
+inside the measured ingestion window, as confirmed by the rewrite publication
+counter. Resolved options and actual completion counts are retained.
 Typed pre-admission `WriteStall` is retried by reconstructing the exact same
 transaction and using the public stall waiter. One allowance is captured
 before the first attempt: the earlier of 30 seconds and the original 15-minute
@@ -96,6 +98,11 @@ Persistent failed, abandoned or incomplete metadata/checkpoint operations
 invalidate the measurement even when their origin is forced. The original
 and reopened final owner snapshots must pass the same integrity checks after
 owned shutdown. Later forced costs stay outside the measured ratios.
+The engine control at `daee6bbc` uses FORMAT 11 with V6 SSTs. It and the
+FORMAT 12 candidate use `selected_root_v1` receipts.
+Each ordinary local flush must have two durable catalog stages and one
+installed checkpoint. The checkpoint histogram covers both stage attempts.
+The historical journal-truncation receipts retain their original interpretation.
 Every report retains all nine rows and their invalid reasons. A new workflow
 attempt preserves its own run/attempt identity; do not silently replace a
 failed repeat or select favorable repeats from different campaigns.

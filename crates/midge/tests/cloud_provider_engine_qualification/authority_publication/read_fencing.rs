@@ -1,4 +1,4 @@
-//! Native independent-cache successor reclamation invalidates predecessor reads.
+//! Native independent-cache takeover fences predecessor reads across reclamation.
 use super::*;
 use cntryl_midge::{ColumnFamilyHandle, IteratorState};
 
@@ -18,8 +18,8 @@ fn seed_predecessor_rows(predecessor: &Engine, cf: &ColumnFamilyHandle) {
     predecessor.flush_cf(cf).unwrap();
 }
 
-fn persisted_snapshot_objects(proxy: &Proxy) -> Vec<String> {
-    let original_objects: Vec<_> = proxy
+fn uploaded_tables(proxy: &Proxy) -> Vec<String> {
+    let objects: Vec<_> = proxy
         .control
         .observations()
         .into_iter()
@@ -30,14 +30,11 @@ fn persisted_snapshot_objects(proxy: &Proxy) -> Vec<String> {
         })
         .map(|event| event.path)
         .collect();
-    assert_ne!(original_objects.len(), 0);
-    for path in &original_objects {
-        assert_ne!(signed_s3_request("GET", path, &[]).unwrap().len(), 0);
-    }
-    original_objects
+    assert_ne!(objects.as_slice(), &[] as &[String]);
+    objects
 }
 
-fn reclaim_predecessor_objects(successor: &Engine, proxy: &Proxy, original_objects: &[String]) {
+fn reclaim_successor_inputs(successor: &Engine, proxy: &Proxy) {
     let successor_cf = default_cf(successor);
     for round in 0..2_u8 {
         let mut write = successor
@@ -55,14 +52,15 @@ fn reclaim_predecessor_objects(successor: &Engine, proxy: &Proxy, original_objec
         write.commit(WriteOptions::cloud_strict()).unwrap();
         successor.flush_cf(&successor_cf).unwrap();
     }
+    let inputs = uploaded_tables(proxy);
     successor.compact_all().unwrap();
     let cleanup_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let observations = proxy.control.observations();
-        if original_objects.iter().all(|path| {
+        if inputs.iter().all(|path| {
             observations.iter().any(|event| {
                 event.method == "DELETE"
-                    && event.path == *path
+                    && proxy::object_path(&event.path) == path.as_str()
                     && matches!(event.status, Some(200 | 204))
             })
         }) {
@@ -70,9 +68,32 @@ fn reclaim_predecessor_objects(successor: &Engine, proxy: &Proxy, original_objec
         }
         assert!(
             Instant::now() < cleanup_deadline,
-            "all original remote SSTs must actually be deleted"
+            "the successor must reclaim all of its retired input SSTs"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+    for path in inputs {
+        assert_current_object_absent(&path);
+    }
+}
+
+fn remove_unselected_predecessor_objects(successor: &Engine, inherited: &[(String, Vec<u8>)]) {
+    let layout = successor.metrics().get_storage_layout().unwrap();
+    for (path, bytes) in inherited {
+        let name = Path::new(path).file_name().unwrap();
+        assert!(
+            layout
+                .levels
+                .iter()
+                .flat_map(|level| &level.files)
+                .all(|file| std::ffi::OsStr::new(&file.name) != name),
+            "predecessor SST {path} remains selected by the successor"
+        );
+        assert_eq!(&signed_s3_request("GET", path, &[]).unwrap(), bytes);
+        // The successor cannot reclaim inherited tables. Remove the retired
+        // fixture object explicitly to test the frozen reader's failure path.
+        signed_s3_request("DELETE", path, &[]).unwrap();
+        assert_current_object_absent(path);
     }
 }
 
@@ -96,7 +117,7 @@ fn open_read_predecessor(
 }
 
 #[test]
-fn should_fence_predecessor_reads_when_successor_reclaims_remote_snapshot_files() {
+fn should_fence_predecessor_reads_when_retired_remote_snapshot_files_are_removed() {
     // Arrange: real strict ACKs and a frozen snapshot before lease loss.
     require_sqrzl("native-read-fencing");
     let directory = tempfile::tempdir().unwrap();
@@ -111,8 +132,15 @@ fn should_fence_predecessor_reads_when_successor_reclaims_remote_snapshot_files(
     );
     let cf = default_cf(&predecessor);
     seed_predecessor_rows(&predecessor, &cf);
-    let original_objects = persisted_snapshot_objects(&predecessor_proxy);
-    let original_catalog = WalPublicationCatalog::decode(&catalog(&bucket, "db")).unwrap();
+    let inherited: Vec<_> = uploaded_tables(&predecessor_proxy)
+        .into_iter()
+        .map(|path| {
+            let bytes = signed_s3_request("GET", &path, &[]).unwrap();
+            assert_ne!(bytes.as_slice(), &[] as &[u8]);
+            (path, bytes)
+        })
+        .collect();
+    let original_root = selected_root(&bucket, "db");
     let frozen = predecessor
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .unwrap();
@@ -129,7 +157,7 @@ fn should_fence_predecessor_reads_when_successor_reclaims_remote_snapshot_files(
         .put(b"rejected".to_vec(), b"uncommitted".to_vec(), None)
         .unwrap();
 
-    // Act: deny renewal transport, wait for real expiry, then reclaim remotely.
+    // Act: deny renewal transport, wait for expiry, then compact and reclaim.
     predecessor_proxy.control.stop_renewals();
     loss_rx.recv_timeout(WAIT).expect("actual authority loss");
     assert!(matches!(
@@ -145,11 +173,11 @@ fn should_fence_predecessor_reads_when_successor_reclaims_remote_snapshot_files(
     .build()
     .unwrap();
     let mut successor = open_successor(&successor_options);
-    reclaim_predecessor_objects(&successor, &successor_proxy, &original_objects);
+    reclaim_successor_inputs(&successor, &successor_proxy);
+    remove_unselected_predecessor_objects(&successor, &inherited);
 
     // Assert: explicit sticky Fenced replaces successful or misleading stale reads.
-    let successor_catalog = WalPublicationCatalog::decode(&catalog(&bucket, "db")).unwrap();
-    assert!(successor_catalog.fencing_epoch() > original_catalog.fencing_epoch());
+    assert!(selected_root(&bucket, "db").epoch > original_root.epoch);
     for key in [b"row-000".as_slice(), b"row-031", b"missing"] {
         assert!(matches!(frozen.get(key), Err(MidgeError::Fenced(_))));
     }

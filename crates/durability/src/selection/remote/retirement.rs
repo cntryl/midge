@@ -1,0 +1,398 @@
+//! Only a confirmed replacement can retire its predecessor. The worker
+//! forgets candidates on ambiguous evidence: leaking an unreachable object
+//! is safe, deleting a possibly live generation is not.
+use super::{
+    Arc, Catalog, CloudStorage, Duration, Fingerprint, Identity, Instant, MidgeResult,
+    ObjectMetadata, OperationDeadline, ResourceBudget, Writer,
+};
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use parking_lot::Mutex;
+use std::{collections::BTreeSet, sync::Weak};
+
+mod objects;
+mod sweep;
+#[cfg(test)]
+mod tests;
+
+const IDLE_SLICE: Duration = Duration::from_millis(50);
+/// Every publication replaces a root, and most replace a history page. Each
+/// sweep checks its authority first, so let these small objects collect.
+const CHAIN_BATCH: usize = 32;
+const SWEEP_LIMIT: usize = 256;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Unpublished proofs are dropped together if the CAS is refused or uncertain.
+pub(super) struct WalBatch {
+    segments: Vec<Candidate>,
+    pages: super::history::Pages,
+}
+
+pub(super) struct Cut {
+    generation: u64,
+    _charge: ResourceReservation,
+}
+
+#[derive(Clone)]
+pub(super) enum Tier {
+    Wal,
+    History,
+    Control,
+    Root,
+    Table(Identity, Weak<()>),
+}
+
+struct Candidate {
+    previous: u64,
+    tier: Tier,
+    key: String,
+    metadata: ObjectMetadata,
+    digest: Fingerprint,
+    verification: objects::Verification,
+    _charge: ResourceReservation,
+}
+
+impl Candidate {
+    fn ready(&self, oldest: u64) -> bool {
+        self.previous < oldest
+            && match &self.tier {
+                Tier::Table(_, readers) => readers.strong_count() == 0,
+                _ => true,
+            }
+    }
+
+    fn is_chain(&self) -> bool {
+        matches!(self.tier, Tier::Root | Tier::History)
+    }
+}
+
+pub(super) struct Retirement {
+    memory: ResourceBudget,
+    windows: ResourceBudget,
+    cuts: Mutex<Vec<Weak<Cut>>>,
+    pending: Vec<Candidate>,
+    /// Confirmed deletions whose catalog entries are still selected.
+    deleted: BTreeSet<Identity>,
+    /// Selected history pages that this writer uploaded.
+    pages: Vec<(crate::selection::Reference, ObjectMetadata)>,
+    /// The current root came from this writer. A predecessor may still have
+    /// readers for its own.
+    owns_root: bool,
+    sweep: Option<sweep::Sweep>,
+    next_check: Option<Instant>,
+    not_before: Option<Instant>,
+}
+
+impl Retirement {
+    pub(super) fn new(memory: &ResourceBudget) -> Self {
+        Self {
+            memory: memory.clone(),
+            windows: objects::window_budget(memory),
+            cuts: Mutex::default(),
+            pending: Vec::new(),
+            deleted: BTreeSet::new(),
+            pages: Vec::new(),
+            owns_root: false,
+            sweep: None,
+            next_check: None,
+            not_before: None,
+        }
+    }
+
+    pub(super) fn pin(&self, generation: u64) -> MidgeResult<Arc<Cut>> {
+        let charge = self.memory.reserve(
+            size_of::<Cut>() + 4 * size_of::<usize>(),
+            "cloud catalog pin",
+        )?;
+        let cut = Arc::new(Cut {
+            generation,
+            _charge: charge,
+        });
+        let mut cuts = self.cuts.lock();
+        cuts.retain(|pin| pin.strong_count() > 0);
+        cuts.push(Arc::downgrade(&cut));
+        Ok(cut)
+    }
+
+    pub(super) fn defer(
+        &mut self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        metadata: ObjectMetadata,
+        digest: Fingerprint,
+    ) {
+        if let Ok(Some(proof)) = self.prepare(previous, tier, key, metadata, digest) {
+            self.pending.push(proof);
+        }
+    }
+
+    pub(super) fn defer_wal(&mut self, previous: u64, batch: WalBatch) {
+        self.pending.extend(batch.segments);
+        self.defer_history(previous, batch.pages);
+    }
+
+    /// Retire this writer's pages that the confirmed chain no longer names.
+    pub(super) fn defer_history(&mut self, previous: u64, pages: super::history::Pages) {
+        self.pages.extend(pages.stored);
+        let (selected, replaced) = std::mem::take(&mut self.pages)
+            .into_iter()
+            .partition(|(page, _)| pages.chain.contains(page));
+        self.pages = selected;
+        for (page, metadata) in replaced {
+            self.defer(
+                previous,
+                Tier::History,
+                crate::selection::history::history_path(page.id).0,
+                metadata,
+                page.digest,
+            );
+        }
+    }
+
+    pub(super) fn defer_root(&mut self, previous: u64, replaced: super::Selected) {
+        if std::mem::replace(&mut self.owns_root, true) {
+            self.defer(
+                previous,
+                Tier::Root,
+                super::Selected::key(replaced.digest),
+                ObjectMetadata {
+                    size: replaced.length,
+                    etag: replaced.etag,
+                    generation: replaced.generation,
+                },
+                replaced.digest,
+            );
+        }
+    }
+
+    fn prepare(
+        &self,
+        previous: u64,
+        tier: Tier,
+        key: String,
+        metadata: ObjectMetadata,
+        digest: Fingerprint,
+    ) -> MidgeResult<Option<Candidate>> {
+        // Without a version, the object cannot be told from a replacement.
+        if metadata.generation.is_none() {
+            return Ok(None);
+        }
+        // Include the retained digest state and growth in both queues.
+        let slots = if matches!(tier, Tier::Wal) { 4 } else { 2 };
+        let bytes = slots * size_of::<Candidate>()
+            + key.capacity()
+            + metadata.etag.capacity()
+            + metadata
+                .generation
+                .as_ref()
+                .map_or(0, |version| version.id().len());
+        let charge = self.memory.reserve(bytes, "retired cloud object")?;
+        Ok(Some(Candidate {
+            previous,
+            tier,
+            key,
+            metadata,
+            digest,
+            verification: objects::Verification::default(),
+            _charge: charge,
+        }))
+    }
+
+    pub(super) fn defer_tables(
+        &mut self,
+        previous: u64,
+        catalog: &mut Catalog,
+        cloud: &Arc<CloudStorage>,
+    ) {
+        for table in catalog.retired_tables_mut() {
+            if let Some((readers, metadata)) = table.take_retirement(cloud) {
+                self.defer(
+                    previous,
+                    Tier::Table(table.id().table, readers),
+                    table.id().remote_key(),
+                    metadata,
+                    table.digest(),
+                );
+            }
+        }
+    }
+
+    pub(super) fn prunable(&mut self, catalog: &Catalog) -> Vec<Identity> {
+        // A catalog edit can follow a finished sweep before the coordinator
+        // next goes idle. Use the confirmed deletions in this publication.
+        self.collect_sweep();
+        self.deleted.retain(|id| catalog.retired(*id));
+        catalog.prunable(&self.deleted, |id| {
+            self.pending
+                .iter()
+                .any(|entry| matches!(&entry.tier, Tier::Table(table, _) if *table == id))
+                || self.sweep.as_ref().is_some_and(|sweep| sweep.holds(id))
+        })
+    }
+
+    pub(super) fn wake(&mut self) -> Option<Instant> {
+        if self.sweep.is_none() && !self.is_due() {
+            self.next_check = None;
+            return None;
+        }
+        // Keep the same deadline while the mailbox is handling requests.
+        let check = *self
+            .next_check
+            .get_or_insert_with(|| Instant::now() + IDLE_SLICE);
+        Some(self.not_before.map_or(check, |retry| retry.max(check)))
+    }
+
+    fn is_due(&self) -> bool {
+        self.pending.len() >= CHAIN_BATCH || self.pending.iter().any(|entry| !entry.is_chain())
+    }
+
+    fn oldest_cut(&mut self) -> u64 {
+        self.cuts
+            .get_mut()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|cut| cut.generation)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Take the objects that no reader, cache or current root can need.
+    fn take_ready(&mut self, limit: u64) -> Vec<Candidate> {
+        let limit = self.oldest_cut().min(limit);
+        let mut ready = Vec::new();
+        let mut index = 0;
+        while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
+            if self.pending[index].ready(limit) {
+                ready.push(self.pending.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        if self.pending.len() < self.pending.capacity() / 4 {
+            self.pending.shrink_to_fit();
+        }
+        ready
+    }
+
+    fn collect_sweep(&mut self) {
+        let Some(sweep) = self.sweep.take_if(|sweep| sweep.is_finished()) else {
+            return;
+        };
+        let outcome = sweep.finish();
+        self.deleted.extend(outcome.deleted);
+        self.not_before = (!outcome.retry.is_empty()).then(|| Instant::now() + RETRY_DELAY);
+        self.pending.extend(outcome.retry);
+    }
+}
+
+impl Writer {
+    pub(super) fn stage_wal_retirement(
+        &mut self,
+        candidate: &mut super::Root,
+        catalog: &Catalog,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<Option<WalBatch>> {
+        let store = self.store.clone();
+        let mut covered = Vec::new();
+        let pages = self.while_renewing(|| {
+            let io = store.io(deadline).wal;
+            super::history::retire(&io, candidate, catalog, |prefix, metadata| {
+                covered.push((prefix, metadata.clone()));
+                Ok(())
+            })
+        })?;
+        let mut batch = Vec::new();
+        for (prefix, metadata) in covered {
+            // A predecessor may still have readers for its own segments.
+            if prefix.segment > self.segment_floor {
+                if let Some(proof) = self.retirement.prepare(
+                    self.selected.generation,
+                    Tier::Wal,
+                    super::history::key(prefix),
+                    metadata,
+                    prefix.digest,
+                )? {
+                    batch.push(proof);
+                }
+            }
+        }
+        Ok(pages.map(|pages| WalBatch {
+            segments: batch,
+            pages,
+        }))
+    }
+
+    /// Give reclamation a scheduled turn between control commands. Provider
+    /// checks and deletions run separately from commits and renewals.
+    pub(super) fn reclaim_due(&mut self, deadline: &OperationDeadline) {
+        // Poll or retry with a new interval after this turn, including while
+        // a sweep is in flight or all pending objects are pinned.
+        self.retirement.next_check = None;
+        self.retirement.collect_sweep();
+        if self.retirement.sweep.is_none()
+            && self.retirement.is_due()
+            && self
+                .retirement
+                .not_before
+                .is_none_or(|retry| retry <= Instant::now())
+        {
+            self.start_sweep(deadline);
+        }
+    }
+
+    pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
+        while deadline.remaining() >= IDLE_SLICE {
+            self.retirement.collect_sweep();
+            if self.retirement.sweep.is_none()
+                && (self.retirement.not_before.is_some() || !self.start_sweep(deadline))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn start_sweep(&mut self, deadline: &OperationDeadline) -> bool {
+        // A private restart validates the entire ancestor catalog, including
+        // its table inventory and WAL. Advance the private pin durably before
+        // freeing any of it, using the normal journal deadline. A live
+        // inspection still compares that private pin, so wait for it to end.
+        let oldest = self.retirement.oldest_cut();
+        if self.current.recovering_cache.is_some()
+            || Arc::strong_count(&self.inspections) > 1
+            || !self
+                .retirement
+                .pending
+                .iter()
+                .any(|entry| entry.ready(oldest))
+        {
+            return false;
+        }
+        if self.cache_generation < self.selected.generation && self.refresh_cache(deadline).is_err()
+        {
+            return false;
+        }
+        let limit = self.cache_generation.min(self.selected.generation);
+        let mut ready = self.retirement.take_ready(limit);
+        ready.retain(|candidate| match &candidate.tier {
+            Tier::Table(id, _) => self.catalog.retired_table(*id).is_some_and(|proof| {
+                proof.id().remote_key() == candidate.key && proof.digest() == candidate.digest
+            }),
+            _ => true,
+        });
+        if ready.is_empty() || self.check().is_err() {
+            self.retirement.pending.extend(ready);
+            return false;
+        }
+        let left = self.valid_until.saturating_duration_since(Instant::now());
+        self.retirement.sweep = sweep::Sweep::start(
+            self.store.clone(),
+            self.current.clone(),
+            self.selected.generation,
+            ready,
+            self.retirement.windows.clone(),
+            deadline.earlier(OperationDeadline::from_budget(left)),
+        );
+        self.retirement.sweep.is_some()
+    }
+}

@@ -1,11 +1,10 @@
 //! Conditional mutation outcomes with real provider effects behind lost responses.
 
-use super::receipt_faults::forward;
 use super::{
     build_cloud_storage, conditional_head_headers, ensure_sqrzl_namespace, get, list, put,
     require_sqrzl, CloudError, CloudEvent, CloudStorage,
 };
-use crate::cloud::native_http::NativeHttpServer;
+use crate::cloud::native_http::{NativeHttpServer, Request, Response};
 use crate::config::CloudProviderConfig;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,6 +23,40 @@ fn prepare(provider: &CloudProviderConfig) -> Arc<CloudStorage> {
     require_sqrzl("conditional-mutation-outcome");
     ensure_sqrzl_namespace(provider).unwrap();
     build_cloud_storage(provider, "").unwrap()
+}
+
+fn forward(request: Request, runtime: &tokio::runtime::Runtime) -> Response {
+    runtime.block_on(async {
+        let head = request.method == "HEAD";
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let mut outgoing = client.request(
+            request.method.parse::<reqwest::Method>().unwrap(),
+            format!("http://127.0.0.1:9000{}", request.path),
+        );
+        for (name, value) in request.headers {
+            if !name.eq_ignore_ascii_case("connection") {
+                outgoing = outgoing.header(name, value);
+            }
+        }
+        let incoming = outgoing.body(request.body).send().await.unwrap();
+        let status = incoming.status().as_u16();
+        let headers = incoming
+            .headers()
+            .iter()
+            .filter(|(name, _)| {
+                (head || name.as_str() != "content-length")
+                    && !matches!(name.as_str(), "transfer-encoding" | "connection")
+            })
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+            .collect();
+        let mut response = Response::new(status, incoming.bytes().await.unwrap().to_vec());
+        response.headers = headers;
+        response
+    })
 }
 
 fn proxy(drop_success: bool) -> (NativeHttpServer, Arc<AtomicUsize>) {

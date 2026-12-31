@@ -48,7 +48,7 @@ pub use real::RealFs;
 pub use scoped_fs::{scope_fs, scope_read_fs};
 pub use subdirectory::subdirectory;
 pub use traits::{
-    open_persistent_handle, Durability, File, Fs, FsError, FsLock, FsPath, FsResult,
+    open_persistent_handle, Durability, File, FileIdentity, Fs, FsError, FsLock, FsPath, FsResult,
     HostAddressing, OpenMode, OpenOptions, PersistentHandleFs, ReadFile, ReadFs,
 };
 pub use whole_file::{copy_durably, read_all, truncate_durably};

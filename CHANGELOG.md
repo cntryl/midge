@@ -7,7 +7,65 @@ and version numbers use [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Compatibility expectations for pre-1.0 releases are defined in [docs/development/stability-policy.md](docs/development/stability-policy.md).
 
-## [Unreleased]
+## [0.12.0]
+
+### Changed
+
+- **Breaking:** Midge v0.12.0 creates and opens database FORMAT 12 with SST V12 only.
+  Databases, caches and backups of earlier formats are refused with
+  `CompatibilityError` and are not changed. Migration from 0.11.x is
+  unsupported. Start 0.12.0 with a fresh database or cloud deployment. See the
+  [FORMAT 12 compatibility guidance](docs/operations/migration-guide.md#0120-hard-break) (#1457).
+- **Breaking:** Azure and S3-compatible table storage must have object
+  versioning enabled before the first open.
+- One atomically replaced root now names the exact manifest, intents, WAL and
+  writer. Recovery restores that state or refuses to open.
+- `cloud_async()` waits for the local WAL sync and a durable recovery boundary.
+- A planned cloud writer handoff requires an empty private cache for the
+  replacement. Ordinary same-cache recovery remains available to the writer.
+- `background_write_bytes_per_second` applies to local flushes and to
+  compaction. Cloud flushes are not paced.
+
+### Removed
+
+- **Breaking:** `Engine::upgrade_format_9`, the writable salvage recovery policy
+  and `OpenOptionsBuilder::amortized_sync_floor`.
+- **Breaking:** `OpenOptionsBuilder::block_cache_policy` and
+  `OpenOptions::block_cache_policy_value` were removed. V12 readers manage their
+  page caches within the read-memory budget.
+
+### Fixed
+
+- Replaced roots, manifests, intents and WAL history pages are removed from
+  the live cloud inventory (#1514). Provider lifecycle rules reclaim
+  noncurrent versions.
+- Cloud reclamation runs on its own thread and makes progress with ordinary
+  provider latency (#1515).
+- Cloud retirement keeps its schedule during sustained writes and resumes
+  generation-checked verification after a deadline (#1524).
+- V12 keeps cache bookkeeping charged while its storage is retained and
+  releases that storage when read pressure clears the page cache (#1522).
+- `Engine::restore_provider_backup` verifies a provider-restored copy and
+  publishes new object-version bindings in a separate cloud namespace (#1503).
+- A failed WAL append reports `NoSpace` when the writer proves a durable
+  rollback (#1528).
+- An expired cloud handoff can return `Timeout` while the incumbent finishes
+  the WAL seal it still owns (#1529).
+- A cloud open that fails before runtime admission expires only its own
+  grant and retains the private recovery evidence (#1531).
+- Cloud flushes and compactions reuse verified pins for unchanged tables.
+  New tables still require generation validation before publication (#1525).
+- Cloud startup uses its reserved read window for generation-checked WAL
+  ranges, reducing requests during larger checkpoint recoveries (#1532).
+- An ordinary fresh cloud cache checks the incumbent lease before reading
+  selected WAL. An expired lease still requires full replay verification and
+  a conditional ownership change (#1533).
+
+### Rollback
+
+- Downgrading a FORMAT 12 database or cloud deployment to 0.11.x is
+  unsupported. Keep existing 0.11.x deployments on their original storage
+  with a compatible 0.11.x binary.
 
 ## [0.11.10] - 2026-12-27
 
@@ -1426,7 +1484,8 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
-[Unreleased]: https://github.com/cntryl/midge/compare/v0.11.9...HEAD
+[0.12.0]: https://github.com/cntryl/midge/compare/v0.11.10...v0.12.0
+[0.11.10]: https://github.com/cntryl/midge/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/cntryl/midge/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/cntryl/midge/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/cntryl/midge/compare/v0.11.6...v0.11.7

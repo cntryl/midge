@@ -1,26 +1,22 @@
-//! Tier 4 — SST V5 decode work and physical footprint.
+//! Tier 4 — SST point decode work and physical footprint.
 //!
-//! Records production point-lookup decoder work and the flushed SST footprint
-//! for small key/value pairs. Compare this row across the preregistered base
-//! and candidate source revisions; it does not infer a format delta in-run.
+//! Records production point-lookup work and the flushed SST footprint for
+//! small key/value pairs. Compare this row across the preregistered base and
+//! candidate source revisions; it does not infer a format delta in-run. The
+//! target keeps its historical name because the benchmark workflow runs it.
 
-use cntryl_midge::{
-    __internal::sst::PointLookupReaderForBenchmarks, Bytes, Engine, OpenOptions, TransactionMode,
-    WriteOptions,
-};
+use cntryl_midge::{Bytes, Engine, OpenOptions, TransactionMode, WriteOptions};
 use cntryl_midge_core::{
-    io::RealFs,
+    common::resource_budget::ResourceBudget,
+    io::{FsPath, ReadFs, RealFs},
     types::{EntryType, KeyState},
 };
-use cntryl_midge_table::sst::{
-    fs::finish_writer_to_path, fs::SstFileIo, FsSstFactoryIo, SstFactory,
-};
+use cntryl_midge_table::sst::v12;
 use cntryl_stress::{
     stress, stress_main, LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome,
     StressContext,
 };
 use std::hint::black_box;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -38,9 +34,34 @@ struct PreparedFixture {
     total_sst_bytes: u64,
     target: [u8; 16],
     repeated_key: [u8; 16],
-    unique_reader: PointLookupReaderForBenchmarks,
-    repeated_reader: PointLookupReaderForBenchmarks,
+    fs: RealFs,
+    family: u32,
+    unique_table: String,
+    repeated_table: String,
     old_snapshot: u64,
+}
+
+fn open_table<'a>(fs: &'a RealFs, name: &str, family: u32) -> v12::Reader<'a> {
+    let file = fs
+        .open_read(&FsPath::new(format!("sst/{name}")))
+        .expect("open published SST");
+    // The footer records the identity the reader must be opened with.
+    let length = file.len().expect("SST length");
+    let footer = file
+        .read_at(length - v12::FOOTER_SIZE as u64, v12::FOOTER_SIZE as u64)
+        .expect("read SST footer");
+    let table = footer[64..80].try_into().expect("table identity");
+    let memory = ResourceBudget::new(16 * 1024 * 1024);
+    v12::Reader::open(file, table, family, memory.into()).expect("open SST reader")
+}
+
+/// Look `key` up and return the index and data pages the lookup visited.
+fn blocks_visited(reader: &v12::Reader<'_>, key: &[u8], snapshot: u64) -> u64 {
+    let (state, _, blocks) = reader
+        .raw_state_at_with_stats(key, snapshot)
+        .expect("point lookup");
+    assert!(matches!(state, KeyState::Value(..)), "{state:?}");
+    blocks
 }
 
 struct ReadMetrics {
@@ -116,11 +137,11 @@ fn value(seed: u64) -> [u8; VALUE_BYTES] {
 fn put(engine: &Engine, cf_id: u32, key: &[u8], value: &[u8]) {
     let mut tx = engine
         .begin_tx(cf_id, TransactionMode::ReadWrite)
-        .expect("begin SST V5 fixture write");
+        .expect("begin SST V12 fixture write");
     tx.put(key.to_vec(), value.to_vec(), None)
-        .expect("stage SST V5 fixture value");
+        .expect("stage SST V12 fixture value");
     tx.commit(WriteOptions::best_effort())
-        .expect("commit SST V5 fixture value");
+        .expect("commit SST V12 fixture value");
 }
 
 fn write_fixture(engine: &Engine, cf_id: u32) {
@@ -139,24 +160,24 @@ fn write_fixture(engine: &Engine, cf_id: u32) {
 }
 
 fn prepare_fixture() -> PreparedFixture {
-    let directory = TempDir::new().expect("create SST V5 database");
+    let directory = TempDir::new().expect("create SST V12 database");
     let engine = Engine::open(
         OpenOptions::local(directory.path())
             .build()
-            .expect("build SST V5 benchmark options"),
+            .expect("build SST V12 benchmark options"),
     )
-    .expect("open SST V5 benchmark database");
+    .expect("open SST V12 benchmark database");
     let cf = engine
         .create_column_family("sst-v5-qualification")
-        .expect("create SST V5 benchmark column family");
+        .expect("create SST V12 benchmark column family");
     write_fixture(&engine, cf.id());
     let repeated_key = key(UNIQUE_KEYS);
-    engine.flush_cf(&cf).expect("flush SST V5 fixture");
+    engine.flush_cf(&cf).expect("flush SST V12 fixture");
 
     let layout = engine
         .metrics()
         .get_storage_layout()
-        .expect("capture SST V5 fixture layout");
+        .expect("capture SST V12 fixture layout");
     let files: Vec<_> = layout
         .levels
         .iter()
@@ -190,11 +211,8 @@ fn prepare_fixture() -> PreparedFixture {
                     .is_some_and(|largest| largest >= repeated_key.as_slice())
         })
         .expect("find SST containing repeated-version probe");
-    let unique_reader = PointLookupReaderForBenchmarks::open(directory.path(), &target_file.name)
-        .expect("open unique-key SST reader");
-    let repeated_reader =
-        PointLookupReaderForBenchmarks::open(directory.path(), &repeated_file.name)
-            .expect("open repeated-version SST reader");
+    let unique_table = target_file.name.clone();
+    let repeated_table = repeated_file.name.clone();
     let latest_sequence = engine
         .metrics()
         .get_runtime_metrics()
@@ -204,54 +222,39 @@ fn prepare_fixture() -> PreparedFixture {
         .checked_sub(u64::try_from(REPEATED_VERSIONS / 2).expect("version count fits in u64"))
         .expect("old snapshot remains nonnegative");
     PreparedFixture {
+        fs: RealFs::new(directory.path()).expect("open database root"),
+        family: cf.id(),
         _directory: directory,
         engine,
         files_count: files.len(),
         total_sst_bytes,
         target,
         repeated_key,
-        unique_reader,
-        repeated_reader,
+        unique_table,
+        repeated_table,
         old_snapshot,
     }
 }
 
 fn measure_reads(ctx: &mut StressContext, fixture: &PreparedFixture) -> ReadMetrics {
+    let unique = open_table(&fixture.fs, &fixture.unique_table, fixture.family);
+    let repeated = open_table(&fixture.fs, &fixture.repeated_table, fixture.family);
     let probes = [
-        (&fixture.unique_reader, &fixture.target, u64::MAX),
-        (&fixture.repeated_reader, &fixture.repeated_key, u64::MAX),
-        (
-            &fixture.repeated_reader,
-            &fixture.repeated_key,
-            fixture.old_snapshot,
-        ),
+        (&unique, &fixture.target, u64::MAX),
+        (&repeated, &fixture.repeated_key, u64::MAX),
+        (&repeated, &fixture.repeated_key, fixture.old_snapshot),
     ];
-    let [unique_decoded, repeated_decoded, repeated_old_snapshot_decoded] =
-        probes.map(|(reader, key, snapshot)| {
-            reader
-                .entries_decoded(key, snapshot)
-                .expect("validate decoder work")
-        });
-    assert!(
-        unique_decoded <= 23,
-        "unique lookup decoded {unique_decoded} entries"
-    );
-    assert!(
-        repeated_decoded <= 150,
-        "repeated-version lookup decoded {repeated_decoded} entries"
-    );
-    assert!(
-        repeated_old_snapshot_decoded <= 150,
-        "old-snapshot lookup decoded {repeated_old_snapshot_decoded} entries"
-    );
+    let [unique_blocks, repeated_blocks, old_snapshot_blocks] =
+        probes.map(|(reader, key, snapshot)| blocks_visited(reader, key, snapshot));
+    // One index page and one data page, plus one page of slack for a
+    // version run that crosses a page boundary.
+    for blocks in [unique_blocks, repeated_blocks, old_snapshot_blocks] {
+        assert!(blocks <= 3, "point lookup visited {blocks} pages");
+    }
     let timings = measure_lookup_rotation(ctx, |probe| {
         let (reader, key, snapshot) = black_box(probes[probe]);
         for _ in 0..LOOKUPS_PER_BATCH {
-            black_box(
-                reader
-                    .entries_decoded(key, snapshot)
-                    .expect("measure decoder work"),
-            );
+            black_box(blocks_visited(reader, key, snapshot));
         }
     });
     for (name, timing) in [
@@ -265,9 +268,9 @@ fn measure_reads(ctx: &mut StressContext, fixture: &PreparedFixture) -> ReadMetr
         timing.record(ctx, name);
     }
     ReadMetrics {
-        unique: unique_decoded,
-        repeated: repeated_decoded,
-        old_snapshot: repeated_old_snapshot_decoded,
+        unique: unique_blocks,
+        repeated: repeated_blocks,
+        old_snapshot: old_snapshot_blocks,
     }
 }
 
@@ -299,19 +302,19 @@ fn record_metrics(ctx: &mut StressContext, fixture: &PreparedFixture, reads: &Re
         ObservationDirection::Informational,
     );
     ctx.record_observation(
-        "unique_key_entries_decoded",
+        "unique_key_blocks_visited",
         exact_metric_value(reads.unique),
         ObservationUnit::Count,
         ObservationDirection::Informational,
     );
     ctx.record_observation(
-        "repeated_version_entries_decoded",
+        "repeated_version_blocks_visited",
         exact_metric_value(reads.repeated),
         ObservationUnit::Count,
         ObservationDirection::Informational,
     );
     ctx.record_observation(
-        "repeated_old_snapshot_entries_decoded",
+        "repeated_old_snapshot_blocks_visited",
         exact_metric_value(reads.old_snapshot),
         ObservationUnit::Count,
         ObservationDirection::Informational,
@@ -319,7 +322,7 @@ fn record_metrics(ctx: &mut StressContext, fixture: &PreparedFixture, reads: &Re
 }
 
 fn run(ctx: &mut StressContext) {
-    ctx.parameter("format", "SST_V5");
+    ctx.parameter("format", "SST_V12");
     ctx.parameter("unique_keys", UNIQUE_KEYS);
     ctx.parameter("repeated_versions", REPEATED_VERSIONS);
     ctx.parameter("key_bytes", 16);
@@ -330,13 +333,13 @@ fn run(ctx: &mut StressContext) {
     fixture
         .engine
         .shutdown(Duration::from_secs(30))
-        .expect("shutdown SST V5 benchmark database");
+        .expect("shutdown SST V12 benchmark database");
 }
 
 #[stress(
     tier = 4,
     role = "diagnostic",
-    metadata(component = "sst_format", scenario = "v5_decode_and_footprint")
+    metadata(component = "sst_format", scenario = "v12_decode_and_footprint")
 )]
 fn tier4_system_sst_v5(ctx: &mut StressContext) {
     run(ctx);
@@ -353,56 +356,45 @@ struct BlockProbe {
     sequence: u64,
 }
 
-fn prepare_data_block(directory: &TempDir) -> (SstFileIo, Bytes) {
-    let fs = Arc::new(RealFs::new(directory.path()).expect("open fixture root"));
-    let factory = FsSstFactoryIo::new(fs.clone(), 64 * 1024);
-    let mut writer = factory.create().expect("create fixture SST");
-    for index in 0..BLOCK_REPEATED_KEY {
-        let sequence = index + 1;
-        writer
-            .add_sorted_with_meta(
-                &key(index),
-                Some(&value(sequence)),
-                sequence,
-                EntryType::Put,
-                None,
-            )
-            .expect("add unique fixture key");
-    }
+/// One data page holding the unique keys and the whole version run, taken
+/// from a table written by the production encoder.
+fn prepare_data_block() -> Bytes {
+    let version = |key: [u8; 16], sequence: u64| v12::Point {
+        key: key.to_vec(),
+        sequence,
+        value: Some(value(sequence).to_vec()),
+        op_type: EntryType::Put,
+        expiration: None,
+    };
     let repeated_key = key(BLOCK_REPEATED_KEY);
-    for sequence in (BLOCK_REPEATED_KEY + 1..=BLOCK_LATEST_SEQ).rev() {
-        writer
-            .add_sorted_with_meta(
-                &repeated_key,
-                Some(&value(sequence)),
-                sequence,
-                EntryType::Put,
-                None,
-            )
-            .expect("add repeated fixture version");
+    let rows = (0..BLOCK_REPEATED_KEY)
+        .map(|index| version(key(index), index + 1))
+        .chain(
+            (BLOCK_REPEATED_KEY + 1..=BLOCK_LATEST_SEQ)
+                .rev()
+                .map(|sequence| version(repeated_key, sequence)),
+        );
+    let mut table = Vec::new();
+    v12::Builder {
+        table: [5; 16],
+        family: 0,
+        page_bytes: 64 * 1024,
+        compression: cntryl_midge_core::codec::CompressionPolicy::None,
     }
-    writer
-        .add_range_tombstone(b"zrange/start", b"zrange/stop", 1)
-        .expect("add fixture range metadata outside the probe keys");
-    let filename = "point-decoder.sst";
-    finish_writer_to_path(writer, &directory.path().join(filename)).expect("finish fixture SST");
-    let reader = SstFileIo::open(filename, fs).expect("open fixture SST");
-    let block = reader
-        .decoder_fixture_blocks()
-        .expect("preload fixture block")
-        .data;
-    (reader, block)
+    .write(&mut table, rows, &[])
+    .expect("write fixture table");
+    let stored = u32::from_le_bytes(table[..4].try_into().expect("frame length"));
+    let frame = v12::FRAME_OVERHEAD + usize::try_from(stored).expect("frame length fits");
+    let memory = ResourceBudget::new(1024 * 1024);
+    let page = v12::decode_frame(&table[..frame], v12::Kind::Points, Some(0), &memory.into())
+        .expect("decode the first data page");
+    Bytes::copy_from_slice(page.data())
 }
 
-fn validate_block_probes(
-    reader: &SstFileIo,
-    block: &Bytes,
-    probes: &[BlockProbe; BLOCK_LOOKUPS],
-) -> u64 {
+fn validate_block_probes(block: &Bytes, probes: &[BlockProbe; BLOCK_LOOKUPS]) -> u64 {
     let mut decoded = 0;
     for probe in probes {
-        let (state, entries) = reader
-            .key_state_from_encoded_block_with_stats(block, &probe.key, probe.snapshot)
+        let (state, entries) = v12::point_in_page(block, &probe.key, probe.snapshot)
             .expect("validate in-memory point probe");
         assert_eq!(
             state,
@@ -421,11 +413,10 @@ fn validate_block_probes(
 #[stress(
     tier = 4,
     role = "diagnostic",
-    metadata(component = "sst_format", scenario = "v5_in_memory_point_decode")
+    metadata(component = "sst_format", scenario = "v12_in_memory_point_decode")
 )]
 fn sst_v5_in_memory_point_lookups(ctx: &mut StressContext) {
-    let directory = TempDir::new().expect("create SST block fixture directory");
-    let (reader, block) = prepare_data_block(&directory);
+    let block = prepare_data_block();
     let unique = std::array::from_fn(|index| {
         let index = u64::try_from(index).expect("fixture key fits in u64");
         BlockProbe {
@@ -449,12 +440,11 @@ fn sst_v5_in_memory_point_lookups(ctx: &mut StressContext) {
         }
     });
     let probes = [&unique, &latest, &old];
-    let decoded = probes.map(|batch| validate_block_probes(&reader, &block, batch));
+    let decoded = probes.map(|batch| validate_block_probes(&block, batch));
     let timings = measure_lookup_rotation(ctx, |probe| {
         for query in black_box(probes[probe]) {
             black_box(
-                reader
-                    .key_state_from_encoded_block_with_stats(&block, &query.key, query.snapshot)
+                v12::point_in_page(&block, &query.key, query.snapshot)
                     .expect("decode in-memory point probe"),
             );
         }

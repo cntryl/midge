@@ -14,13 +14,16 @@ fn should_preserve_published_sst_bytes_given_later_flush_then_restart(
     first.put(b"first".to_vec(), b"one".to_vec(), None)?;
     first.commit(WriteOptions::sync())?;
     engine.flush_cf(&cf)?;
-    let sst_dir = dir.path().join("sst");
-    let first_path = std::fs::read_dir(&sst_dir)?
-        .map(|entry| entry.expect("read SST directory entry"))
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
+    let layout = engine.metrics().get_storage_layout()?;
+    let first_file = layout
+        .levels
+        .iter()
+        .flat_map(|level| &level.files)
+        .find(|file| file.cf_id == cf.id())
         .expect("published first SST");
+    let first_path = dir.path().join(&first_file.name);
     let published_bytes = std::fs::read(&first_path)?;
+    assert_eq!(published_bytes.len() as u64, first_file.size_bytes);
 
     // Act
     let mut second = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;

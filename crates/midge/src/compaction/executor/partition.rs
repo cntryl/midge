@@ -23,6 +23,7 @@ struct OutputSetCleanup {
 }
 
 struct FinishedPartition {
+    writer_named: bool,
     name: String,
     path: std::path::PathBuf,
     summary: Option<cntryl_midge_table::sst::traits::FinalizedSst>,
@@ -49,14 +50,18 @@ impl OutputSetCleanup {
         sink: Option<&crate::compaction::CompactionOutputSink<'_>>,
     ) -> MidgeResult<()> {
         if let Some(FinishedPartition {
+            writer_named,
             name,
             path,
             summary,
         }) = finished
         {
-            // Record cleanup ownership before a fallible sink can publish or
-            // reject this finalized non-authoritative partition.
-            self.record(path.clone());
+            // A V12 writer reserves its identity before writing. The selected
+            // sink owns cleanup by proof, including after a partition has
+            // been evicted and the path may name a different file.
+            if !writer_named || sink.is_none() {
+                self.record(path.clone());
+            }
             if let Some(sink) = sink {
                 sink(&name, &path, budget, summary.as_ref())?;
             }
@@ -159,12 +164,16 @@ fn finish_partition(
     }
     ensure_output_fits_local_staging(writer.as_ref(), staging.output_size_limit)?;
     ensure_compaction_not_aborted(abort_check)?;
-    let name = cntryl_midge_core::cloud_layout::compaction_file_name(
-        identity.cf_id,
-        identity.target_level,
-        identity.generation,
-        identity.ordinal,
-    );
+    let reserved = writer.output_name();
+    let writer_named = reserved.is_some();
+    let name = reserved.unwrap_or_else(|| {
+        cntryl_midge_core::cloud_layout::compaction_file_name(
+            identity.cf_id,
+            identity.target_level,
+            identity.generation,
+            identity.ordinal,
+        )
+    });
     let path = output_dir.join(&name);
     let summary = writer.finish_to_path_with_summary(&path)?;
     let fs_path = cntryl_midge_table::sst::fs::fs_relative_sst_path(output_fs, &path)?;
@@ -189,6 +198,7 @@ fn finish_partition(
         ));
     }
     Ok(Some(FinishedPartition {
+        writer_named,
         name,
         path,
         summary,
@@ -615,10 +625,10 @@ fn survives_tombstone_gc<'a>(
             && tombstone_is_obsolete(version.seq, gc.snapshot_horizon)))
 }
 
+const RANGE_HEADER_BYTES: usize = 2 * std::mem::size_of::<u32>() + std::mem::size_of::<u64>();
+
 fn encoded_tombstone_upper_bound(tombstone: &RangeTombstone) -> usize {
-    std::mem::size_of::<u32>()
-        .saturating_mul(2)
-        .saturating_add(std::mem::size_of::<u64>())
+    RANGE_HEADER_BYTES
         .saturating_add(tombstone.start.len())
         .saturating_add(tombstone.end.len())
 }
@@ -785,7 +795,8 @@ impl<'a> PartitionRoller<'a> {
                 partition_tombstone_bytes,
                 tombstones.has_partition_tombstones(),
                 self.target_sst_size,
-            ) || self.reader_metadata_roll_due(partition_tombstone_bytes));
+            ) || self.reader_metadata_roll_due(partition_tombstone_bytes)
+                || self.range_workspace_roll_due(&tombstones.partition));
         let hard_roll = if let Some(limit) = self.staging.output_size_limit {
             let mut bound = prospective_partition_size(
                 self.writer(),
@@ -811,6 +822,21 @@ impl<'a> PartitionRoller<'a> {
             false
         };
         Ok(soft_roll || hard_roll)
+    }
+
+    fn range_workspace_roll_due(&self, ranges: &PartitionTombstones) -> bool {
+        // A cut cannot reclaim ranges that span it. Require at least as much
+        // new work as carried work, just as for the reader metadata limit.
+        let encoded = ranges.encoded_bytes();
+        if encoded == 0 || encoded < self.carried_tombstone_bytes.saturating_mul(2) {
+            return false;
+        }
+        let count = ranges.entries.len();
+        let keys = encoded.saturating_sub(count.saturating_mul(RANGE_HEADER_BYTES));
+        let workspace = self.writer().range_workspace_bytes(count, keys);
+        // Leave room for the next indivisible key group, input page changes
+        // and finalizing the point index. The writer still enforces admission.
+        workspace > self.budget.limit().saturating_sub(self.budget.used()) / 2
     }
 
     /// Whether the current file already gives its readers as much metadata as

@@ -3,17 +3,14 @@
 //! reaches the request gate. Original signed headers and actual response bytes
 //! are preserved. Do not log the buffered Authorization header.
 
-use cntryl_midge_core::common::time::calendar::parse_rfc3339;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use time::UtcDateTime;
 
-const CATALOG: &str = "/wal/publication-catalog.v1.json";
-const MIRROR: &str = "/wal/publication-catalog.v1.mirror.json";
+const NAMESPACE: &str = "/NAMESPACE";
 const LEASE: &str = "/midge_primary_lease.json";
 const SOCKET_WAIT: Duration = Duration::from_secs(30);
 /// How long a held request waits for the engine to give up on it. The open
@@ -42,47 +39,59 @@ enum Hold {
     UntilClientCloses,
 }
 
+type Identity = [u8; 16];
+
+/// The fields of a FORMAT 12 control record, in their encoded order.
+type ControlRecord = (
+    Identity,              // database
+    Identity,              // namespace
+    u64,                   // revision
+    Identity,              // attempt
+    u64,                   // epoch
+    Identity,              // owner
+    Option<Identity>,      // handoff
+    Option<[u8; 32]>,      // recovering cache
+    u64,                   // expiration in milliseconds
+    serde::de::IgnoredAny, // selected ROOT
+);
+
 #[derive(Clone, Debug)]
 pub struct LeasePutProof {
     pub epoch: u64,
-    holder: String,
-    owner: String,
-    acquired: String,
-    expires: String,
+    namespace: Identity,
+    owner: Identity,
+    expires: u64,
 }
 
 impl LeasePutProof {
     fn parse(request: &[u8]) -> Option<Self> {
         let header_end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
-        let body = std::str::from_utf8(&request[header_end..]).ok()?;
-        let field = |name: &str| {
-            body.lines()
-                .find_map(|line| line.strip_prefix(name))
-                .map(str::to_string)
-        };
-        // Current leases carry renewable ownership only. Metadata authority
-        // lives in the separate committed pointer, never in this document.
-        if field("lease_version: ")?.as_str() != "4" || field("metadata: ").is_some() {
-            return None;
-        }
+        // An 8 byte magic and a length precede the record. A checksum follows.
+        let record = request[header_end..].get(12..)?;
+        let record = record.get(..record.len().checked_sub(4)?)?;
+        let (_, namespace, _, _, epoch, owner, _, _, expires, _): ControlRecord =
+            rmp_serde::from_slice(record).ok()?;
         Some(Self {
-            epoch: field("fencing_epoch: ")?.parse().ok()?,
-            holder: field("holder: ")?,
-            owner: field("owner: ")?,
-            acquired: field("acquired: ")?,
-            expires: field("expires: ")?,
+            epoch,
+            namespace,
+            owner,
+            expires,
         })
     }
 
     fn expired(&self) -> bool {
-        parse_rfc3339(&self.expires).is_some_and(|expires| UtcDateTime::now() > expires)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now.as_millis() > u128::from(self.expires))
     }
 
     fn same_authority_owner(&self, other: &Self) -> bool {
+        // A confirmed owner releases by clearing its name. Another owner would
+        // have to advance the epoch.
+        let released = self.expires == 0 && self.owner == [0; 16];
         self.epoch == other.epoch
-            && self.holder == other.holder
-            && self.owner == other.owner
-            && self.acquired == other.acquired
+            && self.namespace == other.namespace
+            && (released || self.owner == other.owner)
     }
 }
 
@@ -119,6 +128,10 @@ pub struct Control {
     committed_response_hold: Mutex<bool>,
 }
 
+pub fn is_wal_upload(method: &str, path: &str) -> bool {
+    method == "PUT" && path.contains("/wal/")
+}
+
 impl Control {
     pub fn set_mode(&self, mode: DelayMode) {
         *self.mode.lock().unwrap() = mode;
@@ -129,8 +142,7 @@ impl Control {
 
     fn hold(&self, method: &str, path: &str) -> Hold {
         if *self.mode.lock().unwrap() == DelayMode::PostOpenWalOnce {
-            return if method == "PUT"
-                && std::path::Path::new(path).extension() == Some(std::ffi::OsStr::new("wal"))
+            return if is_wal_upload(method, path)
                 && self.delayed_count.fetch_add(1, Ordering::AcqRel) == 0
             {
                 Hold::For(POST_OPEN_WAL_DELAY)
@@ -138,20 +150,25 @@ impl Control {
                 Hold::No
             };
         }
-        if method != "HEAD" || (!path.ends_with(CATALOG) && !path.ends_with(MIRROR)) {
+        if method != "HEAD" {
             return Hold::No;
         }
         match *self.mode.lock().unwrap() {
             DelayMode::Fast | DelayMode::CommittedLeaseResponse => Hold::No,
             DelayMode::DiscoveryPair => {
-                if self.delayed_count.fetch_add(1, Ordering::AcqRel) < 2 {
+                if path.ends_with(NAMESPACE)
+                    && self.delayed_count.fetch_add(1, Ordering::AcqRel) < 2
+                {
                     Hold::For(DISCOVERY_DELAY)
                 } else {
                     Hold::No
                 }
             }
             DelayMode::ConfirmedRecovery => {
-                if self.confirmed_lease_epoch.load(Ordering::Acquire) > 0
+                // The writer has confirmed its own lease before it reads the
+                // namespace again to recover the selected history.
+                if path.ends_with(NAMESPACE)
+                    && self.committed_lease().is_some()
                     && self.delayed_count.fetch_add(1, Ordering::AcqRel) == 0
                 {
                     Hold::UntilClientCloses
@@ -528,9 +545,14 @@ fn serve_response(
     .ok()
     .and_then(|line| line.split_whitespace().nth(1))
     .and_then(|status| status.parse().ok());
-    if hold_response && observation.status == Some(200) {
-        observation.delayed = true;
+    let created = observation.path.ends_with(LEASE)
+        && observation.condition == LeaseCondition::Create
+        && observation.status == Some(200);
+    if created {
         (*control.committed_lease.lock().unwrap()).clone_from(&observation.lease_put);
+    }
+    if hold_response && created {
+        observation.delayed = true;
         control.hold_committed_response(stream)?;
     }
     if client_closed(stream)? {

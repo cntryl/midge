@@ -1,11 +1,14 @@
-use cntryl_midge::__internal::wal::catalog::{CatalogEntry, WalPublicationCatalog};
+mod common;
 use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge_durability::selection::Root;
+use common::selected_cloud_root;
 use std::time::{Duration, Instant};
 
-fn put(engine: &Engine, cf: u32, key: &[u8], value: &[u8]) {
+fn put(engine: &Engine, cf: u32, key: &[u8], value: &[u8]) -> u64 {
     let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite).unwrap();
     tx.put(key.to_vec(), value.to_vec(), None).unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit_with_sequence(WriteOptions::cloud_strict())
+        .unwrap()
 }
 
 #[test]
@@ -29,46 +32,40 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
         .begin_tx(data.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.delete(b"deleted".to_vec()).unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    let deleted = tx
+        .commit_with_sequence(WriteOptions::cloud_strict())
+        .unwrap();
     engine.flush_cf(&data).unwrap();
     engine.compact_all().unwrap();
+    assert!(
+        engine
+            .metrics()
+            .get_storage_layout()
+            .unwrap()
+            .levels
+            .iter()
+            .flat_map(|level| &level.files)
+            .all(|file| file.cf_id != data.id()),
+        "a fully deleted family must have no selected tables after compaction"
+    );
     let read = engine
         .begin_tx(data.id(), TransactionMode::ReadOnly)
         .unwrap();
     assert!(read.get(b"deleted").unwrap().is_none());
     drop(read);
-    let original: Vec<_> = catalog(directory.path(), false)
-        .entries()
-        .iter()
-        .map(CatalogEntry::id)
-        .collect();
-    assert!(
-        original.len() >= 4,
-        "idle family must pin pre-compaction WAL"
-    );
+    let original = selected_cloud_root(directory.path());
+    assert!(original.wal.is_some());
+    assert_eq!(original.retired, 0, "the idle family pins the whole chain");
+    assert!(wal_objects(directory.path()).len() >= 4);
 
     // Act
     engine.flush_cf(&idle).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let remaining = loop {
-        let current = catalog(directory.path(), false);
-        let remaining: Vec<_> = original
-            .iter()
-            .filter(|id| current.entry(**id).is_some())
-            .copied()
-            .collect();
-        if remaining.is_empty() || Instant::now() >= deadline {
-            break remaining;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let retired = wait_for_retirement(directory.path(), &original, deleted);
     engine.shutdown(Duration::from_secs(30)).unwrap();
 
     // Assert
-    assert!(
-        remaining.is_empty(),
-        "compacted, flushed history still pins WAL: {remaining:?}"
-    );
+    assert!(retired.wal.is_none());
+    assert_ne!(retired.anchor, original.anchor);
 }
 
 fn options(root: &std::path::Path) -> cntryl_midge::OpenOptions {
@@ -79,35 +76,137 @@ fn options(root: &std::path::Path) -> cntryl_midge::OpenOptions {
         .unwrap()
 }
 
-fn catalog(root: &std::path::Path, mirror: bool) -> WalPublicationCatalog {
-    let name = if mirror {
-        "cloud_store/wal/publication-catalog.v1.mirror.json"
-    } else {
-        "cloud_store/wal/publication-catalog.v1.json"
-    };
-    WalPublicationCatalog::decode(&std::fs::read(root.join(name)).unwrap()).unwrap()
+fn wal_objects(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    std::fs::read_dir(root.join("cloud_store/wal"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
 }
 
-fn wait_for_retirement(root: &std::path::Path, original: &WalPublicationCatalog) {
+fn wait_for_retirement(root: &std::path::Path, original: &Root, through: u64) -> Root {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let done = [false, true].into_iter().all(|mirror| {
-            let current = catalog(root, mirror);
-            original.entries().iter().all(|entry| {
-                current.entry(entry.id()).is_none()
-                    && !root.join("cloud_store").join(entry.object_key()).exists()
-            })
-        });
-        if done {
-            return;
+        let selected = selected_cloud_root(root);
+        if selected.wal.is_none()
+            && selected.retired > original.retired
+            && selected.anchor_sequence >= through
+        {
+            assert_ne!(selected.anchor, original.anchor);
+            return selected;
         }
         assert!(
             Instant::now() < deadline,
-            "original catalog entries or WAL objects remain: {:?}",
-            catalog(root, false)
+            "pinned history remains selected: {selected:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn should_retire_owned_wal_when_only_its_dropped_family_needed_replay() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut writer = Engine::open(options(root)).unwrap();
+    let family = writer.create_column_family("discard").unwrap();
+    let through = put(&writer, family.id(), b"published", b"discarded");
+    let selected = selected_cloud_root(root);
+    let files = wal_objects(root);
+    assert_eq!(files.len(), 1);
+    assert!(selected.wal.is_some(), "expected selected WAL");
+    assert!(
+        selected.anchor_sequence < through,
+        "the acknowledged write must still need WAL replay"
+    );
+
+    // Act
+    writer
+        .drop_column_family_discarding_unflushed(family.id())
+        .unwrap();
+    let dropped = selected_cloud_root(root);
+    writer.shutdown(Duration::from_secs(30)).unwrap();
+    drop(writer);
+
+    // Assert
+    assert!(dropped.wal.is_none(), "drop did not retire covered history");
+    assert!(dropped.retired > selected.retired);
+    assert!(dropped.anchor_sequence >= through);
+    assert!(files.keys().all(|path| !path.exists()));
+    clear_caches(root);
+    let mut reopened = Engine::open(options(root)).unwrap();
+    assert!(reopened.get_column_family("discard").is_none());
+    reopened.shutdown(Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn should_remove_exact_unpinned_remote_wal_when_the_writer_retires_its_own_history() {
+    // Arrange, Act, Assert
+    assert_same_owner_reclamation(true, 1);
+}
+
+#[test]
+fn should_remove_exact_unpinned_remote_wal_when_shutdown_follows_retirement_immediately() {
+    // Arrange, Act, Assert
+    assert_same_owner_reclamation(false, 1);
+}
+
+#[test]
+fn should_reclaim_every_owned_wal_when_one_flush_retires_more_than_64_segments() {
+    // Arrange, Act, Assert
+    assert_same_owner_reclamation(false, 65);
+}
+
+fn assert_same_owner_reclamation(wait_for_idle: bool, segments: u32) {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut writer = Engine::open(options(root)).unwrap();
+    let cf = writer.get_column_family("default").unwrap();
+    let mut through = 0;
+    for index in 0..segments {
+        through = put(&writer, cf.id(), &index.to_be_bytes(), b"value");
+    }
+    let selected = selected_cloud_root(root);
+    let files = wal_objects(root);
+    assert_eq!(files.len(), segments as usize);
+    assert!(selected.wal.is_some(), "expected selected WAL");
+    assert!(
+        selected.anchor_sequence < through,
+        "the last acknowledged write must still need WAL replay"
+    );
+
+    // Act
+    writer.flush_cf(&cf).unwrap();
+    wait_for_retirement(root, &selected, through);
+    if wait_for_idle {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while files.keys().any(|path| path.exists()) {
+            assert!(
+                Instant::now() < deadline,
+                "same-owner retirement did not reclaim its WAL"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    writer.shutdown(Duration::from_secs(30)).unwrap();
+    drop(writer);
+
+    // Assert
+    assert!(
+        files.keys().all(|path| !path.exists()),
+        "an unpinned, retired WAL object remains"
+    );
+    clear_caches(root);
+    let mut reopened = Engine::open(options(root)).unwrap();
+    for index in 0..segments {
+        assert_value(&reopened, cf.id(), &index.to_be_bytes(), Some(b"value"));
+    }
+    reopened.shutdown(Duration::from_secs(30)).unwrap();
 }
 
 fn assert_value(engine: &Engine, cf: u32, key: &[u8], expected: Option<&[u8]>) {
@@ -116,13 +215,57 @@ fn assert_value(engine: &Engine, cf: u32, key: &[u8], expected: Option<&[u8]>) {
     assert_eq!(actual.as_deref(), expected, "key {key:?}");
 }
 
+#[test]
+fn should_reclaim_only_this_writers_tables_when_a_predecessor_may_still_have_readers() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let flush = |engine: &Engine, name: &str| {
+        let cf = engine.create_column_family(name).unwrap();
+        put(engine, cf.id(), b"published", name.as_bytes());
+        engine.flush_cf(&cf).unwrap();
+        let layout = engine.metrics().get_storage_layout().unwrap();
+        let mut tables = layout
+            .levels
+            .iter()
+            .flat_map(|level| &level.files)
+            .filter(|file| file.cf_id == cf.id());
+        let path = root
+            .join("cloud_store/sst")
+            .join(&tables.next().unwrap().name);
+        assert!(tables.next().is_none());
+        assert!(path.is_file());
+        (cf.id(), path)
+    };
+    let mut first = Engine::open(options(root)).unwrap();
+    let (old, inherited) = flush(&first, "old");
+    let original = std::fs::read(&inherited).unwrap();
+    first.shutdown(Duration::from_secs(30)).unwrap();
+    drop(first);
+    clear_caches(root);
+
+    // Act
+    let mut second = Engine::open(options(root)).unwrap();
+    assert_value(&second, old, b"published", Some(b"old"));
+    let (new, owned) = flush(&second, "new");
+    second.drop_column_family(old).unwrap();
+    second.drop_column_family(new).unwrap();
+    second.shutdown(Duration::from_secs(30)).unwrap();
+    drop(second);
+
+    // Assert
+    assert!(!owned.exists(), "the same-writer table was unpinned");
+    assert_eq!(std::fs::read(inherited).unwrap(), original);
+    clear_caches(root);
+    let mut recovered = Engine::open(options(root)).unwrap();
+    assert!(recovered.get_column_family("old").is_none());
+    assert!(recovered.get_column_family("new").is_none());
+    recovered.shutdown(Duration::from_secs(30)).unwrap();
+}
+
 fn clear_caches(root: &std::path::Path) {
-    for name in ["wal", "sst"] {
-        let path = root.join(name);
-        if path.exists() {
-            std::fs::remove_dir_all(path).unwrap();
-        }
-    }
+    assert!(root.join("cache/ROOT").is_file());
+    std::fs::remove_dir_all(root.join("cache")).unwrap();
 }
 
 fn retention_control(range: bool) {
@@ -149,10 +292,14 @@ fn retention_control(range: bool) {
         tx.delete(b"deleted-a".to_vec()).unwrap();
         tx.delete(b"deleted-b".to_vec()).unwrap();
     }
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    let deleted = tx
+        .commit_with_sequence(WriteOptions::cloud_strict())
+        .unwrap();
     engine.flush_cf(&data).unwrap();
-    let original = catalog(root, false);
-    assert!(original.entries().len() >= 4);
+    let original = selected_cloud_root(root);
+    assert!(original.wal.is_some());
+    let pinned = wal_objects(root);
+    assert!(pinned.len() >= 4);
 
     // Act: compact while the unrelated family pins every generation.
     engine.compact_all().unwrap();
@@ -163,9 +310,14 @@ fn retention_control(range: bool) {
     );
     assert_value(&engine, data.id(), b"deleted-a", None);
     assert_value(&engine, data.id(), b"deleted-b", None);
-    assert_eq!(catalog(root, false).entries(), original.entries());
+    assert_eq!(selected_cloud_root(root).wal, original.wal);
+    assert_eq!(
+        wal_objects(root),
+        pinned,
+        "compaction changed pinned WAL objects"
+    );
     engine.flush_cf(&idle).unwrap();
-    wait_for_retirement(root, &original);
+    wait_for_retirement(root, &original, deleted);
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
     clear_caches(root);
@@ -216,8 +368,12 @@ fn should_reject_unsupported_layout_when_opening_historical_pre_fix_gc_history()
             .join("tests/fixtures/wal-tombstone-gc-9734fab3"),
         root,
     );
-    let original = catalog(root, false);
-    assert_eq!(original.entries().len(), 4);
+    let original = wal_objects(root);
+    assert!(!original.is_empty());
+    let lease_path = root.join("cloud_store/midge_primary_lease.json");
+    let lease = std::fs::read(&lease_path).unwrap();
+    let entries = std::fs::read_dir(root).unwrap().count();
+
     // Act
     let Err(error) = Engine::open(options(root)) else {
         panic!("historical layout must not be silently migrated");
@@ -225,11 +381,12 @@ fn should_reject_unsupported_layout_when_opening_historical_pre_fix_gc_history()
 
     // Assert
     assert!(
-        matches!(error, cntryl_midge::MidgeError::LeaseIndeterminate(message)
-            if message.contains("legacy cloud lease layout is unsupported")
-                && message.contains("FORMAT 9"))
+        matches!(error, cntryl_midge::MidgeError::CompatibilityError(_)),
+        "{error:?}"
     );
-    assert_eq!(catalog(root, false).entries(), original.entries());
+    assert_eq!(std::fs::read(&lease_path).unwrap(), lease);
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), entries);
+    assert_eq!(wal_objects(root), original);
 }
 
 fn current_proof_options(
@@ -257,6 +414,71 @@ fn current_proof_options(
     .unwrap()
 }
 
+fn proof_root(store: &cntryl_midge::__internal::simulation::SimulatedObjectStore) -> Root {
+    use cntryl_midge_storage::cloud::CloudStorage;
+    use std::sync::Arc;
+    common::selected_remote_root(Arc::new(CloudStorage::new_with_timeout(
+        Arc::new(store.process()),
+        "deletion-proof/".into(),
+        Duration::from_secs(20),
+    )))
+}
+
+#[test]
+fn should_keep_cloud_generations_when_disjoint_tables_promote_before_cold_restart() {
+    use cntryl_midge::__internal::simulation::{Schedule, SimulatedClock, SimulatedObjectStore};
+    use std::collections::BTreeSet;
+
+    // Arrange
+    let cache = tempfile::tempdir().unwrap();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = Engine::open(current_proof_options(cache.path(), &store, &clock)).unwrap();
+    let family = engine.create_column_family("promote").unwrap();
+    let at_level = |engine: &Engine, number| -> BTreeSet<_> {
+        engine
+            .metrics()
+            .get_storage_layout()
+            .unwrap()
+            .levels
+            .into_iter()
+            .filter(|level| level.level == number)
+            .flat_map(|level| level.files)
+            .filter(|table| table.cf_id == family.id())
+            .map(|table| table.name)
+            .collect()
+    };
+    for key in [b"a", b"b", b"c"] {
+        put(&engine, family.id(), key, key);
+        engine.flush_cf(&family).unwrap();
+    }
+    let original = at_level(&engine, 0);
+    assert_eq!(original.len(), 3);
+    let start = store.trace().len();
+
+    // Act
+    engine.compact_all().unwrap();
+    let trace = store.trace();
+    engine.shutdown(Duration::from_secs(30)).unwrap();
+    drop(engine);
+    let fresh = tempfile::tempdir().unwrap();
+    let mut reopened = Engine::open(current_proof_options(fresh.path(), &store, &clock)).unwrap();
+
+    // Assert
+    assert_eq!(at_level(&reopened, 1), original);
+    assert!(at_level(&reopened, 0).is_empty());
+    // A promotion changes only levels, so it needs nothing from the tables.
+    let touched: Vec<_> = trace[start..]
+        .iter()
+        .filter(|(request, _)| request.key.starts_with("deletion-proof/sst/"))
+        .collect();
+    assert!(touched.is_empty(), "{touched:?}");
+    for key in [b"a", b"b", b"c"] {
+        assert_value(&reopened, family.id(), key, Some(key));
+    }
+    reopened.shutdown(Duration::from_secs(30)).unwrap();
+}
+
 #[test]
 fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
     use cntryl_midge::__internal::simulation::{Schedule, SimulatedClock, SimulatedObjectStore};
@@ -265,7 +487,7 @@ fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
     // compacted-history controls separately prove physical tombstone GC;
     // this legal preimage proves startup cannot infer coverage from absence.
     let cache = tempfile::tempdir().unwrap();
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let engine = Engine::open(current_proof_options(cache.path(), &store, &clock)).unwrap();
     let idle = engine.create_column_family("idle").unwrap();
@@ -276,7 +498,9 @@ fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
         .begin_tx(data.id(), TransactionMode::ReadWrite)
         .unwrap();
     deletion.delete(b"deleted".to_vec()).unwrap();
-    deletion.commit(WriteOptions::cloud_strict()).unwrap();
+    let deleted = deletion
+        .commit_with_sequence(WriteOptions::cloud_strict())
+        .unwrap();
     assert!(engine
         .metrics()
         .get_storage_layout()
@@ -286,11 +510,17 @@ fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
         .flat_map(|level| &level.files)
         .all(|file| file.cf_id != data.id()));
     let image = store.image();
-    let original = WalPublicationCatalog::decode(
-        &image.objects["deletion-proof/wal/publication-catalog.v1.json"],
-    )
-    .unwrap();
-    assert!(original.entries().len() >= 3);
+    let original = proof_root(&store);
+    assert!(original.wal.is_some());
+    assert_eq!(original.retired, 0);
+    assert!(
+        image
+            .objects
+            .keys()
+            .filter(|key| key.starts_with("deletion-proof/wal/"))
+            .count()
+            >= 3
+    );
     let recovered_store = SimulatedObjectStore::from_image(Schedule::Eager, &image);
     drop(engine);
     clock.advance(Duration::from_secs(36));
@@ -332,14 +562,10 @@ fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
     // Assert: published coverage survives another complete cache loss.
     assert_value(&reopened, data.id(), b"deleted", None);
     assert_value(&reopened, idle.id(), b"idle", Some(b"unflushed"));
-    let retired = WalPublicationCatalog::decode(
-        &recovered_store.image().objects["deletion-proof/wal/publication-catalog.v1.json"],
-    )
-    .unwrap();
-    assert!(original
-        .entries()
-        .iter()
-        .all(|entry| retired.entry(entry.id()).is_none()));
+    let retired = proof_root(&recovered_store);
+    assert!(retired.wal.is_none());
+    assert!(retired.retired > original.retired);
+    assert!(retired.anchor_sequence >= deleted);
     reopened.shutdown(Duration::from_secs(30)).unwrap();
 }
 
@@ -377,9 +603,12 @@ fn should_collect_tombstones_while_unrelated_family_keeps_wal_pinned() {
         tx.delete(point.as_bytes().to_vec()).unwrap();
         tx.delete_range(range.as_bytes().to_vec(), end.as_bytes().to_vec())
             .unwrap();
-        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        let deleted = tx
+            .commit_with_sequence(WriteOptions::cloud_strict())
+            .unwrap();
         engine.flush_cf(&data).unwrap();
-        let original = catalog(root, false);
+        let original = selected_cloud_root(root);
+        assert!(original.wal.is_some());
         engine.compact_all().unwrap();
 
         // Assert: tombstones are collected while unrelated WAL remains authoritative.
@@ -388,7 +617,7 @@ fn should_collect_tombstones_while_unrelated_family_keeps_wal_pinned() {
             recent.is_empty(),
             "WAL still pinned collected tombstones: {recent:?}"
         );
-        assert_ne!(catalog(root, false).entries().len(), 0);
+        assert_eq!(selected_cloud_root(root).wal, original.wal);
         for prior in 0..=cycle {
             assert_value(
                 &engine,
@@ -406,7 +635,7 @@ fn should_collect_tombstones_while_unrelated_family_keeps_wal_pinned() {
         assert_value(&engine, data.id(), b"a-survivor", Some(b"alive"));
         assert_value(&engine, data.id(), b"z-survivor", Some(b"alive"));
         engine.flush_cf(&idle).unwrap();
-        wait_for_retirement(root, &original);
+        wait_for_retirement(root, &original, deleted);
     }
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);

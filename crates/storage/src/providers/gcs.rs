@@ -1436,8 +1436,14 @@ impl crate::cloud::CloudReadCapability for GcsBackend {
                 result,
                 |status| status == 206,
                 |resp| {
-                    crate::cloud::range::validate_range_response(&resp, start, end, &expected)
-                        .map(|()| resp.body)
+                    crate::cloud::range::validate_range_response(
+                        crate::cloud::range::VersionHeader::GCS,
+                        &resp,
+                        start,
+                        end,
+                        &expected,
+                    )
+                    .map(|()| resp.body)
                 },
                 |resp| gcs_response_error(resp, "GCS conditional RANGE", mode, true),
             );
@@ -2350,7 +2356,7 @@ mod tests {
             let expected = crate::StorageObjectMetadata {
                 size: 100,
                 etag: "\"version\"".into(),
-                generation: Some("42".into()),
+                generation: Some(crate::ObjectGeneration::Gcs("42".into())),
             };
             let (sender, receiver) = std::sync::mpsc::channel();
             // Act
@@ -2433,7 +2439,7 @@ mod tests {
         let expected = crate::StorageObjectMetadata {
             size: 100,
             etag: "\"version\"".into(),
-            generation: Some("42".into()),
+            generation: Some(crate::ObjectGeneration::Gcs("42".into())),
         };
         let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(1 << 20);
         let reservation = Arc::new(budget.reserve(3, "gcs range").unwrap());
@@ -2603,7 +2609,7 @@ mod tests {
         // Assert
         assert_eq!(metadata.size, 11);
         assert_eq!(metadata.etag, "opaque-etag");
-        assert_eq!(metadata.generation.as_deref(), Some("42"));
+        assert_eq!(metadata.gcs_generation(), Some("42"));
         assert_eq!(server.finish(), 1);
     }
 
@@ -2631,7 +2637,7 @@ mod tests {
         // Assert
         assert_eq!(metadata.size, 11);
         assert_eq!(metadata.etag, "object-etag");
-        assert_eq!(metadata.generation.as_deref(), Some("42"));
+        assert_eq!(metadata.gcs_generation(), Some("42"));
         assert_eq!(server.finish(), 1);
     }
 

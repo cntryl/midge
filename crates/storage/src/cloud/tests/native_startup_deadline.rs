@@ -112,7 +112,7 @@ fn should_send_read_headers_when_native_read_options_select_metadata_or_range() 
                         size: 4,
                         etag: "\"version\"".into(),
                         generation: matches!(dialect, Dialect::GcsXml | Dialect::GcsJson)
-                            .then(|| "7".into()),
+                            .then(|| crate::ObjectGeneration::Gcs("7".into())),
                     },
                 ),
                 _ => options,
@@ -263,7 +263,7 @@ fn should_reject_conflicting_native_range_headers_before_provider_submission() {
                         size: 4,
                         etag: "\"version\"".into(),
                         generation: matches!(dialect, Dialect::GcsXml | Dialect::GcsJson)
-                            .then(|| "7".into()),
+                            .then(|| crate::ObjectGeneration::Gcs("7".into())),
                     },
                 );
             let (tx, rx) = mpsc::channel();

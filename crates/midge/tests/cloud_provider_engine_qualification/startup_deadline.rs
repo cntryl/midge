@@ -12,7 +12,7 @@ use std::time::Instant;
 
 #[path = "native_startup_proxy.rs"]
 pub(crate) mod proxy;
-use proxy::{Control, DelayMode, LeaseCondition, NativeStartupProxy, GIVE_UP_LIMIT};
+use proxy::{is_wal_upload, Control, DelayMode, LeaseCondition, NativeStartupProxy, GIVE_UP_LIMIT};
 
 // Healthy opens and requests need a small part of these limits, so a slow
 // runner does not reach them. Held requests outlast them by construction.
@@ -291,8 +291,7 @@ fn assert_fast_same_path_reopens(fixture: &Fixture) {
     assert!(requests.iter().all(|request| request.error.is_none()));
     assert!(requests.iter().any(|request| {
         request.delayed
-            && request.method == "PUT"
-            && std::path::Path::new(&request.path).extension() == Some(std::ffi::OsStr::new("wal"))
+            && is_wal_upload(&request.method, &request.path)
             && request.response_written
             && request.status == Some(200)
             && request.completed.duration_since(request.started) > OPEN_BUDGET
@@ -393,7 +392,7 @@ fn should_bound_native_epoch_discovery_when_catalog_heads_exceed_total_open_budg
 
 #[test]
 fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acquisition() {
-    // Arrange: discovery/acquisition are real and fast. A scoped lease event
+    // Arrange: discovery/acquisition are real and fast. A committed lease
     // arms only a subsequent mandatory HEAD, held until the engine gives up on it.
     let fixture = Fixture::new(DelayMode::ConfirmedRecovery);
     let trace = fixture.trace();
@@ -411,7 +410,10 @@ fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acqui
         Err(error) => panic!("confirmed-acquisition read timeout lost its type: {error:?}"),
     };
     let observed = fixture.proxy.control.wait_for_delayed_completion(1);
-    let clean = !timeout || trace.wait_for_successful_cleanup();
+    let committed = fixture.proxy.control.committed_lease();
+    let clean = committed
+        .as_ref()
+        .is_some_and(|proof| fixture.proxy.control.wait_for_conditional_cleanup(proof));
     let requests = fixture.proxy.control.observations();
 
     // Assert: actual owner established, held read cancelled, no runtime admission,
@@ -425,14 +427,7 @@ fn should_keep_startup_deadline_when_mandatory_native_catalog_read_follows_acqui
         observed,
         "confirmed owner never entered selected mandatory native HEAD"
     );
-    assert!(
-        fixture
-            .proxy
-            .control
-            .confirmed_lease_epoch
-            .load(Ordering::Acquire)
-            > 0
-    );
+    assert!(committed.is_some_and(|proof| proof.epoch > 0));
     let held: Vec<_> = requests.iter().filter(|request| request.delayed).collect();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].method, "HEAD");

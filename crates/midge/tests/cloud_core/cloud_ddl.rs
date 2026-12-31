@@ -1,7 +1,6 @@
-//! The local manifest and remote registry must agree after a create and drop.
+//! Every cache must recover the family catalog selected by the shared root.
 
 use cntryl_midge::{Engine, OpenOptions};
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,6 +28,7 @@ fn should_converge_local_remote_ddl_state_given_normal_create_drop_when_reopenin
     let created = engine
         .create_column_family("two-phase-cf")
         .expect("create column family");
+    let active = crate::selected_cloud_root(temp.path());
     shutdown(engine);
 
     // Act
@@ -37,15 +37,23 @@ fn should_converge_local_remote_ddl_state_given_normal_create_drop_when_reopenin
     reopened
         .drop_column_family(created.id())
         .expect("drop column family");
+    let dropped = crate::selected_cloud_root(temp.path());
     shutdown(reopened);
     let final_open = open_cloud(temp.path());
 
     // Assert
     assert!(final_open.get_column_family("two-phase-cf").is_none());
-    let registry = fs::read(temp.path().join("cloud_store/metadata/ddl.registry.json"))
-        .expect("read authoritative DDL registry");
-    let registry: serde_json::Value = serde_json::from_slice(&registry).expect("decode registry");
-    assert_eq!(registry["ddl_epoch"], 2);
-    assert_eq!(registry["operations"].as_array().map(Vec::len), Some(2));
+    assert_eq!(active.database, dropped.database);
+    assert!(dropped.generation > active.generation);
+    assert_ne!(dropped.manifest, active.manifest);
     shutdown(final_open);
+    crate::cloud_wal_fixture::reset_dir(&temp.path().join("cache"));
+    let fresh = open_cloud(temp.path());
+    assert!(fresh.get_column_family("two-phase-cf").is_none());
+    let replacement = fresh.create_column_family("two-phase-cf").unwrap();
+    assert!(
+        replacement.id() > created.id(),
+        "retired family ID was reused"
+    );
+    shutdown(fresh);
 }

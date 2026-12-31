@@ -1,7 +1,7 @@
 //! A compaction whose publication is interrupted by a store failure.
 //!
-//! Each failpoint callback only starts the outage at an exact phase. The
-//! failures themselves come from the simulated object store.
+//! The simulated store fails individual immutable writes. A control PUT can
+//! also arrive after its caller timed out and a replacement writer took over.
 
 use cntryl_midge::__internal::simulation::{
     Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
@@ -14,9 +14,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const OUTPUT_UPLOADED: &str = "midge::compaction::after_remote_partition_evicted";
-const INTENT_MIRRORED: &str = "slice7::after_compaction_output_durable_before_manifest_publish";
-const MANIFEST_MIRRORED: &str = "slice6::after_manifest_persist_before_sst_gc";
+const OUTPUT_UPLOADED: &str = "midge::compaction::before_control_submission";
+const MANIFEST: &str = "outage/MANIFEST-";
+const INTENTS: &str = "outage/INTENTS-";
+const ROOT: &str = "outage/roots/";
+const CONTROL: &str = "outage/midge_primary_lease.json";
 const KEYS: usize = 40;
 const SHUTDOWN: Duration = Duration::from_secs(20);
 
@@ -28,7 +30,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self {
-            store: SimulatedObjectStore::new(Schedule::Eager),
+            store: SimulatedObjectStore::versioned(Schedule::Eager),
             clock: SimulatedClock::new(),
         }
     }
@@ -64,23 +66,23 @@ impl Fixture {
         engine
     }
 
-    /// Fail every metadata write from the moment `phase` is reached.
     fn fail_metadata_writes_from(&self, phase: &str, fate: Fate) {
-        let store = self.store.clone();
-        fail::cfg_callback(phase, move || {
-            store.set_schedule(Schedule::Seeded {
-                seed: 7,
-                fates: vec![fate],
-                scope: vec!["outage/manifest/".into(), "outage/metadata".into()],
-                operations: vec![Operation::Put],
-            });
-        })
-        .expect("start the outage at an exact phase");
+        self.store.set_schedule(Schedule::Seeded {
+            seed: 7,
+            fates: vec![fate],
+            scope: vec![phase.into()],
+            operations: vec![Operation::Put],
+        });
     }
 
     fn end_outage(&self, phase: &str) {
-        fail::remove(phase);
         self.store.set_schedule(Schedule::Eager);
+        assert!(
+            self.store.trace().iter().any(|(id, fate)| {
+                id.key.starts_with(phase) && id.operation == Operation::Put && *fate != Fate::Normal
+            }),
+            "the store did not reject the targeted metadata write {phase}"
+        );
         let _ = self.store.land_late_effects();
     }
 
@@ -162,132 +164,236 @@ fn assert_round(engine: &Engine, round: usize) {
 }
 
 fn verify_compaction_resumes_after(phase: &str) {
-    // Once the manifest is mirrored, the store no longer needs the inputs and
-    // the caller may already have its answer.
-    let settled = phase == MANIFEST_MIRRORED;
     for fate in [Fate::FailBefore(Failure::Server), Fate::Late] {
         // Arrange
-        let scenario = fail::FailScenario::setup();
+        let _scenario = fail::FailScenario::setup();
         let fixture = Fixture::new();
         let cache = tempfile::tempdir().expect("create cache");
         let mut engine = fixture.open_with_debt(cache.path(), Duration::from_secs(30));
         let inputs = fixture.sst_objects();
+        let control = fixture.store.object(CONTROL).unwrap();
         fixture.fail_metadata_writes_from(phase, fate);
 
-        // Act: the store recovers after the caller was told about the failure.
+        // Act
         let interrupted = engine.compact_all();
         wait_for_failed_publication(&engine);
         let held = fixture.sst_objects();
         fixture.end_outage(phase);
-        let resumed = engine.compact_all();
-        let later_writes: Vec<_> = (3..23)
-            .filter_map(|round| write_when_admitted(&engine, round).err())
-            .collect();
-        let shutdown = engine.shutdown(SHUTDOWN);
 
         // Assert
-        assert!(settled || interrupted.is_err(), "{fate:?}: {interrupted:?}");
         assert!(
-            settled || inputs.iter().all(|input| held.contains(input)),
+            matches!(
+                interrupted,
+                Err(MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_))
+            ),
+            "{fate:?}: {interrupted:?}"
+        );
+        assert_eq!(fixture.store.object(CONTROL).unwrap(), control);
+        assert!(
+            inputs.iter().all(|input| held.contains(input)),
             "{fate:?}: an unsettled compaction deleted its input"
         );
-        resumed.unwrap_or_else(|error| panic!("{fate:?}: compaction never resumed: {error}"));
-        assert!(later_writes.is_empty(), "{fate:?}: {later_writes:?}");
-        shutdown.expect("shut down after the outage");
+        let staged: Vec<_> = held
+            .iter()
+            .filter(|key| !inputs.contains(key))
+            .map(|key| (key, fixture.store.object(key).unwrap()))
+            .collect();
+        assert!(
+            !staged.is_empty(),
+            "the outage must follow a physical upload"
+        );
+        engine
+            .compact_all()
+            .unwrap_or_else(|error| panic!("{fate:?}: compaction never resumed: {error}"));
+        for (key, bytes) in staged {
+            assert_eq!(
+                fixture.store.object(key).unwrap(),
+                bytes,
+                "changed staged object {key}"
+            );
+        }
+        for round in 3..23 {
+            write_when_admitted(&engine, round)
+                .unwrap_or_else(|error| panic!("{fate:?}: write {round}: {error}"));
+        }
+        engine
+            .shutdown(SHUTDOWN)
+            .expect("shut down after the outage");
         fixture.assert_recovers_round(22);
-        scenario.teardown();
     }
 }
 
 #[test]
-fn should_resume_compaction_when_the_store_fails_before_its_intent_is_mirrored() {
-    // Arrange
-    let phase = OUTPUT_UPLOADED;
-
-    // Act: end the outage and compact again in the same engine.
-    // Assert: the shared scenario checks inputs, later writes and recovery.
-    verify_compaction_resumes_after(phase);
+fn should_resume_compaction_when_the_store_refuses_the_staged_intent() {
+    verify_compaction_resumes_after(INTENTS);
 }
 
 #[test]
-fn should_resume_compaction_when_the_store_fails_before_its_manifest_is_mirrored() {
-    // Arrange
-    let phase = INTENT_MIRRORED;
-
-    // Act: end the outage and compact again in the same engine.
-    // Assert: the shared scenario checks inputs, later writes and recovery.
-    verify_compaction_resumes_after(phase);
+fn should_resume_compaction_when_the_store_refuses_the_staged_manifest() {
+    verify_compaction_resumes_after(MANIFEST);
 }
 
 #[test]
-fn should_resume_compaction_when_the_store_fails_before_its_cleared_intent_is_mirrored() {
-    // Arrange
-    let phase = MANIFEST_MIRRORED;
-
-    // Act: end the outage and compact again in the same engine.
-    // Assert: the shared scenario checks inputs, later writes and recovery.
-    verify_compaction_resumes_after(phase);
+fn should_resume_compaction_when_the_store_refuses_the_immutable_root() {
+    verify_compaction_resumes_after(ROOT);
 }
 
 #[test]
 fn should_resume_compaction_when_the_same_outage_interrupted_a_column_family_create() {
-    for phase in [OUTPUT_UPLOADED, INTENT_MIRRORED, MANIFEST_MIRRORED] {
-        // Arrange: the compaction is tried again while the create, which
-        // failed after it, is still unsettled.
-        let scenario = fail::FailScenario::setup();
+    let _scenario = fail::FailScenario::setup();
+    for phase in [MANIFEST, INTENTS, ROOT] {
+        // Arrange
         let fixture = Fixture::new();
         let cache = tempfile::tempdir().expect("create cache");
         let mut engine = fixture.open_with_debt(cache.path(), Duration::from_secs(30));
         fixture.fail_metadata_writes_from(phase, Fate::FailBefore(Failure::Server));
-        let _ = engine.compact_all();
+        engine
+            .compact_all()
+            .expect_err("the outage must hit compaction");
         wait_for_failed_publication(&engine);
         let created = engine.create_column_family("orders");
         fixture.end_outage(phase);
 
         // Act
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let resumed = loop {
-            match engine.compact_all() {
-                Err(MidgeError::Fenced(_)) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                result => break result,
-            }
-        };
-        let later_write = write_when_admitted(&engine, 3);
+        engine.compact_all().expect("retry compaction");
         let listed = engine.get_column_family("orders").is_some();
-        let shutdown = engine.shutdown(SHUTDOWN);
+        let retried = engine.create_column_family("orders");
+        write_when_admitted(&engine, 3).expect("write after compaction retry");
+        engine
+            .shutdown(SHUTDOWN)
+            .expect("shut down after the outage");
 
         // Assert
         assert!(
-            matches!(created, Err(MidgeError::Fenced(_))),
+            matches!(
+                created,
+                Err(MidgeError::Io(_) | MidgeError::Timeout(_) | MidgeError::Busy(_))
+            ),
             "{phase}: the create must be interrupted"
         );
-        resumed.unwrap_or_else(|error| panic!("{phase}: compaction never resumed: {error}"));
-        later_write.unwrap_or_else(|error| panic!("{phase}: writes never resumed: {error}"));
-        assert!(listed, "{phase}: the interrupted create takes effect");
-        shutdown.expect("shut down after the outage");
-        fixture.assert_recovers_round(3);
-        scenario.teardown();
+        assert!(
+            !listed,
+            "an unselected create must not leak into the compaction"
+        );
+        let orders = retried.expect("retry create after metadata recovers");
+        let empty = tempfile::tempdir().expect("create empty cache");
+        let mut reopened = fixture.open(empty.path(), Duration::from_secs(30));
+        assert_round(&reopened, 3);
+        assert_eq!(
+            reopened.get_column_family("orders").unwrap().id(),
+            orders.id()
+        );
+        reopened
+            .shutdown(SHUTDOWN)
+            .expect("shut down recovered engine");
     }
+}
+
+/// Prepare and settle each submit one control write. Delay the settlement,
+/// and during an outage also refuse every control write that follows it.
+fn verify_late_settlement(outage: bool) {
+    let _scenario = fail::FailScenario::setup();
+    let fixture = Fixture::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = fixture.open_with_debt(cache.path(), Duration::from_secs(30));
+    let inputs = fixture.sst_objects();
+    let mut settlement = fixture
+        .store
+        .trace()
+        .into_iter()
+        .rev()
+        .find(|(request, _)| request.key == CONTROL && request.operation == Operation::Put)
+        .expect("control publication")
+        .0;
+    settlement.occurrence += 2;
+    let mut faults = std::collections::BTreeMap::from([(settlement.clone(), Fate::Late)]);
+    if outage {
+        faults.extend((1..1_000).map(|later| {
+            let mut request = settlement.clone();
+            request.occurrence += later;
+            (request, Fate::FailBefore(Failure::Server))
+        }));
+    }
+    fixture.store.set_schedule(Schedule::Scripted(faults));
+
+    let result = engine.compact_all();
+    fixture.store.set_schedule(Schedule::Eager);
+    let staged = fixture.sst_objects();
+    let outputs: Vec<_> = staged
+        .iter()
+        .filter(|key| !inputs.contains(key))
+        .map(|key| (key, fixture.store.object(key).unwrap()))
+        .collect();
+    assert_ne!(outputs.len(), 0);
+    assert!(inputs.iter().all(|key| staged.contains(key)));
+    assert!(
+        if outage {
+            matches!(result, Err(MidgeError::OutcomeUnknown(_)))
+        } else {
+            result.is_ok()
+        },
+        "outage={outage}: {result:?}"
+    );
+    let prepared = fixture.store.object(CONTROL).unwrap();
+    assert!(fixture.store.land_late(&settlement));
+    // Without an outage, a repeated settlement already won, so the late copy
+    // must change nothing. Otherwise recovery needs the exact staged output.
+    assert_eq!(fixture.store.object(CONTROL).unwrap() != prepared, outage);
+    fixture.clock.advance(Duration::from_mins(5));
+    let _ = engine.shutdown(SHUTDOWN);
+    drop(engine);
+
+    let fresh = tempfile::tempdir().expect("empty cache");
+    let mut reopened = fixture.open(fresh.path(), Duration::from_secs(30));
+    assert_round(&reopened, 2);
+    let layout = reopened.metrics().get_storage_layout().unwrap();
+    let tables: Vec<_> = layout
+        .levels
+        .iter()
+        .flat_map(|level| &level.files)
+        .collect();
+    assert_eq!(tables.len(), outputs.len());
+    for (key, bytes) in outputs {
+        assert_eq!(fixture.store.object(key).unwrap(), bytes);
+        assert!(tables.iter().any(|table| key.ends_with(&table.name)));
+    }
+    reopened
+        .shutdown(SHUTDOWN)
+        .expect("shutdown after cold recovery");
+}
+
+#[test]
+fn should_recover_compacted_bytes_when_settlement_lands_after_an_outage() {
+    verify_late_settlement(true);
+}
+
+#[test]
+fn should_settle_compaction_once_when_only_the_settlement_reply_is_late() {
+    verify_late_settlement(false);
 }
 
 #[test]
 fn should_finish_compaction_when_its_caller_stops_waiting() {
     // Arrange: hold the publication for longer than its caller waits.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let scenario = fail::FailScenario::setup();
     let fixture = Fixture::new();
     let cache = tempfile::tempdir().expect("create cache");
     let answer_within = Duration::from_secs(3);
     let mut engine = fixture.open_with_debt(cache.path(), answer_within);
-    fail::cfg_callback(INTENT_MIRRORED, move || {
+    let (notify, observed) = std::sync::mpsc::channel();
+    fail::cfg_callback(OUTPUT_UPLOADED, move || {
+        notify.send(()).unwrap();
         std::thread::sleep(answer_within + Duration::from_millis(500));
     })
     .expect("hold the publication worker");
 
     // Act
     let abandoned = engine.compact_all();
-    fail::remove(INTENT_MIRRORED);
+    fail::remove(OUTPUT_UPLOADED);
+    observed
+        .try_recv()
+        .expect("publication worker held before submission");
     let deadline = Instant::now() + Duration::from_secs(30);
     let finished = loop {
         // The held worker can outlive this call's own three seconds too.
@@ -311,14 +417,16 @@ fn should_finish_compaction_when_its_caller_stops_waiting() {
 
 #[test]
 fn should_recover_after_shutdown_when_an_interrupted_compaction_is_still_waiting() {
-    for phase in [OUTPUT_UPLOADED, INTENT_MIRRORED, MANIFEST_MIRRORED] {
+    let _scenario = fail::FailScenario::setup();
+    for phase in [MANIFEST, INTENTS, ROOT] {
         // Arrange
-        let scenario = fail::FailScenario::setup();
         let fixture = Fixture::new();
         let cache = tempfile::tempdir().expect("create cache");
         let mut engine = fixture.open_with_debt(cache.path(), Duration::from_secs(30));
         fixture.fail_metadata_writes_from(phase, Fate::FailBefore(Failure::Server));
-        let _ = engine.compact_all();
+        engine
+            .compact_all()
+            .expect_err("the outage must hit compaction");
         wait_for_failed_publication(&engine);
 
         // Act: shut down during the outage, so the publication cannot settle.
@@ -337,6 +445,5 @@ fn should_recover_after_shutdown_when_an_interrupted_compaction_is_still_waiting
         compacted.unwrap_or_else(|error| panic!("{phase}: reopen did not settle it: {error}"));
         shutdown.expect("shut down reopened engine");
         fixture.assert_recovers_round(2);
-        scenario.teardown();
     }
 }

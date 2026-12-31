@@ -90,7 +90,7 @@ impl cntryl_midge_core::io::Fs for MetadataFailFs {
 fn should_fail_partition_when_output_metadata_cannot_be_read() -> MidgeResult<()> {
     // Arrange
     let mock = cntryl_midge_core::io::MockFs::new();
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
+    let factory = crate::compaction::v12_test_factory::V12Factory::new(
         std::sync::Arc::new(MetadataFailFs {
             inner: mock.clone(),
         }),
@@ -142,7 +142,7 @@ fn should_fail_partition_when_output_metadata_cannot_be_read() -> MidgeResult<()
 fn should_remove_partial_output_through_injected_fs_when_compaction_aborts() -> MidgeResult<()> {
     // Arrange
     let mock = std::sync::Arc::new(cntryl_midge_core::io::MockFs::new());
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(mock.clone(), 4096);
+    let factory = crate::compaction::v12_test_factory::V12Factory::new(mock.clone(), 4096);
     let mut writer = factory.create()?;
     writer.add_with_meta(
         b"key",
@@ -692,7 +692,7 @@ fn should_carry_live_ranges_after_retiring_obsolete_ranges_between_partitions() 
 fn should_roll_only_after_a_written_partition_reaches_its_boundary() -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
+    let factory = crate::compaction::v12_test_factory::V12Factory::new(
         std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
         ),

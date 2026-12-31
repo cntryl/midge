@@ -75,10 +75,7 @@ impl EventLoop {
             return;
         }
         let segment_id = self.state.wal.open_segment();
-        self.actors
-            .cloud_coordinator
-            .cloud_wal
-            .record_commit(segment_id, caller);
+        self.pipeline.commit_links.record(segment_id, caller);
     }
 }
 
@@ -564,7 +561,7 @@ impl WalCoordinator {
             return HandleOutcome::Continue;
         }
 
-        let mut inflight_segment = event_loop
+        let inflight_segment = event_loop
             .pipeline
             .durability
             .inflight_segment_for_sequence(sequence);
@@ -591,22 +588,6 @@ impl WalCoordinator {
             }
         }
 
-        // No record holds a sequence below the open segment's first that
-        // no segment holds, such as one an earlier process reserved (#843):
-        // the cloud holds it once every segment before the open one is
-        // durable, which the newest inflight segment's acknowledgement
-        // proves.
-        let open_first_seq = event_loop
-            .state
-            .wal
-            .history
-            .ledger()
-            .open_member()
-            .open
-            .first_seq;
-        if inflight_segment.is_none() && sequence < open_first_seq {
-            inflight_segment = event_loop.pipeline.durability.newest_inflight_segment();
-        }
         if !wait_for_ack || event_loop.state.wal.frontiers.cloud_durable() >= sequence {
             event_loop.drain_auto_flush_memtables();
             event_loop.respond(request_id, RuntimeResponse::Ok { request_id });

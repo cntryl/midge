@@ -109,7 +109,7 @@ fn should_retain_late_invalidation_when_sealed_observation_counter_is_saturated(
     let handle = owner.handle();
     let before = handle.snapshot();
     let operation = owner.begin(
-        OperationKind::JournalAppend,
+        OperationKind::Checkpoint,
         Origin::Recovery,
         Medium::Persistent,
     );

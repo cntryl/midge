@@ -1,0 +1,169 @@
+//! Charge the on-disk cache independently of remote upload ownership.
+
+use super::{CacheJournal, LeaderStore, Prefix, Selector, DEFAULT_STORAGE_IO_TIMEOUT};
+use crate::selection::local::{check_namespace, read};
+use crate::selection::table::VerifiedTable;
+use cntryl_midge_core::{
+    io::{FsError, FsPath},
+    MidgeError, MidgeResult,
+};
+use cntryl_midge_storage::LocalStorageBudget;
+
+pub(super) struct PrivateWal {
+    pub budget: LocalStorageBudget,
+    pending: Vec<Prefix>,
+}
+
+impl CacheJournal {
+    /// Account for retained files, including interrupted writes that are no
+    /// longer part of the selected history, before allowing client writes.
+    ///
+    /// # Errors
+    /// Refuses an unreadable cache inventory or unrepresentable total.
+    pub(in crate::selection) fn attach_storage_budget<'a>(
+        &mut self,
+        limit: u64,
+        selected: impl Fn(&str) -> Option<&'a VerifiedTable>,
+    ) -> MidgeResult<LocalStorageBudget> {
+        self.check()?;
+        let fs = &self.journal.selector.fs;
+        let mut wal = 0_u64;
+        let mut scratch = 0_u64;
+        for entry in fs
+            .list_dir(&FsPath::new("."))
+            .map_err(FsError::into_midge)?
+        {
+            if entry.is_dir {
+                continue;
+            }
+            // Selected cloud tables live remotely. A local output can survive
+            // a crash or a failed unlink, but a name alone never authorizes
+            // us to delete it. Account its full extent until proven removed.
+            let bytes = if entry.name.starts_with("WAL-") || entry.name.starts_with("HISTORY-") {
+                &mut wal
+            } else if std::path::Path::new(&entry.name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+            {
+                if selected(&entry.name).is_some_and(|output| self.discard_scratch(output)) {
+                    continue;
+                }
+                &mut scratch
+            } else {
+                continue;
+            };
+            let size = fs
+                .metadata(&FsPath::new(entry.name))
+                .map_err(FsError::into_midge)?
+                .len;
+            *bytes = bytes
+                .checked_add(size)
+                .ok_or_else(|| MidgeError::NoSpace("private cache inventory overflow".into()))?;
+        }
+        let budget = LocalStorageBudget::for_recovery(limit, wal);
+        budget.reconcile_startup_scratch_residue(scratch)?;
+        let authority = self
+            .authority
+            .upgrade()
+            .ok_or_else(|| MidgeError::Fenced("private cache closed".into()))?;
+        authority.check()?;
+        authority
+            .storage
+            .set(budget.clone())
+            .map_err(|_| MidgeError::Fenced("duplicate private cache budget".into()))?;
+        self.journal.selector.private_history =
+            Some(crate::selection::history::PrivateHistory::new(
+                budget.clone(),
+                self.journal.edit_memory.clone(),
+            ));
+        self.disk = Some(PrivateWal {
+            budget: budget.clone(),
+            pending: Vec::new(),
+        });
+        Ok(budget)
+    }
+
+    fn discard_scratch(&self, table: &VerifiedTable) -> bool {
+        let selector = &self.journal.selector;
+        let root = &selector.selected;
+        let fs = selector.fs.as_ref();
+        if selector.fenced || self.check().is_err() {
+            return false;
+        }
+        let mut removed = false;
+        let _ = selector.lease.with_writer_epoch(
+            &selector.lease.journal_holder(root.owner),
+            root.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut || {
+                if check_namespace(fs, selector.namespace).is_ok()
+                    && read(fs, root.database).is_ok_and(|current| current == *root)
+                    && table.check_contents(fs).is_ok()
+                    && self.check().is_ok()
+                {
+                    let path = FsPath::new(table.id().name());
+                    removed =
+                        fs.remove_file(&path).is_ok() || matches!(fs.exists(&path), Ok(false));
+                }
+            },
+        );
+        removed
+    }
+}
+
+impl PrivateWal {
+    pub(super) fn defer(&mut self, files: Vec<Prefix>) {
+        for prefix in &files {
+            self.budget.defer_wal_release(prefix.end);
+        }
+        self.pending.extend(files);
+    }
+
+    fn reclaim(
+        &mut self,
+        selector: &Selector,
+        history: Option<&mut crate::selection::history::PrivateHistory>,
+    ) {
+        let current = &selector.selected;
+        let fs = selector.fs.as_ref();
+        if check_namespace(fs, selector.namespace).is_err()
+            || !read(fs, current.database).is_ok_and(|root| root == *current)
+        {
+            return;
+        }
+        if let Some(history) = history {
+            history.reclaim(fs, current);
+        }
+        for prefix in self.pending.drain(..) {
+            let removed = super::super::retirement::remove_exact(selector, prefix);
+            self.budget.finish_wal_release(prefix.end, removed);
+        }
+    }
+}
+
+impl CacheJournal {
+    /// Run only on the owning worker, outside a publication. A stale owner
+    /// cannot remove work from a successor's cache or claim free space.
+    pub(in crate::selection::local::journal) fn retry_retirement(&mut self) -> bool {
+        let Some(disk) = self.disk.as_mut().filter(|disk| !disk.pending.is_empty()) else {
+            return false;
+        };
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::cloud::before_local_wal_retirement",
+            |_| true
+        );
+        let mut history = self.journal.selector.private_history.take();
+        let selector = &self.journal.selector;
+        let current = &selector.selected;
+        if !selector.fenced {
+            let _ = selector.lease.with_writer_epoch(
+                &selector.lease.journal_holder(current.owner),
+                current.epoch,
+                DEFAULT_STORAGE_IO_TIMEOUT,
+                &mut || disk.reclaim(selector, history.as_mut()),
+            );
+        }
+        self.journal.selector.private_history = history;
+        !disk.pending.is_empty()
+    }
+}

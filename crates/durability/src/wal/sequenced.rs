@@ -34,13 +34,6 @@ impl SequencedWalUnit {
             .and_then(|bytes| bytes.checked_add(metadata))
             .ok_or_else(|| MidgeError::ResourceLimit("WAL encode memory bound overflow".into()))
     }
-    pub(crate) fn last_sequence(&self) -> u64 {
-        self.commit_sequence
-    }
-
-    pub(crate) fn cf_id(&self) -> u32 {
-        self.cf_id
-    }
 
     pub fn frame_size_bound(&self) -> MidgeResult<usize> {
         let payload = self.nested_payload_len()?;

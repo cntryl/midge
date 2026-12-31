@@ -112,6 +112,85 @@ fn should_preserve_immediate_admission_when_no_soft_limits_are_configured() -> M
     engine.shutdown(Duration::from_secs(10))
 }
 
+/// Bytes that compression cannot shrink, so the written size follows the input.
+fn incompressible(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .flatten()
+    .take(length)
+    .collect()
+}
+
+#[test]
+fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeResult<()> {
+    // Arrange: four rows of 64 KiB per generation at 1 MiB/s.
+    const VALUE_BYTES: usize = 64 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let options = OpenOptions::local(directory.path())
+        .background_compaction(false)
+        .write_backpressure(WriteBackpressureConfig {
+            background_write_bytes_per_second: Some(1024 * 1024),
+            ..Default::default()
+        })
+        .build()?;
+    let mut engine = Engine::open(options.clone())?;
+    let family = engine.get_column_family("default").unwrap();
+    let write_generation = |keys: std::ops::Range<u32>| -> MidgeResult<()> {
+        let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        for key in keys {
+            tx.put(
+                key.to_be_bytes().to_vec(),
+                incompressible(u64::from(key) + 1, VALUE_BYTES),
+                None,
+            )?;
+        }
+        tx.commit(WriteOptions::sync())
+    };
+    let limited = || -> MidgeResult<u64> {
+        Ok(engine
+            .metrics()
+            .get_runtime_metrics()?
+            .background_rate_limited_bytes)
+    };
+
+    // Act
+    write_generation(0..4)?;
+    let started = Instant::now();
+    engine.flush_cf(&family)?;
+    let flush_elapsed = started.elapsed();
+    let after_first_flush = limited()?;
+    // Overlapping keys make compaction rewrite the rows, not move the files.
+    write_generation(2..6)?;
+    engine.flush_cf(&family)?;
+    let after_flushes = limited()?;
+    engine.compact_all()?;
+    let after_compaction = limited()?;
+
+    // Assert: both writers are paced, and the rows survive a restart.
+    assert!(after_first_flush >= 4 * VALUE_BYTES as u64);
+    assert!(
+        flush_elapsed >= Duration::from_millis(200),
+        "{flush_elapsed:?}"
+    );
+    assert!(after_compaction > after_flushes, "{after_compaction}");
+    engine.shutdown(Duration::from_secs(30))?;
+    drop(engine);
+    let mut reopened = Engine::open(options)?;
+    let read = reopened.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    for key in 0..6_u32 {
+        assert_eq!(
+            read.get(&key.to_be_bytes())?.unwrap().as_ref(),
+            incompressible(u64::from(key) + 1, VALUE_BYTES).as_slice()
+        );
+    }
+    drop(read);
+    reopened.shutdown(Duration::from_secs(10))
+}
 #[test]
 fn should_enforce_pending_byte_limit_before_the_l0_hard_ceiling() -> MidgeResult<()> {
     // Arrange: four tiny real SSTs exceed the count trigger but not the L0

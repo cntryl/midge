@@ -2,6 +2,23 @@
 
 mod common;
 
+/// The simulator's provider objects are siblings of its private cache.
+/// Comparing file identities and lengths catches both rotation and append.
+fn private_wal_files(directory: &std::path::Path) -> std::collections::BTreeMap<u64, u64> {
+    let cache = directory.join("cache");
+    assert!(cache.join("ROOT").is_file(), "missing private selection");
+    let files: std::collections::BTreeMap<_, _> = common::wal_segment_files(&cache)
+        .into_iter()
+        .filter_map(|(id, path)| match path.metadata() {
+            Ok(metadata) => Some((id, metadata.len())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("observe private WAL {}: {error}", path.display()),
+        })
+        .collect();
+    assert!(!files.is_empty(), "missing private WAL");
+    files
+}
+
 mod transaction_spill {
     use cntryl_midge::{
         Engine, HybridStorageBudgetSnapshot, LocalStorageUsage, MidgeError, OpenOptions,
@@ -69,6 +86,8 @@ mod transaction_spill {
 
 mod cloud_eventual_flush {
     use crate::common::{opts_for_mode, MidgeOptions};
+    #[cfg(feature = "failpoints")]
+    use cntryl_midge::OpenOptions;
     use cntryl_midge::{
         CloudWritePolicy, Engine, RuntimeMetricsSnapshot, TransactionMode, WriteOptions,
     };
@@ -145,6 +164,59 @@ mod cloud_eventual_flush {
             );
             thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_report_pending_upload_when_locally_durable_wal_is_held() {
+        // Arrange
+        let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let _scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "pending-metrics")
+            .cloud_write_policy(buffered_cloud_policy())
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options).unwrap();
+        let metrics = engine.metrics();
+        let initial = metrics.get_runtime_metrics().unwrap();
+        let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(0);
+        let hook = "midge::cloud::before_wal_upload";
+        let timeout = Duration::from_secs(10);
+        fail::cfg_callback(hook, move || {
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(timeout);
+        })
+        .unwrap();
+
+        // Act
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
+        tx.put(b"pending".to_vec(), b"value".to_vec(), None)
+            .unwrap();
+        let sequence = tx
+            .commit_with_sequence(WriteOptions::cloud_async())
+            .unwrap();
+        entered_rx.recv_timeout(timeout).expect("WAL upload held");
+        let pending = metrics.get_runtime_metrics().unwrap();
+        let published_pending = metrics.get_pending_cloud_uploads();
+        drop(release_tx);
+        fail::remove(hook);
+        let settled = wait_for_metrics(&engine, timeout, |snapshot| {
+            snapshot.wal_cloud_durable_seq >= sequence
+        });
+        let published_settled = metrics.get_pending_cloud_uploads();
+        engine.shutdown(timeout).unwrap();
+
+        // Assert
+        assert_eq!(initial.pending_cloud_uploads, 0);
+        assert_eq!(pending.pending_cloud_uploads, 1);
+        assert_eq!(published_pending, pending.pending_cloud_uploads);
+        assert!(pending.wal_local_durable_seq >= sequence);
+        assert!(pending.wal_cloud_durable_seq < sequence);
+        assert_eq!(settled.pending_cloud_uploads, 0);
+        assert_eq!(published_settled, 0);
     }
 
     #[test]
@@ -369,6 +441,10 @@ mod cloud_eventual_flush {
                     b"reopen-gap-value",
                     WriteOptions::cloud_async(),
                 );
+                // Each write must cross a seal before the next one can join it.
+                wait_for_metrics(&engine, Duration::from_secs(5), |metrics| {
+                    metrics.wal_cloud_durable_seq >= metrics.current_sequence
+                });
             }
 
             let metrics = engine
@@ -409,8 +485,8 @@ mod cloud_eventual_flush {
 }
 
 mod cloud_local_disk_admission {
+    use super::private_wal_files;
     use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
-    use std::path::Path;
     use std::time::Duration;
 
     fn random_value(length: usize, random: &mut u32) -> Vec<u8> {
@@ -422,19 +498,6 @@ mod cloud_local_disk_admission {
                 random.to_le_bytes()[0]
             })
             .collect()
-    }
-
-    fn wal_bytes(directory: &Path) -> u64 {
-        std::fs::read_dir(directory.join("wal"))
-            .expect("WAL directory")
-            .map(|entry| {
-                entry
-                    .expect("WAL entry")
-                    .metadata()
-                    .expect("WAL metadata")
-                    .len()
-            })
-            .sum()
     }
 
     #[test]
@@ -537,11 +600,11 @@ mod cloud_local_disk_admission {
                 )
                 .expect("put");
             }
-            let before_wal_bytes = wal_bytes(directory.path());
+            let before_wal = private_wal_files(directory.path());
 
             // Act
             let result = tx.commit(WriteOptions::cloud_strict());
-            let after_wal_bytes = wal_bytes(directory.path());
+            let after_wal = private_wal_files(directory.path());
             let reader = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
                 .expect("reader");
@@ -556,7 +619,7 @@ mod cloud_local_disk_admission {
                 matches!(result, Err(MidgeError::NoSpace(_))),
                 "atomic work must be rejected before commit: {result:?}; spill={spill_pool:?}"
             );
-            assert_eq!(after_wal_bytes, before_wal_bytes);
+            assert_eq!(after_wal, before_wal);
             assert!(visible.is_none());
             shutdown.expect("shutdown after rejected work");
         }
@@ -584,11 +647,11 @@ mod cloud_local_disk_admission {
             } else {
                 tx.delete(vec![b'a'; 32 * 1024]).expect("point tombstone");
             }
-            let before = wal_bytes(directory.path());
+            let before = private_wal_files(directory.path());
 
             // Act
             let result = tx.commit(WriteOptions::cloud_strict());
-            let after = wal_bytes(directory.path());
+            let after = private_wal_files(directory.path());
             engine.shutdown(Duration::from_secs(10)).expect("shutdown");
 
             // Assert
@@ -604,6 +667,7 @@ mod cloud_local_disk_admission {
 mod cloud_many_families {
     //! Shared staging must keep accepted work flushable across small column families.
 
+    use super::private_wal_files;
     use cntryl_midge::{
         ColumnFamilyHandle, Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions,
     };
@@ -640,18 +704,16 @@ mod cloud_many_families {
     }
 
     fn working_bytes(path: &Path) -> u64 {
-        ["wal", "sst", "staging"]
-            .iter()
-            .map(|name| file_bytes(&path.join(name)))
-            .sum()
+        let cache = path.join("cache");
+        assert!(cache.join("ROOT").is_file(), "missing private selection");
+        file_bytes(&cache)
     }
 
     fn stable_working_bytes(path: &Path) -> u64 {
         let scan = || {
             let mut files = BTreeMap::new();
-            for directory in ["wal", "sst", "staging"] {
-                collect_file_sizes(&path.join(directory), &mut files);
-            }
+            collect_file_sizes(&path.join("cache"), &mut files);
+            assert!(!files.is_empty(), "missing private working files");
             files
         };
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -742,7 +804,7 @@ mod cloud_many_families {
         family: &ColumnFamilyHandle,
         path: &Path,
     ) {
-        let wal_before = file_bytes(&path.join("wal"));
+        let wal_before = private_wal_files(path);
         let mut oversized = engine
             .begin_tx(family.id(), TransactionMode::ReadWrite)
             .expect("oversized transaction");
@@ -754,7 +816,7 @@ mod cloud_many_families {
             Err(MidgeError::NoSpace(_))
         ));
         assert_eq!(
-            file_bytes(&path.join("wal")),
+            private_wal_files(path),
             wal_before,
             "unflushable indivisible transactions must fail before WAL growth"
         );
@@ -779,7 +841,7 @@ mod cloud_many_families {
             flush_staging_bytes, point_bytes, FIXED_SST_BYTES,
         };
 
-        // Arrange: keep sealed, cloud-durable segment files in the local ledger.
+        // Arrange: keep sealed, cloud-durable segment files in the private cache.
         let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
         let _scenario = fail::FailScenario::setup();
         let directory = tempfile::tempdir().unwrap();
@@ -793,7 +855,6 @@ mod cloud_many_families {
         let mut engine = Engine::open(options.clone()).unwrap();
         let new_family = engine.create_column_family("new").unwrap();
         fail::cfg("midge::cloud::before_local_wal_retirement", "return").unwrap();
-        fail::cfg("midge::cloud::defer_wal_prune_admission", "return").unwrap();
         let candidate_key = b"candidate";
         let seed = incompressible_values(1, 12 * 1024).pop().unwrap();
         let storage = || {
@@ -832,7 +893,9 @@ mod cloud_many_families {
                 .unwrap();
             tx.commit(WriteOptions::cloud_async())
         };
-        let wal_before = file_bytes(&path.join("wal"));
+        let wal_before = private_wal_files(path);
+        let metrics = engine.metrics();
+        let before_stall = metrics.get_runtime_metrics().unwrap();
 
         // Act: attempt the write while maintenance cannot release the proven capacity.
         let rejected = commit(&engine);
@@ -847,7 +910,7 @@ mod cloud_many_families {
             matches!(rejected, Err(MidgeError::WriteStall(ref message)) if message.contains(expected_boundary)),
             "{rejected:?} {before:?}"
         );
-        assert_eq!(file_bytes(&path.join("wal")), wal_before);
+        assert_eq!(private_wal_files(path), wal_before);
         assert!(engine
             .begin_tx(new_family.id(), TransactionMode::ReadOnly)
             .unwrap()
@@ -857,43 +920,147 @@ mod cloud_many_families {
         assert!(!engine
             .wait_for_write_stall_clear(new_family.id(), Duration::from_millis(20))
             .unwrap());
+        let stalled = metrics.get_runtime_metrics().unwrap();
 
         fail::remove("midge::cloud::before_local_wal_retirement");
-        fail::remove("midge::cloud::defer_wal_prune_admission");
         assert!(engine
             .wait_for_write_stall_clear(new_family.id(), Duration::from_secs(10))
             .unwrap());
         commit(&engine).expect("retry after WAL retirement");
         engine.flush_cf(&new_family).unwrap();
+        assert_stall_metrics(
+            &before_stall,
+            &stalled,
+            &metrics.get_runtime_metrics().unwrap(),
+        );
         assert!(stable_working_bytes(path) <= limit);
         engine.shutdown(Duration::from_secs(10)).unwrap();
         drop(engine);
         let reopened = Engine::open(options).unwrap();
         assert_cloud_seed_values(&reopened, &families, &seed);
-        let tx = reopened
-            .begin_tx(new_family.id(), TransactionMode::ReadOnly)
-            .unwrap();
+        assert_cloud_value(&reopened, &new_family, candidate_key, &candidate);
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn assert_stall_metrics(
+        before: &cntryl_midge::RuntimeMetricsSnapshot,
+        stalled: &cntryl_midge::RuntimeMetricsSnapshot,
+        cleared: &cntryl_midge::RuntimeMetricsSnapshot,
+    ) {
+        assert_eq!(before.write_stall_active_ns, 0);
+        assert!(stalled.write_stall_active_ns > 0);
+        assert_eq!(cleared.write_stall_active_ns, 0);
         assert_eq!(
-            tx.get(candidate_key).unwrap().as_deref(),
-            Some(candidate.as_slice())
+            cleared.write_stalls_cloud_total,
+            before.write_stalls_cloud_total + 1
         );
+        assert!(cleared.write_stall_ns_total >= stalled.write_stall_ns_total);
+        assert!(cleared.write_stall_ns_total > before.write_stall_ns_total);
+        assert!(cleared.write_stall_ns_max >= stalled.write_stall_active_ns);
     }
 
     #[cfg(feature = "failpoints")]
     fn assert_cloud_seed_values(reopened: &Engine, families: &[ColumnFamilyHandle], seed: &[u8]) {
         for family in families {
-            let tx = reopened
-                .begin_tx(family.id(), TransactionMode::ReadOnly)
-                .unwrap();
-            assert_eq!(tx.get(b"key").unwrap().as_deref(), Some(seed));
+            assert_cloud_value(reopened, family, b"key", seed);
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn assert_cloud_value(engine: &Engine, family: &ColumnFamilyHandle, key: &[u8], value: &[u8]) {
+        let tx = engine
+            .begin_tx(family.id(), TransactionMode::ReadOnly)
+            .unwrap();
+        assert_eq!(tx.get(key).unwrap().as_deref(), Some(value));
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn should_charge_cloud_compaction_outputs_until_the_private_scratch_is_removed() {
+        // Arrange
+        let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+        let _scenario = fail::FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let options = OpenOptions::cloud_simulated(path, "bucket", "compaction-staging")
+            .local_storage_budget(1024 * 1024)
+            .background_compaction(false)
+            .build()
+            .unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
+        let cf = engine.get_column_family("default").unwrap();
+        let values = incompressible_values(4, 16 * 1024);
+        for value in &values {
+            commit_after_reclaiming_wal(&engine, &cf, value, &[]);
+            engine.flush_cf(&cf).unwrap();
+        }
+        let (entered, waiting) = crossbeam::channel::bounded(1);
+        let (release, resume) = crossbeam::channel::bounded(1);
+        let timeout = Duration::from_secs(15);
+        let hook = "midge::compaction::after_remote_partition_verified";
+        fail::cfg_callback(hook, move || {
+            entered.send(()).unwrap();
+            let _ = resume.recv_timeout(timeout);
+        })
+        .unwrap();
+        let staging = || {
+            engine
+                .metrics()
+                .get_runtime_metrics()
+                .unwrap()
+                .local_storage
+                .unwrap()
+                .usage
+                .compaction_staging_reserved_bytes
+        };
+        let scratch = || {
+            let mut files = BTreeMap::new();
+            collect_file_sizes(&path.join("cache"), &mut files);
+            files
+                .into_iter()
+                .filter(|(name, _)| {
+                    name.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+                })
+                .map(|(_, bytes)| bytes)
+                .sum::<u64>()
+        };
+
+        // Act
+        let (physical, reserved) = std::thread::scope(|scope| {
+            let compact = scope.spawn(|| engine.compact_all());
+            waiting
+                .recv_timeout(timeout)
+                .expect("uploaded compaction output");
+            let observation = (scratch(), staging());
+            fail::remove(hook);
+            release.send(()).unwrap();
+            compact.join().unwrap().unwrap();
+            observation
+        });
+
+        // Assert
+        assert!(physical > 0);
+        assert!(
+            reserved >= physical,
+            "staging {reserved} below actual file bytes {physical}"
+        );
+        assert_eq!(scratch(), 0);
+        assert_eq!(staging(), 0);
+        engine.shutdown(timeout).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).unwrap();
+        let read = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        assert_eq!(
+            read.get(b"key").unwrap().as_deref(),
+            Some(values[3].as_slice())
+        );
     }
 
     #[cfg(feature = "failpoints")]
     #[test]
     fn should_keep_accepted_cloud_flush_waiters_when_another_worker_holds_staging() {
         use cntryl_midge::{RuntimeMetricsSnapshot, StorageAdmissionKind};
-        use cntryl_midge_durability::wal::ledger_store::LedgerStore;
 
         // Arrange
         let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
@@ -911,16 +1078,14 @@ mod cloud_many_families {
         let families = ["first", "second"].map(|name| engine.create_column_family(name).unwrap());
         let values = incompressible_values(families.len(), 23 * 1024);
         assert_unflushable_write_rejected(&engine, &families[0], path);
-        let fs = cntryl_midge_core::io::RealFs::new(path.join("wal")).unwrap();
-        let log_start = || LedgerStore::load(&fs).unwrap().unwrap().0.log_start();
-        let initial_retirement = log_start();
         fail::cfg("midge::cloud::before_local_wal_retirement", "return").unwrap();
-        fail::cfg("midge::cloud::defer_wal_prune_admission", "return").unwrap();
+        let oldest_wal = || *private_wal_files(path).first_key_value().unwrap().0;
+        let initial_segment = oldest_wal();
         let (entered_tx, entered_rx) = crossbeam::channel::bounded(1);
         let (release_tx, release_rx) = crossbeam::channel::bounded(1);
         let held = std::sync::atomic::AtomicBool::new(false);
         let timeout = Duration::from_secs(10);
-        fail::cfg_callback("midge::flush_worker::after_scratch_creation", move || {
+        fail::cfg_callback("midge::flush_worker::after_sst_finalization", move || {
             if !held.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 entered_tx.send(()).unwrap();
                 let _ = release_rx.recv_timeout(timeout);
@@ -934,7 +1099,7 @@ mod cloud_many_families {
             .recv_timeout(timeout)
             .expect("first worker holds staging");
         commit_after_reclaiming_wal(&engine, &families[1], &values[1], &[]);
-        let (blocked, retirement, physical, flushes) = std::thread::scope(|scope| {
+        let (blocked, retained, physical, flushes) = std::thread::scope(|scope| {
             let waiters = families.each_ref().map(|family| {
                 let engine = &engine;
                 scope.spawn(move || engine.flush_cf(family))
@@ -953,19 +1118,18 @@ mod cloud_many_families {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            let retirement = log_start();
+            let retained = oldest_wal();
             let physical = working_bytes(path);
             fail::remove("midge::cloud::before_local_wal_retirement");
-            fail::remove("midge::cloud::defer_wal_prune_admission");
             release_tx.send(()).unwrap();
             let flushes = waiters.map(|waiter| waiter.join().unwrap());
-            (blocked, retirement, physical, flushes)
+            (blocked, retained, physical, flushes)
         });
 
         // Assert
         let storage = blocked.local_storage.unwrap();
         eprintln!(
-            "blocked flush at WAL log start {retirement}, physical bytes {physical}, {storage:?}"
+            "blocked flush with oldest private WAL {retained}, physical bytes {physical}, {storage:?}"
         );
         assert_eq!(
             storage.blocked_admission.unwrap().operation,
@@ -974,7 +1138,7 @@ mod cloud_many_families {
         assert_eq!(storage.usage.reservations, 1);
         assert!(storage.usage.flush_staging_reserved_bytes > 0);
         assert!(storage.usage.wal_bytes >= 2 * 23 * 1024);
-        assert_eq!(retirement, initial_retirement);
+        assert_eq!(retained, initial_segment);
         assert!(physical <= limit && storage.total_committed_bytes <= limit);
         assert_eq!(blocked.flush_failures_total, 0);
         for flush in flushes {
@@ -1003,23 +1167,30 @@ mod cloud_many_families {
                 .background_compaction(false)
                 .build()
                 .unwrap();
-        let engine = Engine::open(options).unwrap();
+        let mut engine = Engine::open(options.clone()).unwrap();
         let initial = engine.metrics().get_runtime_metrics().unwrap();
 
         // Act
-        for byte in 0..48 {
+        for byte in 0..=u8::MAX {
             let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
             transaction.put(vec![byte], vec![byte; 512], None).unwrap();
             transaction.commit(WriteOptions::cloud_strict()).unwrap();
         }
         let observed = engine.metrics().get_runtime_metrics().unwrap();
-        let mut files = BTreeMap::new();
-        collect_file_sizes(&directory.path().join("wal"), &mut files);
+        let files = private_wal_files(directory.path());
 
         // Assert
         assert!(observed.wal_current_segment_id > initial.wal_current_segment_id);
-        assert!(observed.wal_ledger_directory_syncs > initial.wal_ledger_directory_syncs);
-        let physical: u64 = files.values().sum();
+        assert!(observed.wal_root_directory_syncs > initial.wal_root_directory_syncs);
+        let history_bytes = || {
+            std::fs::read_dir(directory.path().join("cache"))
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("HISTORY-"))
+                .map(|entry| entry.metadata().unwrap().len())
+                .sum::<u64>()
+        };
+        let physical = files.values().sum::<u64>() + history_bytes();
         let local = observed.local_storage.unwrap();
         assert!(
             local.usage.wal_bytes >= physical,
@@ -1027,6 +1198,24 @@ mod cloud_many_families {
         );
         assert!(local.usage.wal_headroom_reserved_bytes > 0);
         assert!(local.total_committed_bytes <= local.max_local_bytes);
+        assert!(stable_working_bytes(directory.path()) <= local.max_local_bytes);
+        engine.shutdown(Duration::from_secs(30)).unwrap();
+        drop(engine);
+        let reopened = Engine::open(options).unwrap();
+        let after = reopened
+            .metrics()
+            .get_runtime_metrics()
+            .unwrap()
+            .local_storage
+            .unwrap();
+        let wal = private_wal_files(directory.path()).values().sum::<u64>();
+        assert!(after.usage.wal_bytes >= wal + history_bytes());
+        assert!(stable_working_bytes(directory.path()) <= after.max_local_bytes);
+        let tx = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+        assert_eq!(
+            tx.get(&[255]).unwrap().as_deref(),
+            Some([255; 512].as_slice())
+        );
     }
 
     #[test]
@@ -1156,5 +1345,65 @@ mod cloud_small_memory {
         reopened
             .shutdown(Duration::from_secs(30))
             .expect("shutdown reader");
+    }
+}
+
+mod commit_and_flush_order {
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
+    use std::time::{Duration, Instant};
+
+    /// Alternate a small and a large commit, so that the large one replaces
+    /// the active memtable while its own append is still to come.
+    #[test]
+    fn should_accept_every_commit_when_one_fills_the_flush_staging_window() {
+        for memory_pool in [8 * 1024, 4 * 1024 * 1024] {
+            // Arrange: the small pool spills each commit, the large one does not.
+            let directory = tempfile::tempdir().expect("database directory");
+            let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "commit-order")
+                .local_storage_budget(1024 * 1024)
+                .transaction_memory_pool_size(memory_pool)
+                .build()
+                .expect("options");
+            let mut engine = Engine::open(options).expect("engine");
+            let family = engine.create_column_family("data").expect("family");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let value = |round: u32| {
+                vec![round.to_le_bytes()[0]; if round.is_multiple_of(2) { 24 } else { 96 } * 1024]
+            };
+
+            // Act: only backpressure may refuse a commit.
+            for round in 0_u32..40 {
+                loop {
+                    let mut write = engine
+                        .begin_tx(family.id(), TransactionMode::ReadWrite)
+                        .expect("begin write");
+                    let result = write
+                        .put(round.to_be_bytes().to_vec(), value(round), None)
+                        .and_then(|()| write.commit(WriteOptions::cloud_async()));
+                    match result {
+                        Ok(()) => break,
+                        Err(MidgeError::WriteStall(_) | MidgeError::NoSpace(_))
+                            if Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("pool={memory_pool} round={round}: {error:?}"),
+                    }
+                }
+            }
+
+            // Assert
+            let read = engine
+                .begin_tx(family.id(), TransactionMode::ReadOnly)
+                .expect("begin read");
+            for round in 0_u32..40 {
+                assert_eq!(
+                    read.get(&round.to_be_bytes()).expect("read"),
+                    Some(value(round).into())
+                );
+            }
+            drop(read);
+            engine.shutdown(Duration::from_secs(30)).expect("shutdown");
+        }
     }
 }

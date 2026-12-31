@@ -3,8 +3,10 @@
 use crate::sst::cache::key::CacheKey;
 use crate::sst::cache::metrics::CacheMetrics;
 use crate::sst::cache::policy::{CachePolicy, CachePolicyType};
-use crate::sst::cache::value::CacheValue;
+use crate::sst::cache::value::{CacheValue, ENTRY_OVERHEAD_BYTES};
+use crate::sst::read_memory::ReadMemory;
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::cell::Cell;
@@ -43,12 +45,8 @@ fn next_lru_sample(state: &Cell<u64>) -> bool {
 /// with its own eviction policy and metrics. Insertion and eviction happen
 /// synchronously before `put` returns.
 pub struct CacheShard {
-    /// Map of cache key -> value.
-    entries: DashMap<CacheKey, CachedEntry>,
-    /// Eviction policy
-    policy: Box<dyn CachePolicy>,
     /// Readers keep membership stable while a writer admits or evicts entries.
-    membership_lock: RwLock<()>,
+    membership_lock: RwLock<Option<Backing>>,
     /// LRU samples hit recency; other policies retain their exact hit updates.
     sample_lru_hits: bool,
     /// Advances whenever a value is admitted or replaced. A resident's first
@@ -65,6 +63,52 @@ struct CachedEntry {
     last_recorded_epoch: AtomicU64,
 }
 
+/// Drop the containers before returning their reservation to the read share.
+struct Backing {
+    entries: DashMap<CacheKey, CachedEntry>,
+    policy: Box<dyn CachePolicy>,
+    charge: Option<ResourceReservation>,
+}
+
+impl Backing {
+    // The reader has one outer shard. Bound the inner map as well: independent
+    // bucket high-water marks can accumulate even with a constant live count.
+    const READER_SHARDS: usize = 2;
+
+    fn reader(memory: &ReadMemory) -> Option<Self> {
+        let charge = memory
+            .reserve_spare(Self::bookkeeping(1), "V12 cached page metadata")
+            .ok()?;
+        Some(Self {
+            entries: DashMap::with_shard_amount(Self::READER_SHARDS),
+            policy: CachePolicyType::Lru.create(),
+            charge: Some(charge),
+        })
+    }
+
+    fn bookkeeping(peak: usize) -> usize {
+        // Each inner table can retain a separate peak. Allow five buckets per
+        // peak entry (twofold growth above half of the 7/8 usable capacity),
+        // plus the LRU's index, arena and free list. Keep the original logical
+        // per-entry estimate for the admission limit, independent of this
+        // conservative backing reservation.
+        let slots = peak.max(4);
+        let buckets = slots.saturating_mul(5 * Self::READER_SHARDS);
+        let map = buckets.saturating_mul(size_of::<(CacheKey, CachedEntry)>() + 1);
+        let policy = super::policy::LruPolicy::backing_bytes(slots);
+        1024_usize.saturating_add(map).saturating_add(policy)
+    }
+
+    fn admit(&mut self, key: &CacheKey) -> bool {
+        let Some(charge) = &mut self.charge else {
+            return true;
+        };
+        let count = self.entries.len() + usize::from(!self.entries.contains_key(key));
+        let required = Self::bookkeeping(count);
+        required <= charge.bytes() || charge.resize(required, "V12 cached page metadata").is_ok()
+    }
+}
+
 impl CacheShard {
     /// Create a new cache shard
     ///
@@ -74,10 +118,25 @@ impl CacheShard {
     /// Returns `Arc<Self>` because `BlockCache` shares shards across callers.
     #[must_use]
     pub fn new(max_bytes: u64, policy_type: CachePolicyType) -> Arc<Self> {
-        Arc::new(Self {
+        let backing = Backing {
             entries: DashMap::new(),
             policy: policy_type.create(),
-            membership_lock: RwLock::new(()),
+            charge: None,
+        };
+        Self::with_backing(max_bytes, policy_type, Some(backing))
+    }
+
+    pub(crate) fn for_reader(max_bytes: u64) -> Arc<Self> {
+        Self::with_backing(max_bytes, CachePolicyType::Lru, None)
+    }
+
+    fn with_backing(
+        max_bytes: u64,
+        policy_type: CachePolicyType,
+        backing: Option<Backing>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            membership_lock: RwLock::new(backing),
             sample_lru_hits: policy_type == CachePolicyType::Lru,
             admission_epoch: AtomicU64::new(0),
             metrics: CacheMetrics::new(),
@@ -105,8 +164,13 @@ impl CacheShard {
         key: &CacheKey,
         sample_repeat: impl FnOnce() -> bool,
     ) -> Option<CacheValue> {
-        let _membership = self.membership_lock.read();
-        if let Some(value_ref) = self.entries.get(key) {
+        let membership = self.membership_lock.read();
+        let Some(backing) = membership.as_ref() else {
+            self.metrics.record_miss();
+            return None;
+        };
+        let entry_ref = backing.entries.get(key);
+        if let Some(value_ref) = entry_ref {
             let entry = value_ref.value();
             let value = entry.value.clone();
             let record_recency = if self.sample_lru_hits {
@@ -122,7 +186,7 @@ impl CacheShard {
                 true
             };
             if record_recency {
-                self.policy.on_access(*key);
+                backing.policy.on_access(*key);
             }
             self.metrics.record_hit();
             Some(value)
@@ -137,10 +201,27 @@ impl CacheShard {
     /// Returns true only if the value is admitted by capacity and remains visible
     /// after eviction completes.
     pub fn put(&self, key: CacheKey, value: &Bytes) -> bool {
-        let _membership = self.membership_lock.write();
+        self.put_inner(key, value, None)
+    }
+
+    pub(crate) fn put_for_reader(&self, key: CacheKey, value: &Bytes, memory: &ReadMemory) -> bool {
+        self.put_inner(key, value, Some(memory))
+    }
+
+    fn put_inner(&self, key: CacheKey, value: &Bytes, memory: Option<&ReadMemory>) -> bool {
+        let mut membership = self.membership_lock.write();
 
         let new_size = u64::try_from(CacheValue::charged_bytes(value.len())).unwrap_or(u64::MAX);
         if !self.can_fit_value(new_size) {
+            return false;
+        }
+        if membership.is_none() {
+            *membership = memory.and_then(Backing::reader);
+        }
+        let Some(backing) = membership.as_mut() else {
+            return false;
+        };
+        if !backing.admit(&key) {
             return false;
         }
 
@@ -150,9 +231,18 @@ impl CacheShard {
         } else {
             0
         };
-        self.insert_and_update_metrics(key, cache_value, prior_epoch);
-        self.evict_if_needed();
-        let admitted = self.entries.contains_key(&key);
+        self.insert_and_update_metrics(
+            backing,
+            key,
+            CachedEntry {
+                value: cache_value,
+                // The first resident hit refreshes this key's recency after
+                // a successful admission publishes the next epoch.
+                last_recorded_epoch: AtomicU64::new(prior_epoch),
+            },
+        );
+        self.evict_if_needed(backing);
+        let admitted = backing.entries.contains_key(&key);
         if admitted && self.sample_lru_hits {
             // The exclusive membership guard keeps readers out until the new
             // epoch is published. Failed self-eviction leaves it unchanged.
@@ -174,19 +264,11 @@ impl CacheShard {
     }
 
     /// Insert value and update metrics accordingly
-    fn insert_and_update_metrics(&self, key: CacheKey, cache_value: CacheValue, prior_epoch: u64) {
-        let value_size = cache_value.size_bytes() as u64;
+    fn insert_and_update_metrics(&self, backing: &Backing, key: CacheKey, entry: CachedEntry) {
+        let value_size = entry.value.size_bytes() as u64;
 
         // Check if entry already exists (DashMap returns old value if present)
-        if let Some(existing) = self.entries.insert(
-            key,
-            CachedEntry {
-                value: cache_value,
-                // Successful admission publishes the next epoch, so the
-                // first resident hit refreshes this key's recency.
-                last_recorded_epoch: AtomicU64::new(prior_epoch),
-            },
-        ) {
+        if let Some(existing) = backing.entries.insert(key, entry) {
             // Updated existing entry - adjust for size difference
             let old_size = existing.value.size_bytes() as u64;
             self.metrics.add_memory(value_size);
@@ -196,21 +278,21 @@ impl CacheShard {
             self.metrics.add_memory(value_size);
         }
 
-        self.policy.on_access(key);
+        backing.policy.on_access(key);
     }
 
     /// Evict entries if cache is over capacity
     ///
     /// Strategy: Protect index/filter blocks by evicting data blocks first.
     /// Only evict index/filter blocks under severe memory pressure (>2x capacity).
-    fn evict_if_needed(&self) {
+    fn evict_if_needed(&self, backing: &Backing) {
         use crate::sst::cache::CacheBlockKind;
 
         let mut made_progress = false;
         while self.is_over_capacity() {
             // Try to evict data blocks first (protect index/filter blocks).
             if let Some(evicted) =
-                self.try_evict_victim(&[CacheBlockKind::Index, CacheBlockKind::Filter])
+                Self::try_evict_victim(backing, &[CacheBlockKind::Index, CacheBlockKind::Filter])
             {
                 self.update_metrics_after_eviction(&evicted);
                 made_progress = true;
@@ -222,7 +304,7 @@ impl CacheShard {
             }
 
             // Emergency: cache is severely over capacity, evict anything.
-            if let Some(evicted) = self.try_evict_victim(&[]) {
+            if let Some(evicted) = Self::try_evict_victim(backing, &[]) {
                 self.update_metrics_after_eviction(&evicted);
                 made_progress = true;
             } else {
@@ -252,21 +334,21 @@ impl CacheShard {
     ///
     /// Uses retry loop to handle stale keys from concurrent access
     fn try_evict_victim(
-        &self,
+        backing: &Backing,
         exclude_types: &[crate::sst::cache::CacheBlockKind],
     ) -> Option<CacheValue> {
         const MAX_RETRIES: usize = 10;
 
         for _ in 0..MAX_RETRIES {
-            let victim_key = self.policy.pick_victim(exclude_types)?;
+            let victim_key = backing.policy.pick_victim(exclude_types)?;
 
-            if let Some((_, value)) = self.entries.remove(&victim_key) {
+            if let Some((_, value)) = backing.entries.remove(&victim_key) {
                 // Successfully evicted - notify policy
-                self.policy.on_remove(victim_key);
+                backing.policy.on_remove(victim_key);
                 return Some(value.value);
             }
             // Victim was stale - notify policy and retry
-            self.policy.on_stale(victim_key);
+            backing.policy.on_stale(victim_key);
         }
 
         // Failed to find valid victim after retries
@@ -279,15 +361,49 @@ impl CacheShard {
         use crate::sst::cache::CacheBlockKind;
 
         let evicted = {
-            let _membership = self.membership_lock.write();
-            let evicted = self
-                .try_evict_victim(&[CacheBlockKind::Index, CacheBlockKind::Filter])
-                .or_else(|| self.try_evict_victim(&[]))?;
+            let membership = self.membership_lock.write();
+            let backing = membership.as_ref()?;
+            let evicted =
+                Self::try_evict_victim(backing, &[CacheBlockKind::Index, CacheBlockKind::Filter])
+                    .or_else(|| Self::try_evict_victim(backing, &[]))?;
             self.update_metrics_after_eviction(&evicted);
             evicted
         };
         // The block and its charge are released outside the lock.
         Some(evicted.size_bytes())
+    }
+
+    /// Detach every bucket and policy slot at once. A hit that already cloned
+    /// its Bytes keeps the decoded page independently charged across this drop.
+    pub(crate) fn evict_reader_pages(&self) -> bool {
+        let backing = {
+            let mut membership = self.membership_lock.write();
+            let Some(backing) = membership.take() else {
+                return false;
+            };
+            self.metrics.remove_memory(self.metrics.memory_bytes());
+            for _ in 0..backing.entries.len() {
+                self.metrics.record_eviction();
+            }
+            backing
+        };
+        drop(backing);
+        true
+    }
+
+    pub(crate) fn reader_resident_bytes(&self) -> usize {
+        let membership = self.membership_lock.read();
+        let Some(backing) = membership.as_ref() else {
+            return 0;
+        };
+        let live = usize::try_from(self.size_bytes()).unwrap_or(usize::MAX);
+        let overhead = backing.entries.len().saturating_mul(ENTRY_OVERHEAD_BYTES);
+        live.saturating_sub(overhead).saturating_add(
+            backing
+                .charge
+                .as_ref()
+                .map_or(0, ResourceReservation::bytes),
+        )
     }
 
     /// Update metrics after eviction
@@ -300,11 +416,12 @@ impl CacheShard {
     /// Remove a key from the cache
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn remove(&self, key: &CacheKey) -> Option<CacheValue> {
-        let _membership = self.membership_lock.write();
-        if let Some((_, value)) = self.entries.remove(key) {
+        let membership = self.membership_lock.write();
+        let backing = membership.as_ref()?;
+        if let Some((_, value)) = backing.entries.remove(key) {
             self.metrics
                 .remove_memory(u64::try_from(value.value.size_bytes()).unwrap_or(u64::MAX));
-            self.policy.on_remove(*key);
+            backing.policy.on_remove(*key);
             Some(value.value)
         } else {
             None
@@ -313,8 +430,11 @@ impl CacheShard {
 
     /// Remove every cached block for one SST.
     pub fn remove_sst(&self, sst_id: u64) -> usize {
-        let _membership = self.membership_lock.write();
-        let keys: Vec<CacheKey> = self
+        let membership = self.membership_lock.write();
+        let Some(backing) = membership.as_ref() else {
+            return 0;
+        };
+        let keys: Vec<CacheKey> = backing
             .entries
             .iter()
             .filter_map(|entry| {
@@ -325,10 +445,10 @@ impl CacheShard {
 
         let mut removed = 0usize;
         for key in keys {
-            if let Some((_, value)) = self.entries.remove(&key) {
+            if let Some((_, value)) = backing.entries.remove(&key) {
                 self.metrics
                     .remove_memory(u64::try_from(value.value.size_bytes()).unwrap_or(u64::MAX));
-                self.policy.on_remove(key);
+                backing.policy.on_remove(key);
                 removed += 1;
             }
         }
@@ -338,10 +458,12 @@ impl CacheShard {
     /// Clear all entries from the cache
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn clear(&self) {
-        let _membership = self.membership_lock.write();
-        self.entries.clear();
-        self.metrics.set_memory_bytes(0);
-        self.policy.clear();
+        let membership = self.membership_lock.write();
+        if let Some(backing) = membership.as_ref() {
+            backing.entries.clear();
+            self.metrics.set_memory_bytes(0);
+            backing.policy.clear();
+        }
     }
 
     /// Get cache metrics
@@ -367,7 +489,10 @@ impl CacheShard {
     /// Get number of entries
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.membership_lock
+            .read()
+            .as_ref()
+            .map_or(0, |backing| backing.entries.len())
     }
 
     /// Check if cache is empty
@@ -381,7 +506,7 @@ impl CacheShard {
 mod tests {
     use super::*;
     use crate::sst::cache::key::CacheBlockKind;
-    use crate::sst::cache::value::ENTRY_OVERHEAD_BYTES;
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use parking_lot::Mutex;
     use std::collections::HashSet;
     use std::sync::atomic::AtomicBool;
@@ -479,13 +604,16 @@ mod tests {
         capacity: u64,
     ) -> (Arc<CacheShard>, Arc<PausedHitState>) {
         let state = Arc::new(PausedHitState::default());
-        let shard = Arc::new(CacheShard {
+        let backing = Backing {
             entries: DashMap::new(),
             policy: Box::new(PausedHitPolicy {
                 state: Arc::clone(&state),
                 target,
             }),
-            membership_lock: RwLock::new(()),
+            charge: None,
+        };
+        let shard = Arc::new(CacheShard {
+            membership_lock: RwLock::new(Some(backing)),
             sample_lru_hits: true,
             admission_epoch: AtomicU64::new(0),
             metrics: CacheMetrics::new(),
@@ -547,8 +675,10 @@ mod tests {
             !victim_selected_while_paused,
             "eviction selected a victim during policy publication"
         );
-        assert!(!shard.entries.contains_key(&target));
-        assert!(shard.entries.contains_key(&replacement));
+        let membership = shard.membership_lock.read();
+        let entries = &membership.as_ref().unwrap().entries;
+        assert!(!entries.contains_key(&target));
+        assert!(entries.contains_key(&replacement));
         let keys = state.keys.lock();
         assert!(
             !keys.contains(&target),
@@ -779,20 +909,83 @@ mod tests {
     }
 
     #[test]
-    fn should_charge_the_epoch_added_to_each_resident_entry() {
+    fn should_charge_all_bookkeeping_when_accounting_for_a_resident_entry() {
         // Arrange
         let value_bytes = std::mem::size_of::<CacheValue>();
 
         // Act
         let resident_bytes = std::mem::size_of::<CachedEntry>();
 
-        // Assert: the eight-byte epoch is the only new per-entry field and
-        // the configured charge preserves the prior 64-byte bookkeeping bias.
-        assert_eq!(
-            resident_bytes,
-            value_bytes + std::mem::size_of::<AtomicU64>()
-        );
+        // Assert: preserve the baseline for the map and policy slots.
         assert!(ENTRY_OVERHEAD_BYTES >= 64 + resident_bytes - value_bytes);
+    }
+
+    #[test]
+    fn should_retain_backing_charge_when_a_large_page_evicts_many_small_pages() {
+        // Arrange: caller-owned payloads isolate the cache bookkeeping charge.
+        let pool = ResourceBudget::new(1024 * 1024);
+        let memory = pool.clone().into();
+        let large = Bytes::from(vec![2; 8192]);
+        let capacity = CacheValue::charged_bytes(large.len()) as u64;
+        let shard = CacheShard::for_reader(capacity);
+        let small = Bytes::from_static(b"a");
+        for id in 0..48 {
+            assert!(shard.put_for_reader(CacheKey::for_data(id, 0), &small, &memory));
+        }
+        let high_water = pool.used();
+        let key = CacheKey::for_data(100, 0);
+
+        // Act
+        assert!(shard.put_for_reader(key, &large, &memory));
+        let retained = pool.used();
+        let resident = shard.reader_resident_bytes();
+        let held = pool
+            .reserve(pool.limit() - retained, "concurrent scan")
+            .unwrap();
+        let replacement = shard.put_for_reader(key, &large, &memory);
+        let hit = shard.get(&key).unwrap();
+        let reclaimed = shard.evict_reader_pages();
+
+        // Assert
+        assert!(high_water >= 48 * ENTRY_OVERHEAD_BYTES);
+        assert!(retained >= high_water);
+        assert_eq!(resident, retained + large.len());
+        assert!(replacement);
+        assert_eq!(hit.data, large);
+        assert!(reclaimed);
+        assert_eq!(shard.size_bytes(), 0);
+        assert_eq!(shard.reader_resident_bytes(), 0);
+        assert_eq!(pool.used(), held.bytes());
+        drop(held);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn should_skip_reader_cache_admission_when_backing_growth_exceeds_the_share() {
+        // Arrange
+        let pool = ResourceBudget::new(1024 * 1024);
+        let memory = pool.clone().into();
+        let shard = CacheShard::for_reader(8192);
+        let value = Bytes::from_static(b"a");
+        for id in 0..4 {
+            assert!(shard.put_for_reader(CacheKey::for_data(id, 0), &value, &memory));
+        }
+        let held = pool
+            .reserve(pool.limit() - pool.used(), "concurrent scan")
+            .unwrap();
+        let key = CacheKey::for_data(4, 0);
+
+        // Act
+        let refused = shard.put_for_reader(key, &value, &memory);
+
+        // Assert
+        assert!(!refused);
+        assert_eq!(shard.len(), 4);
+        assert!(shard.get(&key).is_none());
+        drop(held);
+        assert!(shard.put_for_reader(key, &value, &memory));
+        drop(shard);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]
@@ -808,12 +1001,13 @@ mod tests {
         assert!(shard.put(protected, &value));
         assert!(shard.get_with_sample_decision(&protected, false).is_some());
         let epoch_before = shard.admission_epoch.load(Ordering::Relaxed);
-        let last_recorded_before = shard
-            .entries
-            .get(&protected)
-            .expect("metadata remains resident")
-            .last_recorded_epoch
-            .load(Ordering::Relaxed);
+        let recorded_epoch = || {
+            let membership = shard.membership_lock.read();
+            let entries = &membership.as_ref().unwrap().entries;
+            let entry = entries.get(&protected).expect("metadata remains resident");
+            entry.last_recorded_epoch.load(Ordering::Relaxed)
+        };
+        let last_recorded_before = recorded_epoch();
 
         // Act
         for id in 2..18 {
@@ -823,15 +1017,7 @@ mod tests {
 
         // Assert: failed puts do not force another metadata recency update.
         assert_eq!(shard.admission_epoch.load(Ordering::Relaxed), epoch_before);
-        assert_eq!(
-            shard
-                .entries
-                .get(&protected)
-                .expect("metadata remains resident")
-                .last_recorded_epoch
-                .load(Ordering::Relaxed),
-            last_recorded_before
-        );
+        assert_eq!(recorded_epoch(), last_recorded_before);
         assert_eq!(shard.len(), 1);
     }
 

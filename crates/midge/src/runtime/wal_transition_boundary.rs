@@ -7,11 +7,6 @@ pub(crate) enum WalTransitionBoundary {
     BeforeFsync,
     AfterFsync,
     AfterAppendBeforeAccounting,
-    AfterSealDigest,
-    BeforeSegmentCreate,
-    AfterSegmentCreate,
-    AfterFooter,
-    AfterLedgerRotate,
     BeforeCoordinatorCommit,
     AfterCoordinatorCommit,
     BeforeSegmentRegistration,
@@ -35,17 +30,6 @@ impl WalTransitionBoundary {
         Self::AfterCommitBeforeReturn,
     ];
 
-    /// Boundaries exercised by the local rotation matrices (actor and
-    /// event-loop level).
-    #[cfg(all(test, feature = "failpoints"))]
-    pub(crate) const LOCAL_ROTATION_BOUNDARIES: [Self; 5] = [
-        Self::AfterSealDigest,
-        Self::BeforeSegmentCreate,
-        Self::AfterSegmentCreate,
-        Self::AfterFooter,
-        Self::AfterLedgerRotate,
-    ];
-
     /// Boundaries exercised by the durable append matrix.
     #[cfg(all(test, feature = "failpoints"))]
     pub(crate) const APPEND_BOUNDARIES: [Self; 1] = [Self::AfterAppendBeforeAccounting];
@@ -53,12 +37,7 @@ impl WalTransitionBoundary {
     /// Boundaries exercised by the `CloudAsync` seal matrix
     /// (`event_loop::cloud_integration::tests`).
     #[cfg(all(test, feature = "failpoints"))]
-    pub(crate) const CLOUD_SEAL_BOUNDARIES: [Self; 11] = [
-        Self::AfterSealDigest,
-        Self::BeforeSegmentCreate,
-        Self::AfterSegmentCreate,
-        Self::AfterFooter,
-        Self::AfterLedgerRotate,
+    pub(crate) const CLOUD_SEAL_BOUNDARIES: [Self; 6] = [
         Self::BeforeCoordinatorCommit,
         Self::AfterCoordinatorCommit,
         Self::BeforeSegmentRegistration,
@@ -77,15 +56,10 @@ impl WalTransitionBoundary {
     ];
 
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::BeforeFsync,
         Self::AfterFsync,
         Self::AfterAppendBeforeAccounting,
-        Self::AfterSealDigest,
-        Self::BeforeSegmentCreate,
-        Self::AfterSegmentCreate,
-        Self::AfterFooter,
-        Self::AfterLedgerRotate,
         Self::BeforeCoordinatorCommit,
         Self::AfterCoordinatorCommit,
         Self::BeforeSegmentRegistration,
@@ -103,11 +77,6 @@ impl WalTransitionBoundary {
             Self::AfterAppendBeforeAccounting => {
                 "midge::wal_transition::after_append_before_accounting"
             }
-            Self::AfterSealDigest => "midge::wal_transition::after_seal_digest",
-            Self::BeforeSegmentCreate => "midge::wal_transition::before_segment_create",
-            Self::AfterSegmentCreate => "midge::wal_transition::after_segment_create",
-            Self::AfterFooter => "midge::wal_transition::after_footer",
-            Self::AfterLedgerRotate => "midge::wal_transition::after_ledger_rotate",
             Self::BeforeCoordinatorCommit => "midge::wal_transition::before_coordinator_commit",
             Self::AfterCoordinatorCommit => "midge::wal_transition::after_coordinator_commit",
             Self::BeforeSegmentRegistration => "midge::wal_transition::before_segment_registration",
@@ -136,7 +105,7 @@ mod tests {
     #[test]
     fn should_enumerate_every_declared_wal_transition_boundary() {
         // Arrange
-        let expected = 16;
+        let expected = 11;
 
         // Act
         let boundaries = WalTransitionBoundary::ALL;
@@ -161,7 +130,6 @@ mod tests {
         // Arrange
         let covered = WalTransitionBoundary::LOCAL_SYNC_BOUNDARIES
             .iter()
-            .chain(WalTransitionBoundary::LOCAL_ROTATION_BOUNDARIES.iter())
             .chain(WalTransitionBoundary::APPEND_BOUNDARIES.iter())
             .chain(WalTransitionBoundary::CLOUD_SEAL_BOUNDARIES.iter())
             .chain(WalTransitionBoundary::CLOUD_ACK_BOUNDARIES.iter())

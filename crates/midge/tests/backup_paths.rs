@@ -3,6 +3,11 @@ use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOption
 use std::path::Path;
 use std::time::Duration;
 
+#[path = "backup_paths/provider.rs"]
+mod provider;
+#[path = "backup_paths/selected.rs"]
+mod selected;
+
 fn open(path: &Path) -> Engine {
     Engine::open(OpenOptions::local(path.to_path_buf()).build().unwrap()).unwrap()
 }
@@ -22,6 +27,56 @@ fn inventory(path: &Path) -> Vec<(String, Vec<u8>)> {
     }
     rows.sort();
     rows
+}
+
+#[test]
+fn should_restore_the_surviving_family_when_the_last_writer_was_dropped_before_reopen() {
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    let artifact = directory.path().join("backup");
+    let restored = directory.path().join("restored");
+    let timeout = Duration::from_secs(10);
+    let mut engine = open(&source);
+    let keep = engine.get_column_family("default").unwrap();
+    let retired = engine.create_column_family("retired").unwrap();
+    let mut frontier = 0;
+    for family in [&keep, &retired] {
+        let mut write = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .unwrap();
+        write.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
+        frontier = write.commit_with_sequence(WriteOptions::sync()).unwrap();
+        engine.flush_cf(family).unwrap();
+    }
+    engine.drop_column_family(retired.id()).unwrap();
+    engine.shutdown(timeout).unwrap();
+    drop(engine);
+
+    // Act
+    let mut reopened = open(&source);
+    let backup = reopened.backup_to(&artifact, timeout).unwrap();
+    reopened.shutdown(timeout).unwrap();
+    let restored_cut = Engine::restore_backup(
+        &artifact,
+        OpenOptions::local(restored.clone()).build().unwrap(),
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(backup.durability_frontier, frontier);
+    assert_eq!(restored_cut.durability_frontier, frontier);
+    let mut reader = open(&restored);
+    assert!(reader.get_column_family("retired").is_none());
+    let read = reader
+        .begin_tx(keep.id(), TransactionMode::ReadOnly)
+        .unwrap();
+    assert_eq!(
+        read.get(b"key").unwrap().as_deref(),
+        Some(b"value".as_slice())
+    );
+    drop(read);
+    reader.shutdown(timeout).unwrap();
 }
 
 #[test]
@@ -206,6 +261,65 @@ fn should_reject_windows_case_alias_before_mutation() {
     assert!(matches!(result, Err(MidgeError::InvalidArgument(_))));
     assert_eq!(before, inventory(&source));
     engine.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn should_preserve_both_paths_when_the_cloud_inventory_does_not_match_its_cut(
+) -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let options = |path: &Path| OpenOptions::cloud_simulated(path, "bucket", "prefix").build();
+    let engine = Engine::open(options(&directory.path().join("source"))?)?;
+    let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
+    write.commit(WriteOptions::cloud_strict())?;
+    let timeout = Duration::from_secs(10);
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    let original = engine.backup_to(&first, timeout)?;
+    let other = engine.backup_to(&second, timeout)?;
+    assert_eq!(original.durability_frontier, other.durability_frontier);
+    assert_ne!(original.backup_id, other.backup_id);
+    let wal = original
+        .objects
+        .iter()
+        .find(|entry| entry.path.starts_with("cloud_store/wal/"))
+        .expect("selected WAL object");
+    for defect in ["changed WAL", "foreign CUT", "extra object"] {
+        let attempt = tempfile::tempdir_in(directory.path())?;
+        let artifact = attempt.path().join("backup");
+        let target = attempt.path().join("restored");
+        for entry in &original.objects {
+            let path = artifact.join(&entry.path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::copy(first.join(&entry.path), path)?;
+        }
+        match defect {
+            "changed WAL" => {
+                let path = artifact.join(&wal.path);
+                let mut bytes = std::fs::read(&path)?;
+                bytes[0] ^= 1;
+                std::fs::write(path, bytes)?;
+            }
+            "foreign CUT" => {
+                std::fs::copy(second.join("CUT"), artifact.join("CUT"))?;
+            }
+            _ => std::fs::write(artifact.join("cloud_store/unknown"), b"extra")?,
+        }
+        let before = inventory(&artifact);
+
+        // Act
+        let result = Engine::restore_backup(&artifact, options(&target)?);
+
+        // Assert
+        assert!(
+            matches!(result, Err(MidgeError::Corruption(_))),
+            "{defect}: {result:?}"
+        );
+        assert!(!target.exists(), "{defect}");
+        assert_eq!(inventory(&artifact), before, "{defect}");
+    }
+    Ok(())
 }
 
 #[test]

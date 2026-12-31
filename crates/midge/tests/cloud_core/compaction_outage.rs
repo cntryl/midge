@@ -49,7 +49,7 @@ fn write_and_flush(engine: &Engine, round: usize) -> MidgeResult<()> {
 #[test]
 fn should_keep_accepting_writes_when_an_outage_interrupted_a_compaction() {
     // Arrange: a compaction has failed because the store refused metadata.
-    let store = SimulatedObjectStore::new(Schedule::Eager);
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let cache = tempfile::tempdir().expect("create cache");
     let mut engine = open(cache.path(), &store, &clock);
@@ -59,7 +59,7 @@ fn should_keep_accepting_writes_when_an_outage_interrupted_a_compaction() {
     store.set_schedule(Schedule::Seeded {
         seed: 7,
         fates: vec![Fate::FailBefore(Failure::Server)],
-        scope: vec!["outage/manifest/".into(), "outage/metadata".into()],
+        scope: vec!["outage/MANIFEST-".into(), "outage/INTENTS-".into()],
         operations: vec![Operation::Put],
     });
     let interrupted = engine.compact_all();
@@ -108,4 +108,202 @@ fn should_keep_accepting_writes_when_an_outage_interrupted_a_compaction() {
     reopened
         .shutdown(SHUTDOWN)
         .expect("shut down recovered engine");
+}
+
+/// Flush disjoint tables, so that the next compaction only changes levels.
+fn flush_disjoint(engine: &Engine, keys: &[&[u8]]) {
+    let family = engine.get_column_family("default").expect("default family");
+    for key in keys {
+        let mut write = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .expect("begin write");
+        write.put(key.to_vec(), key.to_vec(), None).expect("put");
+        write.commit(WriteOptions::best_effort()).expect("commit");
+        engine.flush_cf(&family).expect("flush disjoint table");
+    }
+}
+
+fn assert_keys(engine: &Engine, keys: &[&[u8]]) {
+    let family = engine.get_column_family("default").expect("default family");
+    let read = engine
+        .begin_tx(family.id(), TransactionMode::ReadOnly)
+        .expect("begin read");
+    for key in keys {
+        assert_eq!(read.get(key).expect("read key").as_deref(), Some(*key));
+    }
+}
+
+#[test]
+fn should_compact_again_when_an_outage_interrupted_a_promotion() {
+    // Arrange: the store definitely refuses the metadata of a level change.
+    let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = open(cache.path(), &store, &clock);
+    flush_disjoint(&engine, &keys);
+    store.set_schedule(Schedule::Seeded {
+        seed: 7,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec!["outage/MANIFEST-".into(), "outage/INTENTS-".into()],
+        operations: vec![Operation::Put],
+    });
+    let interrupted = engine.compact_all();
+
+    // Act
+    store.set_schedule(Schedule::Eager);
+    let resumed = engine.compact_all();
+    engine
+        .shutdown(SHUTDOWN)
+        .expect("shut down after the outage");
+
+    // Assert
+    assert!(interrupted.is_err(), "the outage must hit the promotion");
+    resumed.expect("compact after the store recovered");
+    let empty = tempfile::tempdir().expect("create empty cache");
+    let mut reopened = open(empty.path(), &store, &clock);
+    assert_keys(&reopened, &keys);
+    reopened
+        .shutdown(SHUTDOWN)
+        .expect("shut down reopened engine");
+}
+
+#[test]
+fn should_keep_the_writer_when_one_table_read_fails_after_a_flush_commits() {
+    // Arrange: record which table HEADs one flush sends.
+    let keys: [&[u8]; 2] = [b"a", b"b"];
+    let table_heads = |store: &SimulatedObjectStore, from: usize| -> Vec<_> {
+        store.trace()[from..]
+            .iter()
+            .map(|(request, _)| request.clone())
+            .filter(|request| {
+                request.operation == Operation::Head && request.key.starts_with("outage/sst/")
+            })
+            .collect()
+    };
+    let plain = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let cache = tempfile::tempdir().expect("create cache");
+    let mut engine = open(cache.path(), &plain, &clock);
+    flush_disjoint(&engine, &keys[..1]);
+    engine
+        .shutdown(SHUTDOWN)
+        .expect("shut down recording engine");
+    let requests = table_heads(&plain, 0);
+    assert_ne!(requests.len(), 0, "a flush must check its table");
+
+    for request in requests {
+        // Act: fail each of them once, in a new database.
+        let store = SimulatedObjectStore::versioned(Schedule::Scripted(
+            [(request.clone(), Fate::FailBefore(Failure::Server))].into(),
+        ));
+        let cache = tempfile::tempdir().expect("create cache");
+        let mut engine = open(cache.path(), &store, &clock);
+        let family = engine.get_column_family("default").expect("default family");
+        let mut write = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .expect("begin write");
+        write
+            .put(keys[0].to_vec(), keys[0].to_vec(), None)
+            .expect("put");
+        write.commit(WriteOptions::best_effort()).expect("commit");
+        let flushed = engine.flush_cf(&family);
+
+        // Assert: a definite failure may be retried, but none may fence.
+        assert!(store.trace().iter().any(|(_, fate)| *fate != Fate::Normal));
+        assert!(
+            !matches!(
+                flushed,
+                Err(MidgeError::OutcomeUnknown(_) | MidgeError::Fenced(_))
+            ),
+            "{request:?}: {flushed:?}"
+        );
+        flush_disjoint(&engine, &keys);
+        engine
+            .shutdown(SHUTDOWN)
+            .expect("shut down after the fault");
+        let empty = tempfile::tempdir().expect("create empty cache");
+        let mut reopened = open(empty.path(), &store, &clock);
+        assert_keys(&reopened, &keys);
+        reopened
+            .shutdown(SHUTDOWN)
+            .expect("shut down reopened engine");
+    }
+}
+
+#[test]
+fn should_keep_the_writer_when_one_upload_fails_while_a_family_is_dropped() {
+    // Arrange: the drop retires the family's WAL segment and keeps the later
+    // one, so it stages a new WAL history as well as a new catalog.
+    let clock = SimulatedClock::new();
+    let drop_one = |schedule: Schedule| {
+        let store = SimulatedObjectStore::versioned(schedule);
+        let cache = tempfile::tempdir().expect("create cache");
+        let engine = open(cache.path(), &store, &clock);
+        let family = engine
+            .create_column_family("doomed")
+            .expect("create family");
+        let kept = engine.get_column_family("default").expect("default family");
+        for (id, key) in [(family.id(), b"gone"), (kept.id(), b"kept")] {
+            let mut write = engine
+                .begin_tx(id, TransactionMode::ReadWrite)
+                .expect("begin write");
+            write.put(key.to_vec(), key.to_vec(), None).expect("put");
+            write.commit(WriteOptions::cloud_strict()).expect("commit");
+        }
+        let before = store.trace().len();
+        let dropped = engine.drop_column_family_discarding_unflushed(family.id());
+        let uploads: Vec<_> = store.trace()[before..]
+            .iter()
+            .filter(|(request, _)| {
+                request.operation == Operation::Put
+                    && ["HISTORY-", "MANIFEST-", "INTENTS-", "roots/"]
+                        .iter()
+                        .any(|kind| request.key.starts_with(&format!("outage/{kind}")))
+            })
+            .cloned()
+            .collect();
+        (store, cache, engine, family.id(), dropped, uploads)
+    };
+    let (_, _control_cache, mut control, _, dropped, uploads) = drop_one(Schedule::Eager);
+    dropped.expect("drop without a fault");
+    control.shutdown(SHUTDOWN).expect("shut down control");
+    assert!(uploads.iter().any(|(id, _)| id.key.contains("HISTORY-")));
+
+    for (request, _) in uploads {
+        for fate in [
+            Fate::FailBefore(Failure::Server),
+            Fate::FailAfter(Failure::Timeout),
+        ] {
+            // Act
+            let (store, _cache, mut engine, doomed, dropped, uploads) =
+                drop_one(Schedule::Scripted([(request.clone(), fate)].into()));
+
+            // Assert: nothing was selected, so the drop can be repeated.
+            assert!(uploads.iter().any(|(_, applied)| *applied == fate));
+            assert!(
+                !matches!(
+                    dropped,
+                    Err(MidgeError::OutcomeUnknown(_) | MidgeError::Fenced(_))
+                ),
+                "{request:?} {fate:?}: {dropped:?}"
+            );
+            if dropped.is_err() {
+                engine
+                    .drop_column_family_discarding_unflushed(doomed)
+                    .expect("repeat the drop");
+            }
+            flush_disjoint(&engine, &[b"later"]);
+            engine
+                .shutdown(SHUTDOWN)
+                .expect("shut down after the fault");
+            let empty = tempfile::tempdir().expect("create empty cache");
+            let mut reopened = open(empty.path(), &store, &clock);
+            assert!(reopened.get_column_family("doomed").is_none());
+            assert_keys(&reopened, &[b"kept", b"later"]);
+            reopened
+                .shutdown(SHUTDOWN)
+                .expect("shut down reopened engine");
+        }
+    }
 }

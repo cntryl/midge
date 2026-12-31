@@ -68,7 +68,6 @@ pub(super) struct FencingResources {
     heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
     lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
     guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
-    storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     ordered_scratch: Option<Arc<OrderedScratchOwners>>,
 }
 
@@ -77,7 +76,7 @@ impl FencingResources {
         if let Some(scratch) = self.ordered_scratch {
             scratch.drain(None)?;
         }
-        LeaseState::release_fencing_parts(self.heartbeat, self.lease, self.guard, self.storage)
+        LeaseState::release_fencing_parts(self.heartbeat, self.lease, self.guard)
     }
 }
 
@@ -91,12 +90,17 @@ pub(super) enum PendingFencingCleanup {
     },
 }
 
+enum LeaseOwner {
+    Facade,
+    CloudRuntime,
+}
+
 /// Owns the writer-fencing resources retained for the engine lifetime.
 pub(super) struct LeaseState {
+    owner: LeaseOwner,
     pub(super) lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
     pub(super) guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
     pub(super) heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
-    pub(super) storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     pub(super) ordered_scratch: Option<Arc<OrderedScratchOwners>>,
     pub(super) pending_cleanup: Option<PendingFencingCleanup>,
 }
@@ -106,15 +110,36 @@ impl LeaseState {
         lease: Arc<dyn cntryl_midge_durability::lease::PrimaryLease>,
         guard: cntryl_midge_durability::lease::LeaseGuard,
         heartbeat: cntryl_midge_durability::lease::LeaseHeartbeat,
-        storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     ) -> Self {
         Self {
+            owner: LeaseOwner::Facade,
             lease: Some(lease),
             guard: Some(guard),
             heartbeat: Some(Arc::new(Mutex::new(heartbeat))),
-            storage,
             ordered_scratch: Some(Arc::new(OrderedScratchOwners::default())),
             pending_cleanup: None,
+        }
+    }
+
+    pub(super) fn cloud_runtime(guard: cntryl_midge_durability::lease::LeaseGuard) -> Self {
+        Self {
+            owner: LeaseOwner::CloudRuntime,
+            lease: None,
+            guard: Some(guard),
+            heartbeat: None,
+            ordered_scratch: Some(Arc::new(OrderedScratchOwners::default())),
+            pending_cleanup: None,
+        }
+    }
+
+    pub(super) fn is_healthy(&self, runtime: &RuntimeHandle) -> bool {
+        match self.owner {
+            LeaseOwner::CloudRuntime => runtime.ensure_read_authority().is_ok(),
+            LeaseOwner::Facade => self.heartbeat.as_ref().is_some_and(|heartbeat| {
+                heartbeat
+                    .lock()
+                    .is_ok_and(|heartbeat| heartbeat.is_healthy())
+            }),
         }
     }
 
@@ -122,7 +147,6 @@ impl LeaseState {
         self.heartbeat.is_some()
             || self.lease.is_some()
             || self.guard.is_some()
-            || self.storage.is_some()
             || self.ordered_scratch.is_some()
     }
 
@@ -131,7 +155,6 @@ impl LeaseState {
             heartbeat: self.heartbeat.take(),
             lease: self.lease.take(),
             guard: self.guard.take(),
-            storage: self.storage.take(),
             ordered_scratch: self.ordered_scratch.take(),
         }
     }
@@ -145,7 +168,6 @@ impl LeaseState {
         self.heartbeat = resources.heartbeat;
         self.lease = resources.lease;
         self.guard = resources.guard;
-        self.storage = resources.storage;
         self.ordered_scratch = resources.ordered_scratch;
     }
 
@@ -153,23 +175,13 @@ impl LeaseState {
         lease_heartbeat: Option<Arc<Mutex<cntryl_midge_durability::lease::LeaseHeartbeat>>>,
         lease: Option<Arc<dyn cntryl_midge_durability::lease::PrimaryLease>>,
         lease_guard: Option<cntryl_midge_durability::lease::LeaseGuard>,
-        storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
     ) -> MidgeResult<()> {
         let cleanup_started = std::time::Instant::now();
         tracing::info!(
-            storage_owned = storage.is_some(),
             heartbeat_owned = lease_heartbeat.is_some(),
             lease_owned = lease.is_some(),
             "Engine fencing cleanup started"
         );
-        if let Some(storage) = storage {
-            trace_fencing_cleanup_phase("storage-prune-worker-join", || {
-                storage.shutdown_background_workers();
-            });
-            trace_fencing_cleanup_phase("wal-upload-worker-join", || {
-                storage.shutdown_wal_upload_worker();
-            });
-        }
         if let Some(heartbeat_mutex) = lease_heartbeat {
             trace_fencing_cleanup_phase("lease-heartbeat-stop", || {
                 let mut heartbeat = heartbeat_mutex
@@ -311,7 +323,6 @@ impl LeaseState {
             && resources.heartbeat.is_none()
             && resources.lease.is_none()
             && resources.guard.is_none()
-            && resources.storage.is_none()
             && resources.ordered_scratch.is_none()
         {
             return;
@@ -453,7 +464,6 @@ mod tests {
             lease,
             cntryl_midge_durability::lease::LeaseGuard::token(),
             heartbeat,
-            None,
         );
 
         // Act
@@ -464,7 +474,31 @@ mod tests {
         assert!(resources.heartbeat.is_some());
         assert!(resources.lease.is_some());
         assert!(resources.guard.is_some());
-        assert!(resources.storage.is_none());
+    }
+
+    #[test]
+    fn should_retain_the_cloud_cache_guard_when_the_cleanup_reaper_cannot_start() {
+        // Arrange
+        let (release, released) = crossbeam::channel::bounded(1);
+        let guard = cntryl_midge_durability::lease::LeaseGuard::new(move || {
+            release.send(()).unwrap();
+        });
+        let mut state = LeaseState::cloud_runtime(guard);
+
+        // Act
+        let result = state.schedule_cleanup_with_spawner(Ok(()), |_, _| {
+            Err(std::io::Error::other("injected spawn failure"))
+        });
+
+        // Assert
+        assert!(result.is_err());
+        assert!(released.is_empty());
+        assert!(state.lease.is_none());
+        assert!(state.heartbeat.is_none());
+        assert!(state.ordered_scratch.is_some());
+        state.release_owned_synchronously().unwrap();
+        assert_eq!(released.try_recv(), Ok(()));
+        assert!(!state.has_resources());
     }
 
     #[test]
@@ -476,7 +510,6 @@ mod tests {
             lease,
             cntryl_midge_durability::lease::LeaseGuard::token(),
             heartbeat,
-            None,
         );
 
         // Act

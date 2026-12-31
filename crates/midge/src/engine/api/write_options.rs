@@ -23,7 +23,7 @@ pub enum DurabilityPolicy {
     /// Best-effort persistence - fastest but no durability on crash before flush
     /// Only use for bulk loads or testing
     BestEffort,
-    /// Local visibility plus asynchronous cloud durability.
+    /// Local visibility and cache fsync with asynchronous cloud publication.
     CloudAsync,
     /// Force immediate WAL seal + rotate + upload, then block until cloud upload
     /// completes.
@@ -81,9 +81,9 @@ impl WriteOptions {
 
     /// Create `WriteOptions` with `CloudAsync` policy.
     ///
-    /// This is the normal cloud-backed durability mode: the commit becomes
-    /// visible once the local WAL/memtable barrier completes, and cloud upload
-    /// continues in the background.
+    /// Commits with writes wait for local WAL fsync, its exact recovery
+    /// boundary and visibility. Cloud publication continues in the background.
+    /// Losing the cache before publication can still lose the write.
     #[must_use]
     pub fn cloud_async() -> Self {
         Self {
@@ -95,7 +95,7 @@ impl WriteOptions {
     ///
     /// Forces immediate WAL seal + rotate + cloud upload, then blocks until
     /// upload completes. Use ONLY when cloud durability is explicitly required.
-    /// Regular `CloudAsync` mode uses background uploads and never blocks commits.
+    /// `CloudAsync` waits for the local cache and uploads in the background.
     #[must_use]
     pub fn cloud_strict() -> Self {
         Self {
@@ -136,19 +136,21 @@ impl WriteOptions {
     /// Convert API-level durability policy to WAL-level durability policy.
     ///
     /// Maps the user-facing API durability choices to runtime WAL durability policies:
-    /// - Sync → Strict (fsync after every write)
+    /// - Sync and `CloudAsync` → Strict (one local fsync per group)
     /// - Buffered → Batched (periodic fsync)
     /// - `BestEffort` → `BestEffort` (skip WAL entirely)
-    /// - `CloudAsync` / `CloudStrict` → `CloudAsync` (commit finalization decides
-    ///   whether to wait for cloud acknowledgment)
+    /// - `CloudStrict` → `CloudAsync` (commit finalization waits for publication
+    ///   of the sealed segment, which performs its own fsync)
     pub(crate) fn to_wal_durability_policy(self) -> cntryl_midge_durability::wal::DurabilityPolicy {
         match self.policy {
-            DurabilityPolicy::Sync => cntryl_midge_durability::wal::DurabilityPolicy::Strict,
+            DurabilityPolicy::Sync | DurabilityPolicy::CloudAsync => {
+                cntryl_midge_durability::wal::DurabilityPolicy::Strict
+            }
             DurabilityPolicy::Buffered => cntryl_midge_durability::wal::DurabilityPolicy::Batched,
             DurabilityPolicy::BestEffort => {
                 cntryl_midge_durability::wal::DurabilityPolicy::BestEffort
             }
-            DurabilityPolicy::CloudAsync | DurabilityPolicy::CloudStrict => {
+            DurabilityPolicy::CloudStrict => {
                 cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
             }
         }
@@ -161,9 +163,8 @@ pub(crate) fn effective_wal_durability_policy(
 ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::wal::DurabilityPolicy> {
     if cloud_mode {
         return match opts.policy() {
-            DurabilityPolicy::BestEffort => Ok(cntryl_midge_durability::wal::DurabilityPolicy::BestEffort),
-            DurabilityPolicy::CloudAsync | DurabilityPolicy::CloudStrict => {
-                Ok(cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync)
+            DurabilityPolicy::BestEffort | DurabilityPolicy::CloudAsync | DurabilityPolicy::CloudStrict => {
+                Ok(opts.to_wal_durability_policy())
             }
             DurabilityPolicy::Sync | DurabilityPolicy::Buffered => Err(
                 cntryl_midge_core::common::MidgeError::InvalidArgument(

@@ -4,18 +4,12 @@
 //! at a specific sequence number, allowing safe parallel reads.
 
 use crate::runtime::range_cover::RangeCoverSweep;
-use crate::runtime::read_resources::ReadResources;
 use crate::runtime::sst_read_view::{LevelRangeCandidates, RangeCandidates, SstReadView};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
-#[cfg(test)]
-use cntryl_midge_core::types::EntryType;
 use cntryl_midge_core::types::{KeyState, RangeTombstone};
 use cntryl_midge_durability::metadata::FileMeta;
 use cntryl_midge_table::memtable::SkipListMemtable;
-use cntryl_midge_table::sst::fs::reader_io::SstStateScan;
-use cntryl_midge_table::sst::fs::SstFileIo;
-use cntryl_midge_table::sst::traits::SstStateReader;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,6 +25,18 @@ pub struct ReadSnapshot {
     pub read_time_millis: u64,
 }
 
+/// Inputs for one recovered cloud family. The selection owns the provider,
+/// while the runtime owns the shared read, index and replay memory pools.
+pub(crate) struct CloudSnapshot<'a> {
+    pub fs: Arc<dyn Fs>,
+    pub selected: &'a cntryl_midge_durability::selection::remote::CloudSelection,
+    pub recovered: &'a cntryl_midge_durability::selection::RecoveredWal,
+    pub family: u32,
+    pub read_time_millis: u64,
+    pub deadline: &'a cntryl_midge_core::common::OperationDeadline,
+    pub memory: &'a crate::runtime::memory::EngineMemory,
+}
+
 /// Shared immutable sources. Capturing a new TTL read time only clones an Arc.
 #[doc(hidden)]
 pub struct ReadSnapshotSources {
@@ -43,13 +49,8 @@ pub struct ReadSnapshotSources {
     pub immutable_memtables: Vec<Arc<SkipListMemtable>>,
     /// Immutable indexed SST catalog for this column family.
     pub(crate) sst_view: Arc<SstReadView>,
-    /// SST filesystem handle (rooted at `db_path`)
-    pub sst_fs: Arc<dyn Fs>,
-    /// SST path prefix relative to the fs root (typically "sst")
-    pub sst_path_prefix: std::path::PathBuf,
     /// In-memory mode flag (skip SST reads when true)
     pub memory_mode: bool,
-    read_resources: Option<Arc<ReadResources>>,
     diagnostics: Arc<crate::diagnostics::RuntimeDiagnostics>,
 }
 
@@ -64,9 +65,15 @@ impl std::ops::Deref for ReadSnapshot {
 mod merge;
 pub(crate) mod point_read;
 mod scan;
+mod selected;
+#[cfg(test)]
+mod selected_tests;
 mod snapshot;
+#[cfg(test)]
+pub(crate) mod table_fixture;
 
 pub(crate) use scan::SnapshotScan;
+pub(crate) use selected::{PreparedCloudView, SelectedTables};
 
 impl std::fmt::Debug for ReadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,11 +82,8 @@ impl std::fmt::Debug for ReadSnapshot {
             .field("memtable", &"<memtable>")
             .field("immutable_memtables_len", &self.immutable_memtables.len())
             .field("sst_files_len", &self.sst_view.file_count())
-            .field("sst_fs", &"<dyn Fs>")
-            .field("sst_path_prefix", &self.sst_path_prefix)
             .field("memory_mode", &self.memory_mode)
             .field("read_time_millis", &self.read_time_millis)
-            .field("read_resources", &self.read_resources.is_some())
             .finish_non_exhaustive()
     }
 }

@@ -25,8 +25,8 @@ thread_local! {
 /// of rebuilding a snapshot (manifest clone, read view, uncached SST opens).
 pub(super) struct ValidationSnapshots<'a> {
     state: &'a RuntimeState,
-    /// The event loop's reader and block caches, when running under it.
-    resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+    /// Where the event loop reports reads, when running under it.
+    diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     overlay: Option<&'a super::StagedWriteOverlay>,
     proof: Option<&'a super::CommitValidationProof>,
     by_cf: std::collections::HashMap<
@@ -38,11 +38,11 @@ pub(super) struct ValidationSnapshots<'a> {
 impl<'a> ValidationSnapshots<'a> {
     pub(super) fn new(
         state: &'a RuntimeState,
-        resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     ) -> Self {
         Self {
             state,
-            resources,
+            diagnostics,
             overlay: None,
             proof: None,
             by_cf: std::collections::HashMap::new(),
@@ -51,24 +51,24 @@ impl<'a> ValidationSnapshots<'a> {
 
     pub(super) fn with_overlay(
         state: &'a RuntimeState,
-        resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
         overlay: &'a super::StagedWriteOverlay,
     ) -> Self {
         Self {
             overlay: Some(overlay),
-            ..Self::new(state, resources)
+            ..Self::new(state, diagnostics)
         }
     }
 
     pub(super) fn with_proof(
         state: &'a RuntimeState,
-        resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
         overlay: &'a super::StagedWriteOverlay,
         proof: Option<&'a super::CommitValidationProof>,
     ) -> Self {
         Self {
             proof,
-            ..Self::with_overlay(state, resources, overlay)
+            ..Self::with_overlay(state, diagnostics, overlay)
         }
     }
 
@@ -77,10 +77,10 @@ impl<'a> ValidationSnapshots<'a> {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> Option<&crate::runtime::ReadSnapshot> {
         let state = self.state;
-        let resources = self.resources.as_ref();
+        let diagnostics = self.diagnostics.as_ref();
         self.by_cf
             .entry(cf_id)
-            .or_insert_with(|| WalActor::latest_sequence_snapshot(state, cf_id, resources))
+            .or_insert_with(|| WalActor::latest_sequence_snapshot(state, cf_id, diagnostics))
             .as_ref()
     }
 }
@@ -381,26 +381,19 @@ impl WalActor {
     fn latest_sequence_snapshot(
         state: &RuntimeState,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        resources: Option<&Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<&Arc<crate::diagnostics::RuntimeDiagnostics>>,
     ) -> Option<crate::runtime::ReadSnapshot> {
         let cf_state = state.column_families.get(&cf_id)?;
         let sst_view = state.manifest.read_view_for(cf_id);
 
-        let sst_path_prefix = std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR);
-
-        // Read through the event loop's reader and block caches when given,
-        // so validating many ops opens each SST once (#492). Without them
-        // (tests only) the snapshot opens readers directly.
         let snapshot = crate::runtime::ReadSnapshot::new_with_view_resources(
             cf_id,
             cf_state.memtable.clone(),
             cf_state.immutable_memtables.clone(),
             sst_view,
-            Arc::clone(state.recovery_sst_fs.as_ref().unwrap_or(&state.fs)),
-            sst_path_prefix,
             state.is_memory_mode(),
             state.observed_time_millis(),
-            resources.cloned(),
+            diagnostics.cloned(),
         );
         #[cfg(test)]
         ASSERTION_SNAPSHOT_BUILD_COUNT.with(|count| count.set(count.get().saturating_add(1)));

@@ -16,6 +16,7 @@ fn usize_to_u64(value: usize) -> u64 {
 pub struct MockCloudBackend {
     storage: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     gens: Arc<Mutex<HashMap<String, u64>>>,
+    next_generation: std::sync::atomic::AtomicU64,
     /// Serializes conditional mutation checks with their corresponding write
     /// or delete. Separate storage and generation maps otherwise permit a
     /// stale request to pass a read-then-write race.
@@ -32,6 +33,7 @@ impl MockCloudBackend {
         Self {
             storage: Arc::new(Mutex::new(HashMap::new())),
             gens: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             mutation_lock: Arc::new(Mutex::new(())),
             uploads: Arc::new(Mutex::new(Vec::new())),
             downloads: Arc::new(Mutex::new(Vec::new())),
@@ -109,7 +111,7 @@ impl crate::cloud::CloudReadCapability for MockCloudBackend {
             let actual = StorageObjectMetadata {
                 size: data.len() as u64,
                 etag: format!("mock-gen-{generation}"),
-                generation: None,
+                generation: Some(crate::ObjectGeneration::S3(generation.to_string())),
             };
             if !actual.same_version(&expected) {
                 return Err(CloudError::PreconditionFailed(
@@ -159,7 +161,7 @@ impl crate::cloud::CloudReadCapability for MockCloudBackend {
                 ObjectMetadata {
                     size: data.len() as u64,
                     etag: format!("mock-gen-{generation}"),
-                    generation: None,
+                    generation: Some(crate::ObjectGeneration::S3(generation.to_string())),
                 },
             )),
             _ => CloudOutcome::Err(CloudError::NotFound(key.to_string())),
@@ -202,6 +204,26 @@ impl crate::cloud::CloudWriteCapability for MockCloudBackend {
         headers: Vec<(String, String)>,
         callback: CloudCallback,
     ) {
+        let result = self.put_with_metadata(key, data, &headers).map(drop);
+        let _ = callback.send(CloudEvent::Put {
+            key: key.into(),
+            result,
+        });
+    }
+}
+
+impl MockCloudBackend {
+    /// Apply one conditional PUT and return the identity assigned by that write.
+    /// Receipt-capable fixtures use it without a separate HEAD or GET.
+    ///
+    /// # Errors
+    /// Rejects a stale or conflicting precondition without changing the object.
+    pub fn put_with_metadata(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        headers: &[(String, String)],
+    ) -> CloudOutcome<ObjectMetadata> {
         let key = key.to_string();
         let _mutation = self.mutation_lock.lock();
         // Honor `If-None-Match: *` (conditional create).
@@ -209,15 +231,7 @@ impl crate::cloud::CloudWriteCapability for MockCloudBackend {
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && v == "*");
         if if_none_match && self.storage.lock().contains_key(&key) {
-            // Simulate conditional failure (precondition failed)
-            let event = CloudEvent::Put {
-                key,
-                result: CloudOutcome::Err(CloudError::PreconditionFailed(
-                    "precondition failed".to_string(),
-                )),
-            };
-            let _ = callback.send(event);
-            return;
+            return Err(CloudError::PreconditionFailed("precondition failed".into()));
         }
 
         // Honor `If-Match: <etag>` (conditional update).
@@ -226,31 +240,9 @@ impl crate::cloud::CloudWriteCapability for MockCloudBackend {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("if-match"))
         {
-            let exists = self.storage.lock().contains_key(&key);
-            if !exists {
-                let event = CloudEvent::Put {
-                    key,
-                    result: CloudOutcome::Err(CloudError::PreconditionFailed(
-                        "precondition failed".to_string(),
-                    )),
-                };
-                let _ = callback.send(event);
-                return;
-            }
-
-            // compare expected value to stored generation-based etag
-            let gens_lock = self.gens.lock();
-            let current_gen = gens_lock.get(&key).copied().unwrap_or(0);
-            let current_etag = format!("mock-gen-{current_gen}");
-            if expected != &current_etag {
-                let event = CloudEvent::Put {
-                    key,
-                    result: CloudOutcome::Err(CloudError::PreconditionFailed(
-                        "precondition failed".to_string(),
-                    )),
-                };
-                let _ = callback.send(event);
-                return;
+            let current = self.gens.lock().get(&key).copied();
+            if current.is_none_or(|generation| format!("mock-gen-{generation}") != *expected) {
+                return Err(CloudError::PreconditionFailed("precondition failed".into()));
             }
         }
 
@@ -260,31 +252,24 @@ impl crate::cloud::CloudWriteCapability for MockCloudBackend {
         {
             let current = self.gens.lock().get(&key).copied();
             if current.is_none_or(|generation| generation.to_string() != *expected) {
-                let _ = callback.send(CloudEvent::Put {
-                    key,
-                    result: CloudOutcome::Err(CloudError::PreconditionFailed(
-                        "precondition failed".to_string(),
-                    )),
-                });
-                return;
+                return Err(CloudError::PreconditionFailed("precondition failed".into()));
             }
         }
 
-        // Perform put: store data and bump generation (etag)
-        {
-            let mut store = self.storage.lock();
-            store.insert(key.clone(), data.clone());
-        }
-        let mut gens = self.gens.lock();
-        let new_gen = gens.get(&key).copied().unwrap_or(0).saturating_add(1);
-        gens.insert(key.clone(), new_gen);
-
-        self.uploads.lock().push((key.clone(), data.len() as u64));
-        let event = CloudEvent::Put {
-            key,
-            result: CloudOutcome::Ok(()),
-        };
-        let _ = callback.send(event);
+        // Version IDs are distinct from If-Match ETags. Keep versions unique
+        // across deletion so a stale pin can never read a recreated object.
+        let new_gen = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let size = data.len() as u64;
+        self.storage.lock().insert(key.clone(), data);
+        self.gens.lock().insert(key.clone(), new_gen);
+        self.uploads.lock().push((key, size));
+        Ok(ObjectMetadata {
+            size,
+            etag: format!("mock-gen-{new_gen}"),
+            generation: Some(crate::ObjectGeneration::S3(new_gen.to_string())),
+        })
     }
 }
 
@@ -420,7 +405,7 @@ impl crate::cloud::CloudHeadCapability for MockCloudBackend {
                 ObjectMetadata {
                     size: data.len() as u64,
                     etag: format!("mock-gen-{gen}"),
-                    generation: None,
+                    generation: Some(crate::ObjectGeneration::S3(gen.to_string())),
                 }
             })
             .ok_or(MidgeError::NotFound);
@@ -438,6 +423,39 @@ impl CloudBackend for MockCloudBackend {}
 mod tests {
     use super::*;
     use crate::cloud::{CloudHeadCapability, CloudWriteCapability};
+
+    #[test]
+    fn should_reject_a_pinned_read_when_a_mock_table_is_recreated_at_the_same_size() {
+        use crate::cloud::{BlockingCloud, CloudDeleteCapability};
+        use cntryl_midge_core::common::OperationDeadline;
+
+        // Arrange
+        let backend = Arc::new(MockCloudBackend::new());
+        let cloud = CloudStorage::new(backend.clone(), String::new());
+        let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(10));
+        let io = BlockingCloud::new(&cloud, &deadline);
+        io.put_with_headers("table", vec![1], vec![]).unwrap();
+        let original = io.range_identity("table").unwrap().unwrap();
+
+        // Act
+        let (tx, rx) = std::sync::mpsc::channel();
+        backend.submit_delete("table", vec![], tx);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            CloudEvent::Delete {
+                result: CloudOutcome::Ok(()),
+                ..
+            }
+        ));
+        io.put_with_headers("table", vec![2], vec![]).unwrap();
+        let replacement = io.range_identity("table").unwrap().unwrap();
+        let stale = io.get_identity_range("table", original.clone());
+
+        // Assert
+        assert!(stale.is_err());
+        assert!(original.generation.is_some());
+        assert_ne!(original.generation, replacement.generation);
+    }
 
     #[test]
     fn should_name_new_data_by_its_new_version_when_head_meets_a_running_put() {

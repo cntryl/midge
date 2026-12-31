@@ -27,6 +27,31 @@ pub struct RawSstVersion {
 pub type RawSstVersionCursor =
     Box<dyn Iterator<Item = MidgeResult<RawSstVersion>> + Send + 'static>;
 
+/// A fallible stream ordered by ascending start key. Equal starts may span
+/// pages and are grouped by the executor before it orders their events.
+pub type RawRangeCursor = Box<dyn Iterator<Item = MidgeResult<RangeTombstone>> + Send + 'static>;
+
+/// Both streams belong to the same pinned table. Keep the version stream
+/// alive until the range stream is finished so preloaded metadata remains
+/// charged for readers that transfer their range vector to the executor.
+pub struct CompactionCursors {
+    pub ranges: RawRangeCursor,
+    pub versions: RawSstVersionCursor,
+}
+
+struct MaterializedRangeCursor {
+    ranges: std::vec::IntoIter<RangeTombstone>,
+    _reservation: cntryl_midge_core::common::resource_budget::ResourceReservation,
+}
+
+impl Iterator for MaterializedRangeCursor {
+    type Item = MidgeResult<RangeTombstone>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.ranges.next().map(Ok)
+    }
+}
+
 #[cfg(any(test, feature = "internal-testing"))]
 struct MaterializedRawVersionCursor {
     versions: std::vec::IntoIter<RawSstVersion>,
@@ -294,12 +319,24 @@ impl<T> SstReaderExt for T where T: SstStateReader {}
 
 /// Object-safe SST writer for polymorphic use
 pub trait DynSstWriter: Send {
+    /// A writer with an immutable output identity owns its filename from creation.
+    fn output_name(&self) -> Option<String> {
+        None
+    }
+
     /// Retained/encoded size used for soft compaction rollover.
     fn estimated_size_bytes(&self) -> usize;
 
     /// Bytes of index and filter that a reader of this file will load, so far.
     /// A writer that does not know leaves its output to the size target alone.
     fn reader_metadata_bytes(&self) -> usize {
+        0
+    }
+
+    /// Additional memory needed to finish a partition with this many ranges
+    /// and this many bytes of start and end keys. Used for early rollover
+    /// when the writer buffers range metadata until finalization.
+    fn range_workspace_bytes(&self, _count: usize, _key_bytes: usize) -> usize {
         0
     }
 
@@ -401,11 +438,23 @@ pub trait DynSstWriter: Send {
     fn finish_bytes(self: Box<Self>) -> MidgeResult<Vec<u8>>;
 }
 
+/// Logical contents of one finished SST.
+/// Stable summary of the physical contents of a single SST file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstFileSummary {
+    pub earliest_expiration_millis: Option<u64>,
+    pub size_bytes: u64,
+    pub smallest_key: Vec<u8>,
+    pub largest_key: Vec<u8>,
+    pub smallest_seq: u64,
+    pub largest_seq: u64,
+}
+
 /// Identity and logical bounds of a successfully finalized encoded SST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizedSst {
     /// Empty SSTs have no logical key or sequence bounds.
-    pub summary: Option<crate::sst::fs::SstFileSummary>,
+    pub summary: Option<SstFileSummary>,
     pub size_bytes: u64,
     pub content_crc32c: u32,
     pub point_count: u64,
@@ -414,11 +463,6 @@ pub struct FinalizedSst {
 
 /// Factory trait for creating SST writers and readers
 pub trait SstFactory: Send + Sync {
-    /// Independent scratch ownership for one background worker, retaining the
-    /// same filesystem, compression and shared I/O admission configuration.
-    fn fork_for_worker(&self) -> Option<std::sync::Arc<dyn SstFactory>> {
-        None
-    }
     /// The most file metadata one compaction output should give its readers.
     /// `None` leaves the output to the size target alone.
     fn reader_metadata_limit(&self) -> Option<usize> {
@@ -460,6 +504,32 @@ pub trait SstFactory: Send + Sync {
         path: &Path,
         budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> MidgeResult<Box<dyn SstReaderExt>>;
+
+    /// Open the two physical streams from the same table. Readers that store
+    /// ranges in pages can implement this directly without loading a vector.
+    ///
+    /// # Errors
+    /// Returns the reader or cursor error if the input cannot be opened.
+    fn open_compaction_cursors(
+        &self,
+        path: &Path,
+        budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
+    ) -> MidgeResult<CompactionCursors> {
+        let mut reader = self.open_for_compaction(path, budget.clone())?;
+        let reservation = budget.reserve(
+            reader.range_tombstone_memory_usage(),
+            "materialized compaction ranges",
+        )?;
+        let mut ranges = reader.take_range_tombstones();
+        ranges.sort_unstable_by(|left, right| left.start.cmp(&right.start));
+        Ok(CompactionCursors {
+            ranges: Box::new(MaterializedRangeCursor {
+                ranges: ranges.into_iter(),
+                _reservation: reservation,
+            }),
+            versions: reader.raw_version_cursor_with_budget(None, None, Some(budget))?,
+        })
+    }
 
     /// Open an existing SST file for reading
     ///

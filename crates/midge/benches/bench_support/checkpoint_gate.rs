@@ -1,6 +1,6 @@
 //! Preregistered checkpoint measurement gates with native trust diagnostics retained.
 
-use cntryl_midge::__internal::checkpoint::{Medium, Origin, Snapshot};
+use super::checkpoint_accounting::{AccountingVersion, Medium, Origin, Snapshot};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -14,7 +14,14 @@ pub struct Verdict {
     pub checkpoint_p95_upper_ns: Option<u64>,
 }
 
-pub fn evaluate(delta: &Snapshot, expected_flushes: u64, completed_compactions: u64) -> Verdict {
+pub fn completed_rewrites(delta: &Snapshot) -> u64 {
+    delta
+        .bucket(Origin::CompactionBeforeGc, Medium::Persistent)
+        .counters
+        .compaction_committed_count
+}
+
+pub fn evaluate(delta: &Snapshot, expected_flushes: u64) -> Verdict {
     let mut invalid = Vec::new();
     let bucket = delta.bucket(Origin::OrdinaryLocalFlush, Medium::Persistent);
     let counters = &bucket.counters;
@@ -28,8 +35,8 @@ pub fn evaluate(delta: &Snapshot, expected_flushes: u64, completed_compactions: 
     if counters.flush_committed_sst_bytes == 0 || counters.flush_full_publication_elapsed_ns == 0 {
         invalid.push("zero denominator".into());
     }
-    if completed_compactions == 0 {
-        invalid.push("no genuine compaction completed in measured ingestion".into());
+    if completed_rewrites(delta) == 0 {
+        invalid.push("no rewrite compaction completed in measured ingestion".into());
     }
     if delta.buckets.iter().any(|bucket| {
         bucket.origin == Origin::Unclassified
@@ -70,15 +77,29 @@ fn check_persistent_operations(delta: &Snapshot, invalid: &mut Vec<String>) {
         if counters.operation_failures > 0 || counters.abandoned_operations > 0 {
             invalid.push(reason("metadata persistence failed or was abandoned"));
         }
-        if counters.checkpoint_attempts != counters.checkpoint_complete_count {
+        if counters.snapshot_durable_count != counters.checkpoint_attempts {
             invalid.push(reason(
-                "checkpoint did not finish through journal truncation",
+                "checkpoint staging did not make every snapshot durable",
             ));
         }
-        if counters.snapshot_durable_count != counters.checkpoint_complete_count {
-            invalid.push(reason(
-                "snapshot durability differs from checkpoint completion",
-            ));
+        match delta.accounting_version {
+            AccountingVersion::JournalTruncationV1 => {
+                if counters.checkpoint_attempts != counters.checkpoint_complete_count {
+                    invalid.push(reason(
+                        "checkpoint did not finish through journal truncation",
+                    ));
+                }
+            }
+            AccountingVersion::SelectedRootV1 if bucket.origin == Origin::OrdinaryLocalFlush => {
+                let flushes = counters.flush_committed_count;
+                if counters.checkpoint_complete_count != flushes {
+                    invalid.push(reason("ordinary flush is missing its installed checkpoint"));
+                }
+                if u128::from(counters.snapshot_durable_count) != 2 * u128::from(flushes) {
+                    invalid.push(reason("ordinary flush requires two durable stages"));
+                }
+            }
+            AccountingVersion::SelectedRootV1 => {}
         }
         let histogram_count: u128 = bucket
             .checkpoint_latency

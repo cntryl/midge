@@ -193,8 +193,8 @@ The workload listener lives in
 `crates/midge/benches/bench_support/stress_scenarios/recovery_progress.rs`.
 For PROG-1, the [recovery progress tests](../../crates/midge/src/runtime/recovery_progress_tests.rs)
 check completed WAL replay, inventory and journal work, plus held first requests.
-The [cloud recovery tests](../../crates/midge/src/runtime/cloud_startup/cloud_recovery/tests.rs)
-cover a failed inventory probe during salvage. For PROG-2,
+The [v0.11.10 cloud recovery regression](https://github.com/cntryl/midge/blob/v0.11.10/crates/midge/src/runtime/cloud_startup/cloud_recovery/tests.rs#L340)
+covered a failed inventory probe during writable salvage. For PROG-2,
 `should_credit_only_current_caller_recovery_work` runs six real recoveries
 across thread, phase, generation, and scope changes.
 The [testing guide](testing.md#recovery-progress-and-watchdog-checks) gives

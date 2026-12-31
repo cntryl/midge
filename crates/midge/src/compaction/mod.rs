@@ -9,9 +9,11 @@ mod fragment_tests;
 #[cfg(test)]
 mod grandparent_tests;
 #[cfg(test)]
-mod reader_metadata_tests;
-#[cfg(test)]
 mod ttl_gc_tests;
+#[cfg(test)]
+pub(crate) mod v12_test_factory;
+#[cfg(test)]
+mod v12_tests;
 
 pub(crate) use config::{
     OpenCompactionConfig, DEFAULT_COMPACTION_MEMORY_LIMIT, DEFAULT_TARGET_SST_SIZE,
@@ -363,7 +365,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let source_name = "source.sst";
         let covered_name = "covered.sst";
         let incomplete_name = "incomplete-disjoint.sst";
@@ -470,8 +472,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096)
-            .with_compaction_scratch_directory(dir.path().join(".flush-staging"));
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut plan = CompactionPlan::new(0, 1, 1).with_output_seq(400);
         plan.compaction_memory_limit = 8 * 1024 * 1024;
         plan.snapshot_horizon = Some(2);
@@ -537,7 +538,8 @@ mod tests {
         let local: std::sync::Arc<dyn cntryl_midge_core::io::Fs> = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(&local_dir).map_err(FsError::into_midge)?,
         );
-        let input_factory = cntryl_midge_table::sst::FsSstFactoryIo::new(local.clone(), 4096);
+        let input_factory =
+            crate::compaction::v12_test_factory::V12Factory::new(local.clone(), 4096);
         let cloud = std::sync::Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
             &remote_dir,
         )?);
@@ -546,8 +548,7 @@ mod tests {
             cloud,
             std::time::Duration::from_secs(5),
         ));
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(remote_reads, 4096)
-            .with_compaction_scratch_directory(local_dir.join(".flush-staging"));
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(remote_reads, 4096);
         let mut plan = CompactionPlan::new(0, 1, 1).with_output_seq(402);
         plan.compaction_memory_limit = 8 * 1024 * 1024;
         for index in 0..5_u64 {
@@ -608,8 +609,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096)
-            .with_compaction_scratch_directory(dir.path().join(".flush-staging"));
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut plan = CompactionPlan::new(0, 1, 1).with_output_seq(401);
         plan.compaction_memory_limit = 8 * 1024 * 1024;
         for index in 0..=64_u64 {
@@ -650,58 +650,6 @@ mod tests {
     }
 
     #[test]
-    fn should_compact_legacy_oversized_uncompressed_entry_without_losing_readability(
-    ) -> MidgeResult<()> {
-        use cntryl_midge_core::codec::{
-            CompressionAlgo, CompressionPolicy, MAX_DECOMPRESSED_BLOCK_SIZE,
-        };
-
-        // Arrange: reproduce the pre-admission writer's on-disk bytes directly.
-        let dir = tempdir()?;
-        let fs = std::sync::Arc::new(
-            cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
-        );
-        let value = vec![b'v'; MAX_DECOMPRESSED_BLOCK_SIZE];
-        cntryl_midge_table::sst::fs::factory_io::write_legacy_oversized_uncompressed_sst(
-            std::sync::Arc::clone(&fs) as std::sync::Arc<dyn cntryl_midge_core::io::Fs>,
-            &dir.path().join("legacy.sst"),
-            b"legacy",
-            value.clone(),
-            7,
-        )?;
-
-        for algo in [
-            CompressionAlgo::None,
-            CompressionAlgo::Lz4,
-            CompressionAlgo::Zstd3,
-        ] {
-            let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs.clone(), 4096)
-                .with_compression_policy(CompressionPolicy::Fixed(algo));
-            assert!(
-                matches!(factory.open(Path::new("legacy.sst"))?.get_state(b"legacy")?,
-                cntryl_midge_core::types::KeyState::Value(actual, _, _, _) if actual.as_ref() == value.as_slice())
-            );
-            let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(42);
-            plan.compaction_memory_limit = 1024 * 1024 * 1024;
-            plan.add_test_source("legacy.sst".to_string());
-
-            // Act
-            let outputs = execute_compaction(&plan, &factory, dir.path(), None)?;
-
-            // Assert
-            let reader = factory.open(Path::new(&outputs[0]))?;
-            assert!(matches!(reader.get_state(b"legacy")?,
-                cntryl_midge_core::types::KeyState::Value(actual, _, _, _) if actual.as_ref() == value.as_slice()));
-            assert!(matches!(
-                reader.get_state(b"legacy")?,
-                cntryl_midge_core::types::KeyState::Value(_, 7, Some(u64::MAX), _)
-            ));
-            assert!(dir.path().join("legacy.sst").exists());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn should_roll_range_only_output_before_pending_metadata_exceeds_local_staging(
     ) -> MidgeResult<()> {
         // Arrange
@@ -709,7 +657,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut writer = factory.create()?;
         for index in 0..128_u8 {
             let mut start = vec![b'a'; 64];
@@ -762,7 +710,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut writer = factory.create()?;
         for index in 0..512_u32 {
             let mut start = index.to_be_bytes().to_vec();
@@ -816,7 +764,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096)
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096)
             .with_compression_policy(cntryl_midge_core::codec::CompressionPolicy::Fixed(
                 cntryl_midge_core::codec::CompressionAlgo::None,
             ));
@@ -880,7 +828,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut writer = factory.create()?;
         writer.add_with_meta(
             b"large",
@@ -920,7 +868,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096)
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096)
             .with_compression_policy(cntryl_midge_core::codec::CompressionPolicy::Fixed(
                 cntryl_midge_core::codec::CompressionAlgo::None,
             ));
@@ -1138,7 +1086,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let plan = CompactionPlan::new(0, 0, 1).with_output_seq(40);
         let output_path =
             temp_dir
@@ -1157,31 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_nonempty_plan_when_selected_sst_contains_no_entries() -> MidgeResult<()> {
-        // Arrange
-        let temp_dir = tempdir()?;
-        let fs = std::sync::Arc::new(
-            cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
-        );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
-        let input = factory.create()?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("empty-input.sst"),
-        )?;
-        let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(40);
-        plan.add_test_source("empty-input.sst".to_string());
-
-        // Act
-        let result = execute_compaction(&plan, &factory, temp_dir.path(), None);
-
-        // Assert
-        assert!(matches!(result, Err(MidgeError::Internal(_))));
-        assert!(temp_dir.path().join("empty-input.sst").is_file());
-        Ok(())
-    }
-
-    #[test]
     fn should_reject_plan_when_replacement_set_differs_from_merge_inputs() -> MidgeResult<()> {
         // Arrange: the omitted SST must never be removed from a manifest edit
         // without contributing its contents to the replacement output.
@@ -1189,7 +1112,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         for (name, key) in [
             ("source.sst", &b"source"[..]),
             ("omitted.sst", &b"omitted"[..]),
@@ -1223,14 +1146,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let expiration = u64::MAX - 1;
         let mut input_writer = factory.create()?;
         input_writer.add_with_meta(b"live", Some(b"value"), 7, EntryType::Put, Some(expiration))?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input_writer.finish_to_path(&temp_dir.path().join("input.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(41);
         plan.add_test_source("input.sst".to_string());
 
@@ -1257,7 +1177,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let expiration = 100;
         let mut writer = factory.create()?;
         writer.add_with_meta(
@@ -1267,10 +1187,7 @@ mod tests {
             EntryType::Put,
             Some(expiration),
         )?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            writer,
-            &temp_dir.path().join("expired.sst"),
-        )?;
+        writer.finish_to_path(&temp_dir.path().join("expired.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(49);
         plan.add_test_source("expired.sst".to_string());
 
@@ -1303,19 +1220,13 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut older = factory.create()?;
         older.add_with_meta(b"same", Some(b"old"), 3, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            older,
-            &temp_dir.path().join("older.sst"),
-        )?;
+        older.finish_to_path(&temp_dir.path().join("older.sst"))?;
         let mut newer = factory.create()?;
         newer.add_with_meta(b"same", None, 4, EntryType::Delete, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            newer,
-            &temp_dir.path().join("newer.sst"),
-        )?;
+        newer.finish_to_path(&temp_dir.path().join("newer.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(50);
         plan.add_test_source("older.sst");
         plan.add_test_source("newer.sst");
@@ -1342,14 +1253,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         for name in ["first.sst", "second.sst"] {
             let mut writer = factory.create()?;
             writer.add_with_meta(b"same", Some(b"value"), 7, EntryType::Put, Some(900))?;
-            cntryl_midge_table::sst::fs::finish_writer_to_path(
-                writer,
-                &temp_dir.path().join(name),
-            )?;
+            writer.finish_to_path(&temp_dir.path().join(name))?;
         }
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(51);
         plan.add_test_source("first.sst");
@@ -1377,15 +1285,12 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
 
         let mut input_writer = factory.create()?;
         input_writer.add_with_meta(b"alpha", None, 11, EntryType::Delete, None)?;
         input_writer.add_range_tombstone(b"cat", b"cow", 7)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input_writer.finish_to_path(&temp_dir.path().join("input.sst"))?;
 
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(42);
         plan.add_test_source("input.sst".to_string());
@@ -1422,15 +1327,12 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
 
         let mut input_writer = factory.create()?;
-        input_writer.add_with_meta(b"alpha", Some(b"older"), 5, EntryType::Put, None)?;
         input_writer.add_with_meta(b"alpha", None, 11, EntryType::Delete, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input_writer.add_with_meta(b"alpha", Some(b"older"), 5, EntryType::Put, None)?;
+        input_writer.finish_to_path(&temp_dir.path().join("input.sst"))?;
 
         let mut plan = CompactionPlan::new(0, 0, 1)
             .with_output_seq(43)
@@ -1461,14 +1363,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input_writer = factory.create()?;
         input_writer.add_with_meta(b"alpha", None, 5, EntryType::Delete, None)?;
         input_writer.add_with_meta(b"beta", Some(b"live"), 6, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input_writer.finish_to_path(&temp_dir.path().join("input.sst"))?;
         let mut plan = CompactionPlan::new(0, 5, 6)
             .with_output_seq(45)
             .with_tombstone_gc_eligibility(true, false);
@@ -1498,15 +1397,12 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let input_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
         let mut input_writer = factory.create()?;
         input_writer.add_with_meta(b"alpha", None, 5, EntryType::Delete, None)?;
         input_writer.add_with_meta(b"beta", Some(b"live"), 6, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join(&input_name),
-        )?;
+        input_writer.finish_to_path(&temp_dir.path().join(&input_name))?;
         let input_size = std::fs::metadata(temp_dir.path().join(&input_name))?.len();
         let files = vec![cntryl_midge_durability::metadata::FileMeta {
             name: input_name,
@@ -1552,23 +1448,17 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let source_name = cntryl_midge_core::cloud_layout::file_name(0, 1, 1);
         let target_name = cntryl_midge_core::cloud_layout::file_name(0, 2, 2);
 
         let mut source_writer = factory.create()?;
         source_writer.add_with_meta(b"m", Some(b"live"), 6, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            source_writer,
-            &temp_dir.path().join(&source_name),
-        )?;
+        source_writer.finish_to_path(&temp_dir.path().join(&source_name))?;
         let mut target_writer = factory.create()?;
         target_writer.add_with_meta(b"a", None, 5, EntryType::Delete, None)?;
         target_writer.add_with_meta(b"z", Some(b"edge"), 4, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            target_writer,
-            &temp_dir.path().join(&target_name),
-        )?;
+        target_writer.finish_to_path(&temp_dir.path().join(&target_name))?;
 
         let files = vec![
             cntryl_midge_durability::metadata::FileMeta {
@@ -1629,14 +1519,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input_writer = factory.create()?;
         input_writer.add_with_meta(b"point", None, 11, EntryType::Delete, None)?;
         input_writer.add_range_tombstone(b"a", b"z", 11)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input_writer.finish_to_path(&temp_dir.path().join("input.sst"))?;
         let mut plan = CompactionPlan::new(0, 5, 6)
             .with_output_seq(49)
             .with_snapshot_horizon(Some(10))
@@ -1664,20 +1551,14 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut value_writer = factory.create()?;
         value_writer.add_with_meta(b"middle", Some(b"deleted"), 1, EntryType::Put, None)?;
         value_writer.add_with_meta(b"zulu", Some(b"live"), 3, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            value_writer,
-            &temp_dir.path().join("values.sst"),
-        )?;
+        value_writer.finish_to_path(&temp_dir.path().join("values.sst"))?;
         let mut tombstone_writer = factory.create()?;
         tombstone_writer.add_range_tombstone(b"a", b"z", 2)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            tombstone_writer,
-            &temp_dir.path().join("range-delete.sst"),
-        )?;
+        tombstone_writer.finish_to_path(&temp_dir.path().join("range-delete.sst"))?;
         let mut plan = CompactionPlan::new(0, 5, 6)
             .with_output_seq(46)
             .with_tombstone_gc_eligibility(true, true);
@@ -1710,13 +1591,10 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input_writer = factory.create()?;
         input_writer.add_with_meta(b"deleted", None, 5, EntryType::Delete, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input_writer,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input_writer.finish_to_path(&temp_dir.path().join("input.sst"))?;
         let mut plan = CompactionPlan::new(0, 5, 6)
             .with_output_seq(47)
             .with_tombstone_gc_eligibility(true, false);
@@ -1742,17 +1620,14 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         for (name, value) in [
             ("first.sst", b"first".as_slice()),
             ("second.sst", b"second"),
         ] {
             let mut writer = factory.create()?;
             writer.add_with_meta(b"same", Some(value), 7, EntryType::Put, None)?;
-            cntryl_midge_table::sst::fs::finish_writer_to_path(
-                writer,
-                &temp_dir.path().join(name),
-            )?;
+            writer.finish_to_path(&temp_dir.path().join(name))?;
         }
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(48);
         plan.add_test_source("first.sst");
@@ -1780,12 +1655,12 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let input_name = "input.sst";
         let input_path = temp_dir.path().join(input_name);
         let mut writer = factory.create()?;
         writer.add_with_meta(b"key", Some(b"value"), 1, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(writer, &input_path)?;
+        writer.finish_to_path(&input_path)?;
         let input_bytes = std::fs::read(&input_path)?;
 
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(44);
@@ -1817,12 +1692,12 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let base_factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let base_factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let input_name = "input.sst";
         let input_path = temp_dir.path().join(input_name);
         let mut writer = base_factory.create()?;
         writer.add_with_meta(b"key", Some(b"value"), 1, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(writer, &input_path)?;
+        writer.finish_to_path(&input_path)?;
         let input_bytes = std::fs::read(&input_path)?;
         let finalized = std::sync::Arc::new(AtomicBool::new(false));
         let factory = RejectFinishBytesFactory {
@@ -1939,7 +1814,7 @@ mod tests {
     }
 
     struct RejectFinishBytesFactory {
-        inner: cntryl_midge_table::sst::FsSstFactoryIo,
+        inner: crate::compaction::v12_test_factory::V12Factory,
         finalized: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
@@ -1993,13 +1868,10 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let base_factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let base_factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = base_factory.create()?;
         input.add_with_meta(b"key", Some(b"value"), 7, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("input.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("input.sst"))?;
         let factory = RejectFinishBytesFactory {
             inner: base_factory,
             finalized: None,
@@ -2026,7 +1898,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = factory.create()?;
         let value = vec![b'v'; 512];
         for index in 0..96u64 {
@@ -2039,10 +1911,7 @@ mod tests {
                 None,
             )?;
         }
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("large-input.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("large-input.sst"))?;
         let mut plan = CompactionPlan::new(7, 0, 1).with_output_seq(52);
         plan.target_sst_size = 4096;
         plan.add_test_source("large-input.sst".to_string());
@@ -2093,16 +1962,13 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = factory.create()?;
         for index in 0..50_000u64 {
             let key = format!("structured-key-{index:020}");
             input.add_with_meta(key.as_bytes(), Some(b"v"), index + 1, EntryType::Put, None)?;
         }
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("small-keys.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("small-keys.sst"))?;
         let mut plan = CompactionPlan::new(8, 0, 1).with_output_seq(53);
         plan.target_sst_size = 64 * 1024;
         plan.add_test_source("small-keys.sst".to_string());
@@ -2130,7 +1996,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = factory.create()?;
         let value = vec![b'v'; 512];
         for index in 0..96u64 {
@@ -2144,10 +2010,7 @@ mod tests {
             )?;
         }
         input.add_range_tombstone(b"key-0010", b"key-0080", 200)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("range-input.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("range-input.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(53);
         plan.target_sst_size = 4096;
         plan.add_test_source("range-input.sst".to_string());
@@ -2189,7 +2052,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096)
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096)
             .with_compression_policy(cntryl_midge_core::codec::CompressionPolicy::None);
         let mut input = factory.create()?;
         let value = vec![b'v'; 256];
@@ -2212,10 +2075,7 @@ mod tests {
                 u64::try_from(index).expect("index fits") + 1_000,
             )?;
         }
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("metadata-heavy-input.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("metadata-heavy-input.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(54);
         plan.target_sst_size = 64 * 1024;
         plan.add_test_source("metadata-heavy-input.sst");
@@ -2244,13 +2104,10 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = factory.create()?;
         input.add_range_tombstone(b"a", b"z", 17)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("tombstone-only-input.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("tombstone-only-input.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(54);
         plan.add_test_source("tombstone-only-input.sst");
 
@@ -2275,11 +2132,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = factory.create()?;
         let large_value = vec![b'x'; 8 * 1024];
         input.add_with_meta(b"a", Some(&large_value), 1, EntryType::Put, None)?;
-        for sequence in 2..=33 {
+        for sequence in (2..=33).rev() {
             input.add_with_meta(
                 b"same",
                 Some(format!("same-{sequence:02}").as_bytes()),
@@ -2289,10 +2146,7 @@ mod tests {
             )?;
         }
         input.add_with_meta(b"z", Some(&large_value), 34, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            input,
-            &temp_dir.path().join("same-key.sst"),
-        )?;
+        input.finish_to_path(&temp_dir.path().join("same-key.sst"))?;
         let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(55);
         plan.target_sst_size = 4096;
         plan.add_test_source("same-key.sst".to_string());
@@ -2415,7 +2269,7 @@ mod tests {
     }
 
     struct CountingFactory {
-        inner: cntryl_midge_table::sst::FsSstFactoryIo,
+        inner: crate::compaction::v12_test_factory::V12Factory,
         finalized: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -2469,7 +2323,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let base_factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let base_factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let mut input = base_factory.create()?;
         let value = vec![b'v'; 512];
         for index in 0..96u64 {
@@ -2482,7 +2336,7 @@ mod tests {
             )?;
         }
         let input_path = temp_dir.path().join("cancel-input.sst");
-        cntryl_midge_table::sst::fs::finish_writer_to_path(input, &input_path)?;
+        input.finish_to_path(&input_path)?;
         let input_bytes = std::fs::read(&input_path)?;
         let finalized = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let factory = CountingFactory {
@@ -2521,14 +2375,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let source_name = "source.sst".to_string();
         let mut source = factory.create()?;
         source.add_with_meta(b"key-032", Some(b"new-source"), 1000, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            source,
-            &temp_dir.path().join(&source_name),
-        )?;
+        source.finish_to_path(&temp_dir.path().join(&source_name))?;
         let mut target_names = Vec::new();
         for index in 0..65u64 {
             let name = format!("target-{index:03}.sst");
@@ -2540,10 +2391,7 @@ mod tests {
                 EntryType::Put,
                 None,
             )?;
-            cntryl_midge_table::sst::fs::finish_writer_to_path(
-                writer,
-                &temp_dir.path().join(&name),
-            )?;
+            writer.finish_to_path(&temp_dir.path().join(&name))?;
             target_names.push(name);
         }
         let mut plan = CompactionPlan::new(0, 1, 2).with_output_seq(57);
@@ -2583,7 +2431,7 @@ mod tests {
     fn should_keep_compaction_work_bounded_across_ten_thousand_targets() -> MidgeResult<()> {
         // Arrange
         let fs = std::sync::Arc::new(cntryl_midge_core::io::MockFs::new());
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let source_names = vec!["source-level-file.sst".to_string()];
         let target_names = (0..10_000)
             .map(|index| format!("target-level-{index:05}.sst"))
@@ -2615,7 +2463,7 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         for (name, sequence, value) in [
             ("source.sst", 3, b"source".as_slice()),
             ("target-left.sst", 1, b"old".as_slice()),
@@ -2623,10 +2471,7 @@ mod tests {
         ] {
             let mut writer = factory.create()?;
             writer.add_with_meta(b"boundary", Some(value), sequence, EntryType::Put, None)?;
-            cntryl_midge_table::sst::fs::finish_writer_to_path(
-                writer,
-                &temp_dir.path().join(name),
-            )?;
+            writer.finish_to_path(&temp_dir.path().join(name))?;
         }
         let mut plan = CompactionPlan::new(0, 1, 2).with_output_seq(58);
         plan.source_files.push("source.sst".to_string());
@@ -2709,14 +2554,11 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let base_factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
+        let base_factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
         let source_name = "transition-source.sst".to_string();
         let mut source = base_factory.create()?;
         source.add_with_meta(b"key-04", Some(b"source"), 100, EntryType::Put, None)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(
-            source,
-            &temp_dir.path().join(&source_name),
-        )?;
+        source.finish_to_path(&temp_dir.path().join(&source_name))?;
         let mut target_names = Vec::new();
         for index in 0..8u64 {
             let name = format!("transition-target-{index:02}.sst");
@@ -2728,10 +2570,7 @@ mod tests {
                 EntryType::Put,
                 None,
             )?;
-            cntryl_midge_table::sst::fs::finish_writer_to_path(
-                writer,
-                &temp_dir.path().join(&name),
-            )?;
+            writer.finish_to_path(&temp_dir.path().join(&name))?;
             target_names.push(name);
         }
 
@@ -2773,8 +2612,8 @@ mod tests {
         let fs = std::sync::Arc::new(
             cntryl_midge_core::io::RealFs::new(temp_dir.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 4096);
-        let value = vec![b'x'; 512];
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
+        let value = vec![b'x'; 4 * 1024];
         let mut input_names = Vec::new();
         let mut logical_input_bytes = 0usize;
         for input_index in 0..4u64 {
@@ -2793,13 +2632,10 @@ mod tests {
                     None,
                 )?;
             }
-            cntryl_midge_table::sst::fs::finish_writer_to_path(
-                writer,
-                &temp_dir.path().join(&name),
-            )?;
+            writer.finish_to_path(&temp_dir.path().join(&name))?;
             input_names.push(name);
         }
-        let pool_limit = 128usize * 1024;
+        let pool_limit = 1024usize * 1024;
         let target_sst_size = 4096;
         assert!(logical_input_bytes > pool_limit.saturating_mul(4));
         assert!(logical_input_bytes > target_sst_size);

@@ -33,9 +33,9 @@ Use `OpenOptions::local(path)` for restart-persistent local files,
 cloud lifecycle behavior. `OpenOptions::cloud(cache, location)` is supported,
 feature-gated provider-backed storage with a pre-1.0 compatibility contract and
 self-contained Sqrzl qualification. Provider-backed cloud mode normally uses
-one unversioned bucket/container and one database
-prefix. Do not age-expire current objects. If versioning is enabled, bound
-cleanup of noncurrent versions. Use `OpenOptions::cloud_multi` only when
+one bucket/container and one database prefix. S3-compatible buckets and Azure
+containers must have object versioning enabled. Do not age-expire current
+objects, and bound cleanup of noncurrent versions. Use `OpenOptions::cloud_multi` only when
 separate IAM, ownership, or lifecycle boundaries are valuable; see the
 [cloud setup guide](../operations/cloud-setup.md).
 

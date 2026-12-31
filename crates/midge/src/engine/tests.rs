@@ -1,6 +1,6 @@
 use super::*;
-use cntryl_midge_core::types::EntryType;
 use cntryl_midge_durability::lease::PrimaryLease;
+use cntryl_midge_durability::selection::table::TableId;
 
 mod block_size_goal;
 #[cfg(feature = "failpoints")]
@@ -11,8 +11,6 @@ mod drop_reaper;
 mod durability_frontiers;
 mod fs_conformance;
 mod large_checked_commit;
-#[cfg(feature = "cloud-all")]
-mod lease_mirror;
 #[cfg(feature = "failpoints")]
 mod memory_lease_refresh;
 #[cfg(feature = "internal-testing")]
@@ -27,126 +25,121 @@ mod writer_fence_wait;
 mod checkpoint_origins;
 
 #[cfg(feature = "internal-testing")]
-mod decoder_corpus;
-
-#[cfg(feature = "internal-testing")]
 mod flush_retry;
+
+fn selected_table_id(name: &str, family: u32) -> TableId {
+    let (database, suffix) = name.split_once('-').expect("database prefix");
+    let (_, table) = suffix.split_once('-').expect("family prefix");
+    let mut id = TableId {
+        database: [0; 16],
+        table: [0; 16],
+        family,
+    };
+    hex::decode_to_slice(database, &mut id.database).unwrap();
+    hex::decode_to_slice(table.strip_suffix(".sst").unwrap(), &mut id.table).unwrap();
+    assert_eq!(
+        id.name(),
+        name,
+        "selected identity belongs to the given family"
+    );
+    id
+}
+
+fn default_view(engine: &Engine) -> Arc<crate::runtime::sst_read_view::SstReadView> {
+    let (_, snapshot) = engine
+        .runtime_handle
+        .snapshot_cache
+        .load_family(0)
+        .expect("default family");
+    snapshot.sst_view.clone()
+}
 
 fn install_underfull_overlap_fixture(
     directory: &std::path::Path,
 ) -> MidgeResult<([String; 2], String)> {
-    use cntryl_midge_table::sst::SstFactory;
-    type FixtureRow<'a> = (&'a [u8], &'a [u8], u64);
+    use cntryl_midge_core::codec::CompressionPolicy;
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_durability::selection::local::{open_leased, LeaseOptions, TableFactory};
+    use cntryl_midge_table::memtable::SkipListMemtable;
 
-    let sst_dir = directory.join("sst");
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(
-            cntryl_midge_core::io::RealFs::new(&sst_dir)
-                .map_err(cntryl_midge_core::io::FsError::into_midge)?,
-        ),
-        4096,
-    );
-    let names = [
-        cntryl_midge_core::cloud_layout::file_name(0, 1, 1),
-        cntryl_midge_core::cloud_layout::file_name(0, 1, 2),
-    ];
-    let disjoint = cntryl_midge_core::cloud_layout::file_name(0, 1, 3);
-    let entries: Vec<(&String, Vec<FixtureRow<'_>>)> = vec![
-        (
-            &names[0],
-            vec![(b"a", b"one", 1), (b"b", b"deleted", 1), (b"z", b"old", 1)],
-        ),
-        (&names[1], vec![(b"m", b"two", 2)]),
-        (&disjoint, vec![(b"zz", b"three", 3)]),
-    ];
-    let mut manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(directory)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    let mut flush_edits = Vec::new();
-    for (name, rows) in entries {
-        let mut writer = factory.create()?;
-        for &(key, value, sequence) in &rows {
-            writer.add_with_meta(key, Some(value), sequence, EntryType::Put, None)?;
-        }
-        if name == &names[0] {
-            writer.add_range_tombstone(b"b", b"c", 2)?;
-        }
-        writer.finish_to_path(&sst_dir.join(name))?;
-        let bytes = std::fs::read(sst_dir.join(name))?;
-        flush_edits.push(cntryl_midge_durability::metadata::ManifestEdit::AddSst(
-            cntryl_midge_durability::metadata::FileMeta {
-                name: name.clone(),
-                level: 1,
-                size_bytes: u64::try_from(bytes.len()).expect("fixture SST size fits u64"),
-                content_crc32c: Some(crc32c::crc32c(&bytes)),
-                cf_id: 0,
-                smallest_key: Some(rows.first().expect("fixture row").0.to_vec()),
-                largest_key: Some(rows.last().expect("fixture row").0.to_vec()),
-                smallest_seq: rows.iter().map(|row| row.2).min(),
-                largest_seq: rows
-                    .iter()
-                    .map(|row| row.2)
-                    .chain((name == &names[0]).then_some(2))
-                    .max(),
-                key_bounds_complete: true,
-                earliest_expiration_millis: None,
-                ..Default::default()
-            },
-        ));
-    }
-    flush_edits.push(
-        cntryl_midge_durability::metadata::ManifestEdit::AdvanceFlushFrontier {
-            cf_id: 0,
-            freeze_sequence: 3,
+    let fs = cntryl_midge_core::io::real::test_root(directory);
+    let options = OpenOptions::local(directory).build()?;
+    let memory = ResourceBudget::new(16 * 1024 * 1024);
+    let mut writer = open_leased(
+        fs.clone(),
+        &memory,
+        LeaseOptions {
+            ttl: options.lease_ttl(),
+            clock_skew_tolerance: options.lease_clock_skew_tolerance(),
+            clock: options.lease_clock(),
+            storage_io_timeout: options.storage_io_timeout(),
         },
-    );
-    manifest.apply_edit(&cntryl_midge_durability::metadata::ManifestEdit::Batch(
-        flush_edits,
-    ))?;
-    manifest.next_sst_seqs.insert(0, 4);
-    cntryl_midge_durability::metadata::ManifestPersistence::save(directory, &manifest)
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    Ok((names, disjoint))
+        None,
+    )?;
+
+    // Preserve three exact partitions through real flush and compaction
+    // intents. Only the first two have intersecting level-one bounds.
+    let outer = SkipListMemtable::new();
+    outer.put_with_seq(b"a".to_vec(), b"one".to_vec(), 1, None)?;
+    outer.put_with_seq(b"b".to_vec(), b"deleted".to_vec(), 2, None)?;
+    outer.put_with_seq(b"z".to_vec(), b"old".to_vec(), 3, None)?;
+    outer.delete_range_with_seq(b"b", b"c", 4)?;
+    let inner = SkipListMemtable::new();
+    inner.put_with_seq(b"m".to_vec(), b"two".to_vec(), 5, None)?;
+    let disjoint = SkipListMemtable::new();
+    disjoint.put_with_seq(b"zz".to_vec(), b"three".to_vec(), 6, None)?;
+
+    let mut publish = |source: &SkipListMemtable, through, intent: u8| -> MidgeResult<String> {
+        let journal = &mut writer.journal;
+        let factory = TableFactory::new(journal, 0, 4096, CompressionPolicy::None)?;
+        let input = factory.flush(source, through, &memory)?;
+        let output = factory.flush(source, through, &memory)?.id();
+        let table = output.verify(fs.as_ref(), memory.clone().into())?;
+        let input_id = input.id().table;
+        journal.prepare_flush([intent; 16], input)?;
+        journal.commit_intent([intent; 16], [intent + 1; 16])?;
+        journal.prepare_compaction([intent + 2; 16], vec![input_id], 1, vec![table])?;
+        journal.commit_intent([intent + 2; 16], [intent + 3; 16])?;
+        Ok(output.name())
+    };
+    let names = [publish(&outer, 4, 10)?, publish(&inner, 5, 20)?];
+    Ok((names, publish(&disjoint, 6, 30)?))
 }
 
 #[test]
 fn should_automatically_repair_underfull_overlap_after_reopen() -> MidgeResult<()> {
     // Arrange
+    let _scope = cntryl_midge_core::failpoints::GateScope::enter();
     let directory = tempfile::tempdir()?;
-    let mut initial = Engine::open(OpenOptions::local(directory.path()).build()?)?;
-    initial.shutdown(Duration::from_secs(5))?;
     let (inputs, disjoint) = install_underfull_overlap_fixture(directory.path())?;
 
     // Act
     let mut engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let published = loop {
-        let manifest =
-            cntryl_midge_durability::metadata::ManifestPersistence::load(directory.path())
-                .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-        if inputs
-            .iter()
-            .all(|name| manifest.files.iter().all(|file| file.name != *name))
-        {
-            break manifest;
+        let view = default_view(&engine);
+        if view.files().all(|file| !inputs.contains(&file.name)) {
+            break view;
         }
         if std::time::Instant::now() >= deadline {
-            return Err(MidgeError::Timeout(
-                "underfull overlap repair did not publish".into(),
-            ));
+            let metrics = engine.metrics().get_runtime_metrics()?;
+            return Err(MidgeError::Timeout(format!(
+                "overlap repair timed out (active {}, completed {}, failed {}, quarantined {})",
+                metrics.active_compactions,
+                metrics.compactions_run,
+                metrics.compaction_failures,
+                view.is_level_quarantined(1),
+            )));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
 
     // Assert
-    assert!(published.files.iter().any(|file| file.name == disjoint));
-    assert!(published.files.iter().any(|file| {
-        file.level == 1
-            && cntryl_midge_core::cloud_layout::parse_compaction_file_name(&file.name).is_some()
-    }));
-    assert!(
-        !crate::runtime::sst_read_view::SstReadView::new(0, published.files.clone())
-            .is_level_quarantined(1)
-    );
+    assert!(published.files().any(|file| file.name == disjoint));
+    assert!(published
+        .files()
+        .any(|file| file.level == 1 && file.name != disjoint));
+    assert!(!published.is_level_quarantined(1));
     let cf = engine.get_column_family("default").expect("default cf");
     let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     for (key, expected) in [
@@ -161,6 +154,10 @@ fn should_automatically_repair_underfull_overlap_after_reopen() -> MidgeResult<(
     drop(read);
     engine.shutdown(Duration::from_secs(5))?;
     let mut reopened = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let restored = default_view(&reopened);
+    assert!(!restored.is_level_quarantined(1));
+    assert!(restored.files().any(|file| file.name == disjoint));
+    assert!(restored.files().all(|file| !inputs.contains(&file.name)));
     let read = reopened.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(read.get(b"m")?.as_deref(), Some(b"two".as_slice()));
     assert!(read.get(b"b")?.is_none());
@@ -767,12 +764,10 @@ fn assert_partitioned_compaction_reads(
     let unique_names: std::collections::HashSet<_> =
         output_files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(unique_names.len(), output_files.len());
-    assert!(output_files.iter().all(|file| {
-        cntryl_midge_core::cloud_layout::parse_compaction_file_name(&file.name).is_some_and(
-            |(name_cf, name_level, _, _)| name_cf == cf.id() && name_level == file.level,
-        )
-    }));
-
+    for file in output_files {
+        let id = selected_table_id(&file.name, cf.id());
+        assert_ne!(id.table, [0; 16]);
+    }
     let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(
         read.get(b"key-0000")?.as_deref(),
@@ -939,1323 +934,7 @@ fn should_preserve_partitioned_compaction_across_simulated_cloud_reopen() -> Mid
     result
 }
 
-#[test]
-fn should_evict_resident_sst_copy_when_remote_publication_is_proven() -> MidgeResult<()> {
-    // Arrange
-    let directory = tempfile::tempdir().map_err(MidgeError::Io)?;
-    let options = || OpenOptions::cloud_simulated(directory.path(), "resident", "evict").build();
-    let mut engine = Engine::open(options()?)?;
-    let cf = engine.get_column_family("default").expect("default CF");
-    let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
-    tx.put(b"resident-key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::cloud_strict())?;
-    engine.flush_cf(&cf)?;
-    engine.shutdown(Duration::from_secs(5))?;
-    let manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(directory.path())
-        .expect("read checkpoint");
-    let name = &manifest.files.first().expect("flushed SST").name;
-    let resident = directory.path().join("sst").join(name);
-    std::fs::create_dir_all(resident.parent().expect("resident SST directory"))?;
-    std::fs::copy(
-        directory.path().join("cloud_store/sst").join(name),
-        &resident,
-    )?;
-
-    // Act
-    let mut reopened = Engine::open(options()?)?;
-
-    // Assert
-    assert!(
-        !resident.exists(),
-        "startup must evict a resident copy whose remote publication is proven"
-    );
-    reopened.shutdown(Duration::from_secs(5))
-}
-
-fn cloud_wal_test_bytes(sequence: u64, writer_epoch: u64, key: &'static [u8]) -> Vec<u8> {
-    let record = cntryl_midge_durability::wal::WalRecord::new(
-        cntryl_midge_durability::wal::WalOpKind::Put,
-        bytes::Bytes::from_static(key),
-        Some(bytes::Bytes::from_static(b"value")),
-        sequence,
-    );
-    cntryl_midge_durability::wal::format::segment::SegmentBuilder::new(
-        1,
-        writer_epoch,
-        cntryl_midge_durability::wal::format::ChainLink::GENESIS,
-    )
-    .record(&record)
-    .seal()
-    .0
-}
-
-#[test]
-fn should_reject_epoch_scoped_simulated_cloud_wal_without_catalog() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let cloud_wal_dir = temp_dir.path().join("cloud_store").join("wal");
-    let orphan_path = cloud_wal_dir
-        .join("epochs")
-        .join("00000000000000000007")
-        .join(cntryl_midge_durability::wal::segment_file_name(1));
-    std::fs::create_dir_all(orphan_path.parent().expect("epoch WAL parent"))
-        .expect("create epoch WAL directory");
-    std::fs::write(orphan_path, cloud_wal_test_bytes(1, 7, b"untracked"))
-        .expect("write untracked epoch WAL object");
-    let store =
-        cntryl_midge_storage::filesystem::FileSystem::new(temp_dir.path().join("cloud_store"))
-            .expect("simulated cloud store");
-
-    // Act
-    let result =
-        crate::runtime::cloud_startup::CloudStartupRecovery::reject_cloud_wal_without_catalog(
-            &store, None,
-        );
-
-    // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(message))
-            if message.contains("object presence is not authority")
-    ));
-}
-
-fn provider_metadata_test_lease(
-    backend: Arc<dyn cntryl_midge_storage::cloud::CloudBackend>,
-) -> Arc<cntryl_midge_durability::lease::CloudStorageLease> {
-    let coordination_cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
-        backend,
-        "midge".to_string(),
-    ));
-    let lease = Arc::new(
-        cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed(
-            cntryl_midge_durability::lease::CloudLeaseConfig {
-                bucket: "test".to_string(),
-                prefix: "midge".to_string(),
-            },
-            std::path::PathBuf::new(),
-            coordination_cloud,
-        ),
-    );
-    Arc::clone(&lease)
-        .try_acquire()
-        .expect("acquire provider-backed metadata test lease");
-    lease
-}
-
-fn manifest_at_horizon(horizon: u64) -> cntryl_midge_durability::metadata::Manifest {
-    let mut manifest = cntryl_midge_durability::metadata::Manifest::default();
-    manifest.edit_checkpoint_id = horizon;
-    manifest
-}
-
-fn publish_test_metadata_generation(
-    cloud: &cntryl_midge_storage::cloud::CloudStorage,
-    lease: &cntryl_midge_durability::lease::CloudStorageLease,
-    manifest: &cntryl_midge_durability::metadata::Manifest,
-    format_marker: Vec<u8>,
-) -> cntryl_midge_durability::lease::CloudMetadataGeneration {
-    publish_test_metadata_bodies(
-        cloud,
-        lease,
-        manifest.edit_checkpoint_id,
-        format_marker,
-        cntryl_midge_durability::metadata::codec::encode(
-            cntryl_midge_durability::metadata::codec::MANIFEST,
-            manifest,
-        )
-        .expect("serialize test manifest"),
-    )
-}
-
-fn publish_test_metadata_bodies(
-    cloud: &cntryl_midge_storage::cloud::CloudStorage,
-    lease: &cntryl_midge_durability::lease::CloudStorageLease,
-    manifest_horizon: u64,
-    format_marker: Vec<u8>,
-    snapshot: Vec<u8>,
-) -> cntryl_midge_durability::lease::CloudMetadataGeneration {
-    let generation_id = uuid::Uuid::new_v4();
-    let bodies = [
-        (
-            cntryl_midge_durability::metadata::files::FORMAT,
-            format_marker,
-        ),
-        (
-            cntryl_midge_durability::metadata::files::MANIFEST_SNAPSHOT,
-            snapshot,
-        ),
-    ];
-    let objects = bodies
-        .into_iter()
-        .map(|(file_name, data)| {
-            let object_key = format!("metadata/generations/{generation_id}/{file_name}");
-            Engine::blocking_cloud_put(cloud, &object_key, data.clone())
-                .expect("upload immutable test metadata");
-            cntryl_midge_durability::lease::CloudMetadataObject {
-                file_name: file_name.to_string(),
-                object_key,
-                len: u64::try_from(data.len()).expect("test metadata length fits u64"),
-                crc32c: crc32c::crc32c(&data),
-            }
-        })
-        .collect();
-    let generation = cntryl_midge_durability::lease::CloudMetadataGeneration {
-        id: cntryl_midge_durability::lease::SharedGenerationId::FIRST,
-        manifest_horizon,
-        objects,
-    };
-    lease
-        .get_leader_store()
-        .expect("provider-backed metadata test lease has a leader store")
-        .publish_committed_metadata(
-            &lease.holder_id(),
-            lease.epoch(),
-            None,
-            generation.clone(),
-            Duration::from_secs(5),
-        )
-        .expect("commit test metadata generation");
-    generation
-}
-
-fn current_test_format_marker() -> Vec<u8> {
-    format!(
-        "midge-format-version={}\n",
-        cntryl_midge_durability::metadata::format::CURRENT_FORMAT_VERSION
-    )
-    .into_bytes()
-}
-
-#[test]
-fn should_not_overwrite_newer_remote_manifest_metadata_during_engine_mirror() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    let local_manifest = manifest_at_horizon(20);
-    cntryl_midge_durability::metadata::ensure_or_create_format_marker(
-        &cntryl_midge_core::io::real::test_root(temp_dir.path()),
-        temp_dir.path(),
-    )
-    .expect("write local format marker");
-    cntryl_midge_durability::metadata::ManifestPersistence::save(temp_dir.path(), &local_manifest)
-        .expect("save local manifest");
-    let remote_manifest = manifest_at_horizon(21);
-    let generation = publish_test_metadata_generation(
-        &cloud,
-        &lease,
-        &remote_manifest,
-        current_test_format_marker(),
-    );
-
-    let error =
-        Engine::mirror_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-            .expect_err("newer remote manifest metadata must reject stale engine mirror");
-
-    // Act
-    // Assert
-    assert!(
-        matches!(
-            &error,
-            cntryl_midge_core::common::MidgeError::Fenced(reason)
-                if reason.contains("regresses the committed journal horizon")
-        ),
-        "unexpected stale engine metadata mirror error: {error}"
-    );
-    let retained: cntryl_midge_durability::metadata::Manifest =
-        cntryl_midge_durability::metadata::codec::decode(
-            cntryl_midge_durability::metadata::codec::MANIFEST,
-            &Engine::blocking_cloud_get(&cloud, &generation.objects[1].object_key)
-                .expect("download retained remote manifest"),
-        )
-        .expect("parse retained remote manifest");
-    assert_eq!(
-        retained.edit_checkpoint_id, 21,
-        "engine metadata mirror must not overwrite newer remote manifest"
-    );
-}
-
-#[test]
-fn should_not_rewrite_unchanged_cloud_metadata_during_engine_mirror() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend.clone());
-    cntryl_midge_durability::metadata::ensure_or_create_format_marker(
-        &cntryl_midge_core::io::real::test_root(temp_dir.path()),
-        temp_dir.path(),
-    )
-    .expect("write local format marker");
-    cntryl_midge_durability::metadata::ManifestPersistence::save(
-        temp_dir.path(),
-        &cntryl_midge_durability::metadata::Manifest::default(),
-    )
-    .expect("save local manifest");
-    Engine::mirror_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-        .expect("perform initial metadata mirror");
-    backend.clear_history();
-
-    // Act
-    Engine::mirror_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-        .expect("repeat unchanged metadata mirror");
-
-    // Assert
-    assert!(
-        backend.get_uploads().is_empty(),
-        "startup metadata convergence must not create duplicate object versions"
-    );
-}
-
-#[test]
-fn should_not_commit_manifest_when_format_marker_upload_fails_under_salvage() {
-    // Arrange: a local FORMAT marker newer than the cloud copy must reach
-    // cloud before its manifest.
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    cntryl_midge_durability::metadata::ensure_or_create_format_marker(
-        &cntryl_midge_core::io::real::test_root(temp_dir.path()),
-        temp_dir.path(),
-    )
-    .expect("create the current FORMAT marker");
-    cntryl_midge_durability::metadata::ManifestPersistence::save(
-        temp_dir.path(),
-        &cntryl_midge_durability::metadata::Manifest::default(),
-    )
-    .expect("save local manifest");
-    let inner = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let original_cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(inner.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(inner.clone());
-    let old_format = b"midge-format-version=3\n".to_vec();
-    let prior_generation = publish_test_metadata_generation(
-        &original_cloud,
-        &lease,
-        &cntryl_midge_durability::metadata::Manifest::default(),
-        old_format.clone(),
-    );
-    inner.clear_history();
-    let cloud = cntryl_midge_storage::cloud::CloudStorage::new(
-        Arc::new(FormatPutFailBackend {
-            inner: inner.clone(),
-        }),
-        "midge".to_string(),
-    );
-
-    // Act
-    Engine::mirror_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Salvage)
-        .expect_err("failed FORMAT upload cannot commit a generation");
-
-    // Assert
-    assert_eq!(
-        Engine::blocking_cloud_get(&original_cloud, &prior_generation.objects[0].object_key)
-            .expect("read old FORMAT marker"),
-        old_format
-    );
-    assert_eq!(
-        lease
-            .get_leader_store()
-            .expect("provider-backed metadata test lease has a leader store")
-            .read_committed_metadata(Duration::from_secs(5))
-            .expect("read retained metadata authority"),
-        cntryl_midge_durability::lease::CloudMetadataHead::Committed(prior_generation),
-    );
-    assert!(
-        inner.get_uploads().is_empty(),
-        "a failed FORMAT put must block every newer manifest object"
-    );
-}
-
-struct FormatPutFailBackend {
-    inner: Arc<cntryl_midge_storage::cloud::MockCloudBackend>,
-}
-
-impl cntryl_midge_storage::cloud::CloudReadCapability for FormatPutFailBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get, submit_get_with_metadata, submit_get_range, submit_get_range_with_identity);
-}
-
-impl cntryl_midge_storage::cloud::CloudWriteCapability for FormatPutFailBackend {
-    fn submit_put(
-        &self,
-        key: &str,
-        data: Vec<u8>,
-        headers: Vec<(String, String)>,
-        callback: cntryl_midge_storage::cloud::CloudCallback,
-    ) {
-        if key.ends_with("/FORMAT") {
-            let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::Put {
-                key: key.to_string(),
-                result: cntryl_midge_storage::cloud::CloudOutcome::Err(
-                    cntryl_midge_storage::cloud::CloudError::Transport(
-                        "injected FORMAT put failure".into(),
-                    ),
-                ),
-            });
-            return;
-        }
-        self.inner.submit_put(key, data, headers, callback);
-    }
-}
-
-impl cntryl_midge_storage::cloud::CloudDeleteCapability for FormatPutFailBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
-}
-
-impl cntryl_midge_storage::cloud::CloudListCapability for FormatPutFailBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
-}
-
-impl cntryl_midge_storage::cloud::CloudHeadCapability for FormatPutFailBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_head);
-}
-
-impl cntryl_midge_storage::cloud::CloudBackend for FormatPutFailBackend {}
-
-#[test]
-fn should_hydrate_cloud_metadata_when_listing_is_stale_but_object_is_readable() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let inner = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let backend = Arc::new(ListOmittingCloudBackend::new(
-        Arc::clone(&inner),
-        "metadata/",
-    ));
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    let remote_manifest = manifest_at_horizon(42);
-    publish_test_metadata_generation(
-        &cloud,
-        &lease,
-        &remote_manifest,
-        current_test_format_marker(),
-    );
-
-    Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-        .expect("stale metadata list must not hide directly readable metadata");
-
-    let hydrated = cntryl_midge_durability::metadata::ManifestPersistence::load(temp_dir.path())
-        .expect("load hydrated manifest");
-    // Act
-    // Assert
-    assert_eq!(
-        hydrated.edit_checkpoint_id, 42,
-        "metadata hydration must probe known metadata keys directly"
-    );
-}
-
-#[test]
-fn should_ignore_stale_manifest_json_during_strict_cloud_recovery() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    let snapshot_manifest = manifest_at_horizon(10);
-    let current_manifest = manifest_at_horizon(11);
-    publish_test_metadata_generation(
-        &cloud,
-        &lease,
-        &snapshot_manifest,
-        current_test_format_marker(),
-    );
-    Engine::blocking_cloud_put(
-        &cloud,
-        "metadata/manifest.json",
-        cntryl_midge_durability::metadata::codec::encode(
-            cntryl_midge_durability::metadata::codec::MANIFEST,
-            &current_manifest,
-        )
-        .expect("serialize current manifest"),
-    )
-    .expect("upload newer manifest");
-
-    Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-        .expect("legacy manifest mirror is not authoritative");
-    let recovered = cntryl_midge_durability::metadata::ManifestPersistence::load(temp_dir.path())
-        .expect("load hydrated snapshot");
-
-    // Act
-    // Assert
-    assert_eq!(recovered.edit_checkpoint_id, 10);
-    assert!(!temp_dir.path().join("manifest.json").exists());
-}
-
-#[test]
-fn should_ignore_stale_manifest_json_during_salvage_cloud_recovery() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    let snapshot_manifest = manifest_at_horizon(10);
-    let current_manifest = manifest_at_horizon(11);
-    publish_test_metadata_generation(
-        &cloud,
-        &lease,
-        &snapshot_manifest,
-        current_test_format_marker(),
-    );
-    Engine::blocking_cloud_put(
-        &cloud,
-        "metadata/manifest.json",
-        cntryl_midge_durability::metadata::codec::encode(
-            cntryl_midge_durability::metadata::codec::MANIFEST,
-            &current_manifest,
-        )
-        .expect("serialize current manifest"),
-    )
-    .expect("upload newer manifest");
-
-    Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Salvage)
-        .expect("salvage hydration should use the snapshot");
-
-    let hydrated = cntryl_midge_durability::metadata::ManifestPersistence::load(temp_dir.path())
-        .expect("load salvaged manifest metadata");
-    // Act
-    // Assert
-    assert_eq!(
-        hydrated.edit_checkpoint_id, 10,
-        "legacy manifest mirror must not override the snapshot"
-    );
-}
-
-#[test]
-fn should_recover_cloud_database_when_manifest_json_is_absent() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    let snapshot = manifest_at_horizon(42);
-    publish_test_metadata_generation(&cloud, &lease, &snapshot, current_test_format_marker());
-
-    // Act
-    Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-        .expect("hydrate snapshot without legacy mirror");
-    let recovered = cntryl_midge_durability::metadata::ManifestPersistence::load(temp_dir.path())
-        .expect("recover hydrated snapshot");
-
-    // Assert
-    assert_eq!(recovered.edit_checkpoint_id, 42);
-    assert!(!temp_dir.path().join("manifest.json").exists());
-}
-
-#[test]
-fn should_remove_stale_local_intent_when_committed_generation_omits_it() {
-    // Arrange: the pointer's presence map omits an intent log retained in a
-    // reused local cache.
-    let temp_dir = tempfile::tempdir().expect("create cache directory");
-    std::fs::write(
-        temp_dir.path().join("intent_log.json"),
-        b"stale and malformed",
-    )
-    .expect("write stale intent log");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    publish_test_metadata_generation(
-        &cloud,
-        &lease,
-        &cntryl_midge_durability::metadata::Manifest::default(),
-        current_test_format_marker(),
-    );
-
-    // Act
-    Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict)
-        .expect("hydrate complete committed presence map");
-
-    // Assert
-    assert!(!temp_dir.path().join("intent_log.json").exists());
-}
-
-#[test]
-fn should_reject_missing_or_corrupt_committed_cloud_metadata_in_every_recovery_policy() {
-    for policy in [RecoveryPolicy::Strict, RecoveryPolicy::Salvage] {
-        for missing in [false, true] {
-            // Arrange: a mutable mirror cannot repair a broken committed
-            // generation, even when salvage recovery is requested.
-            let temp_dir = tempfile::tempdir().expect("create recovery directory");
-            let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-            let cloud = cntryl_midge_storage::cloud::CloudStorage::new(
-                backend.clone(),
-                "midge".to_string(),
-            );
-            let lease = provider_metadata_test_lease(backend);
-            let manifest = manifest_at_horizon(42);
-            let generation = publish_test_metadata_generation(
-                &cloud,
-                &lease,
-                &manifest,
-                current_test_format_marker(),
-            );
-            let snapshot_key = &generation.objects[1].object_key;
-            Engine::blocking_cloud_put(
-                &cloud,
-                "metadata/manifest.snapshot.json",
-                cntryl_midge_durability::metadata::codec::encode(
-                    cntryl_midge_durability::metadata::codec::MANIFEST,
-                    &manifest,
-                )
-                .expect("encode mutable mirror"),
-            )
-            .expect("upload mutable mirror");
-            if missing {
-                let (tx, rx) = std::sync::mpsc::channel();
-                cloud.submit_delete(snapshot_key, tx);
-                let event = rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("delete committed snapshot response");
-                assert!(matches!(
-                    event,
-                    cntryl_midge_storage::cloud::CloudEvent::Delete {
-                        result: cntryl_midge_storage::cloud::CloudOutcome::Ok(()),
-                        ..
-                    }
-                ));
-            } else {
-                Engine::blocking_cloud_put(&cloud, snapshot_key, b"corrupt".to_vec())
-                    .expect("overwrite committed snapshot with corrupt bytes");
-            }
-
-            // Act
-            let result = Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), policy);
-
-            // Assert
-            assert!(
-                matches!(result, Err(MidgeError::Corruption(_))),
-                "committed metadata damage must fail closed: {result:?}"
-            );
-            assert!(
-                !temp_dir.path().join("manifest.snapshot.json").exists(),
-                "a rejected generation must not install metadata locally"
-            );
-        }
-    }
-}
-
-#[test]
-fn should_reject_checksums_valid_but_malformed_committed_manifest_in_every_recovery_policy() {
-    for policy in [RecoveryPolicy::Strict, RecoveryPolicy::Salvage] {
-        // Arrange: the pointer and blob checksum agree, but the manifest body
-        // is not decodable recovery metadata.
-        let temp_dir = tempfile::tempdir().expect("create recovery directory");
-        let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-        let cloud =
-            cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-        let lease = provider_metadata_test_lease(backend);
-        publish_test_metadata_bodies(
-            &cloud,
-            &lease,
-            42,
-            current_test_format_marker(),
-            cntryl_midge_durability::metadata::codec::encode(
-                cntryl_midge_durability::metadata::codec::MANIFEST,
-                &42_u64,
-            )
-            .expect("valid binary frame containing an invalid manifest value"),
-        );
-
-        // Act
-        let result = Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), policy);
-
-        // Assert
-        assert!(matches!(
-            result,
-            Err(MidgeError::Corruption(_) | MidgeError::RecoveryFailed(_))
-        ));
-        assert!(!temp_dir.path().join("manifest.snapshot.json").exists());
-    }
-}
-
-#[test]
-fn should_reject_legacy_cloud_mirror_when_authoritative_snapshot_is_missing() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-    let legacy = manifest_at_horizon(42);
-    Engine::blocking_cloud_put(
-        &cloud,
-        "metadata/manifest.json",
-        serde_json::to_vec(&legacy).expect("serialize legacy mirror"),
-    )
-    .expect("upload legacy mirror");
-
-    // Act
-    let result =
-        Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict);
-
-    // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::RecoveryFailed(_))
-    ));
-    assert!(!temp_dir.path().join("manifest.snapshot.json").exists());
-}
-
-#[test]
-fn should_reject_reused_local_metadata_cache_without_committed_cloud_generation() {
-    // Arrange: an uncommitted pointer is only valid for an empty database.
-    let temp_dir = tempfile::tempdir().expect("create cache directory");
-    cntryl_midge_durability::metadata::ensure_or_create_format_marker(
-        &cntryl_midge_core::io::real::test_root(temp_dir.path()),
-        temp_dir.path(),
-    )
-    .expect("write stale local format marker");
-    let backend = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let cloud =
-        cntryl_midge_storage::cloud::CloudStorage::new(backend.clone(), "midge".to_string());
-    let lease = provider_metadata_test_lease(backend);
-
-    // Act
-    let result =
-        Engine::hydrate_cloud_metadata(&cloud, &lease, temp_dir.path(), RecoveryPolicy::Strict);
-
-    // Assert
-    assert!(matches!(result, Err(MidgeError::RecoveryFailed(_))));
-}
-
-struct ListOmittingCloudBackend {
-    inner: Arc<cntryl_midge_storage::cloud::MockCloudBackend>,
-    omitted_prefix: String,
-    full_reads: Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl ListOmittingCloudBackend {
-    fn new(
-        inner: Arc<cntryl_midge_storage::cloud::MockCloudBackend>,
-        omitted_prefix: impl Into<String>,
-    ) -> Self {
-        Self {
-            inner,
-            omitted_prefix: omitted_prefix.into(),
-            full_reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        }
-    }
-}
-
-impl cntryl_midge_storage::cloud::CloudReadCapability for ListOmittingCloudBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get_range, submit_get_range_with_identity);
-
-    fn submit_get(&self, key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
-        self.full_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.submit_get(key, callback);
-    }
-
-    fn submit_get_with_metadata(
-        &self,
-        key: &str,
-        callback: cntryl_midge_storage::cloud::CloudCallback,
-    ) {
-        self.full_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.submit_get_with_metadata(key, callback);
-    }
-}
-
-impl cntryl_midge_storage::cloud::CloudWriteCapability for ListOmittingCloudBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_put);
-}
-
-impl cntryl_midge_storage::cloud::CloudDeleteCapability for ListOmittingCloudBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
-}
-
-impl cntryl_midge_storage::cloud::CloudListCapability for ListOmittingCloudBackend {
-    fn submit_list(&self, prefix: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
-        if prefix.ends_with(&self.omitted_prefix) {
-            let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::List {
-                prefix: prefix.to_string(),
-                result: cntryl_midge_storage::cloud::CloudOutcome::Ok(Vec::new()),
-            });
-            return;
-        }
-        self.inner.submit_list(prefix, callback);
-    }
-}
-
-impl cntryl_midge_storage::cloud::CloudHeadCapability for ListOmittingCloudBackend {
-    cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_head);
-}
-
-impl cntryl_midge_storage::cloud::CloudBackend for ListOmittingCloudBackend {}
-
-fn test_sst_bytes_with_key_value(key: &[u8], value: &[u8]) -> Vec<u8> {
-    use cntryl_midge_table::sst::traits::SstFactory;
-
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        4096,
-    );
-    let mut writer = factory.create().expect("create test sst writer");
-    writer
-        .add_with_meta(key, Some(value), 1, EntryType::Put, None)
-        .expect("write test sst entry");
-    writer.finish_bytes().expect("finish test sst bytes")
-}
-
-fn test_sst_bytes_with_value(value: &[u8]) -> Vec<u8> {
-    test_sst_bytes_with_key_value(b"cloud-list-key", value)
-}
-
-fn test_sst_bytes() -> Vec<u8> {
-    test_sst_bytes_with_value(b"cloud-list-value")
-}
-
-fn same_size_sst_with_different_crc(bytes: &[u8]) -> Vec<u8> {
-    assert!(bytes.len() > 4, "test SST must contain a data block");
-    let mut changed = bytes.to_vec();
-    changed[4] ^= 0x01;
-    assert_eq!(changed.len(), bytes.len());
-    assert_ne!(changed, bytes);
-    assert_ne!(crc32c::crc32c(&changed), crc32c::crc32c(bytes));
-
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let path = temp_dir.path().join("changed.sst");
-    std::fs::write(&path, &changed).expect("write changed SST");
-    cntryl_midge_table::sst::fs::SstFileIo::open(
-        "changed.sst",
-        cntryl_midge_core::io::real::test_root(temp_dir.path()),
-    )
-    .expect("changed same-size SST should remain structurally readable");
-
-    changed
-}
-
-fn cloud_with_stale_sst_listing() -> cntryl_midge_storage::cloud::CloudStorage {
-    let inner = Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new());
-    let backend = Arc::new(ListOmittingCloudBackend::new(Arc::clone(&inner), "sst/"));
-    cntryl_midge_storage::cloud::CloudStorage::new(backend, "midge".to_string())
-}
-
-#[test]
-fn should_leave_manifest_sst_remote_when_recovery_only_checks_cloud_metadata() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 42);
-    let sst_bytes = test_sst_bytes();
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            size_bytes: sst_bytes.len() as u64,
-            content_crc32c: Some(crc32c::crc32c(&sst_bytes)),
-            ..Default::default()
-        });
-    let backend = Arc::new(ListOmittingCloudBackend::new(
-        Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new()),
-        "sst/",
-    ));
-    let full_reads = Arc::clone(&backend.full_reads);
-    let cloud = cntryl_midge_storage::cloud::CloudStorage::new(backend, "midge".to_string());
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        sst_bytes,
-    )
-    .expect("upload test sst");
-
-    // Act
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("validate cloud SST inventory");
-    let intent_proofs = Engine::cloud_recovery_sst_proofs_for_intent_replay(&state);
-
-    // Assert
-    assert!(
-        !state.host_sst_dir().join(&sst_name).exists(),
-        "startup must leave ordinary manifest SSTs in object storage"
-    );
-    assert!(
-        intent_proofs.is_empty(),
-        "ordinary manifest SSTs must not enter intent recovery staging"
-    );
-    assert_eq!(state.manifest.files.len(), 1);
-    assert_eq!(full_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
-}
-
-#[test]
-fn should_exclude_unrelated_manifest_inventory_when_staging_interrupted_publications() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: cntryl_midge_core::cloud_layout::file_name(0, 0, 41),
-            size_bytes: 1 << 40,
-            ..Default::default()
-        });
-    let interrupted = cntryl_midge_durability::metadata::intent::FileMeta {
-        name: cntryl_midge_core::cloud_layout::file_name(0, 0, 42),
-        level: 0,
-        size_bytes: 4096,
-        content_crc32c: None,
-        cf_id: 0,
-        smallest_key: None,
-        largest_key: None,
-        smallest_seq: None,
-        largest_seq: None,
-        key_bounds_complete: false,
-        earliest_expiration_millis: None,
-    };
-    state.intent_log.push(
-        cntryl_midge_durability::metadata::intent::IntentLogEntry::FlushPublish {
-            phase: cntryl_midge_durability::metadata::intent::PublicationPhase::ManifestPublished,
-            file_meta: interrupted.clone(),
-            cf_id: 0,
-            sequence: 1,
-        },
-    );
-
-    // Act
-    let proofs = Engine::cloud_recovery_sst_proofs_for_intent_replay(&state);
-
-    // Assert
-    assert_eq!(
-        proofs,
-        vec![CloudSstRecoveryProof::from_runtime(&interrupted)]
-    );
-}
-
-#[test]
-fn should_validate_remote_only_manifest_sst_when_cloud_listing_is_stale() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
-    let sst_bytes = test_sst_bytes();
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            level: 0,
-            size_bytes: sst_bytes.len() as u64,
-            cf_id: 0,
-            sst_seq: 1,
-            smallest_key: Some(b"cloud-list-key".to_vec()),
-            largest_key: Some(b"cloud-list-key".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        sst_bytes,
-    )
-    .expect("upload test sst");
-
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("stale list should not make readable manifest SST unrecoverable");
-
-    // Act
-    // Assert
-    assert!(
-        !state.host_sst_dir().join(&sst_name).exists(),
-        "readable cloud SST must stay remote despite stale LIST"
-    );
-}
-
-#[test]
-fn should_reject_manifest_sst_when_cloud_object_size_differs_from_manifest() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 3);
-    let committed_sst_bytes = test_sst_bytes_with_value(b"manifest-sized-value");
-    let wrong_sst_bytes = test_sst_bytes_with_value(b"different-cloud-object-bytes");
-    // Act
-    // Assert
-    assert_ne!(
-        committed_sst_bytes.len(),
-        wrong_sst_bytes.len(),
-        "test must use a valid cloud SST with different size than the committed manifest"
-    );
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            level: 0,
-            size_bytes: committed_sst_bytes.len() as u64,
-            cf_id: 0,
-            sst_seq: 3,
-            smallest_key: Some(b"cloud-list-key".to_vec()),
-            largest_key: Some(b"cloud-list-key".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        wrong_sst_bytes,
-    )
-    .expect("upload wrong-sized but structurally valid test sst");
-
-    let error = Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect_err("strict recovery must reject wrong-sized authoritative cloud SST");
-
-    assert!(
-        error.to_string().contains("size"),
-        "unexpected wrong-sized cloud SST recovery error: {error}"
-    );
-    assert!(
-        !state.host_sst_dir().join(&sst_name).exists(),
-        "wrong-sized cloud SST must not be installed into the local cache"
-    );
-}
-
-#[test]
-fn should_defer_manifest_sst_body_checksum_until_blocks_are_read() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 4);
-    let wrong_sst_bytes = test_sst_bytes();
-    let expected_crc = crc32c::crc32c(&wrong_sst_bytes) ^ 0xffff_ffff;
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            level: 0,
-            size_bytes: wrong_sst_bytes.len() as u64,
-            content_crc32c: Some(expected_crc),
-            cf_id: 0,
-            sst_seq: 4,
-            smallest_key: Some(b"cloud-list-key".to_vec()),
-            largest_key: Some(b"cloud-list-key".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        wrong_sst_bytes,
-    )
-    .expect("upload same-sized but wrong-content test sst");
-
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("startup validates object metadata without scanning the SST body");
-
-    // Act
-    // Assert
-    assert!(
-        !state.host_sst_dir().join(&sst_name).exists(),
-        "startup must not install a full SST in the local cache"
-    );
-}
-
-#[test]
-fn should_leave_stale_local_sst_cache_untouched_when_cloud_metadata_is_valid() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 5);
-    let committed_sst_bytes = test_sst_bytes_with_value(b"manifest-sized-value");
-    let stale_local_sst_bytes = test_sst_bytes_with_value(b"different-local-cache-bytes");
-    // Act
-    // Assert
-    assert_ne!(
-        committed_sst_bytes.len(),
-        stale_local_sst_bytes.len(),
-        "test must use a stale local SST with different size than the committed manifest"
-    );
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            level: 0,
-            size_bytes: committed_sst_bytes.len() as u64,
-            cf_id: 0,
-            sst_seq: 4,
-            smallest_key: Some(b"cloud-list-key".to_vec()),
-            largest_key: Some(b"cloud-list-key".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    std::fs::write(state.host_sst_dir().join(&sst_name), &stale_local_sst_bytes)
-        .expect("write stale local SST cache");
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        committed_sst_bytes.clone(),
-    )
-    .expect("upload authoritative manifest-sized test sst");
-
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("valid cloud metadata should permit opening without local cache restoration");
-
-    assert_eq!(
-        std::fs::read(state.host_sst_dir().join(&sst_name)).expect("read retained local SST"),
-        stale_local_sst_bytes,
-        "startup leaves disposable local bytes untouched; readers use authoritative cloud objects"
-    );
-}
-
-#[test]
-fn should_avoid_reading_same_size_local_sst_cache_when_cloud_metadata_is_valid() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 6);
-    let committed_sst_bytes = test_sst_bytes();
-    let stale_local_sst_bytes = same_size_sst_with_different_crc(&committed_sst_bytes);
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            level: 0,
-            size_bytes: committed_sst_bytes.len() as u64,
-            content_crc32c: Some(crc32c::crc32c(&committed_sst_bytes)),
-            cf_id: 0,
-            sst_seq: 6,
-            smallest_key: Some(b"cloud-list-key".to_vec()),
-            largest_key: Some(b"cloud-list-key".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    std::fs::write(state.host_sst_dir().join(&sst_name), &stale_local_sst_bytes)
-        .expect("write stale same-size local SST cache");
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        committed_sst_bytes.clone(),
-    )
-    .expect("upload authoritative manifest-crc test sst");
-
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("cloud metadata permits opening without scanning stale local cache bytes");
-
-    // Act
-    // Assert
-    assert_eq!(
-        std::fs::read(state.host_sst_dir().join(&sst_name)).expect("read retained local SST"),
-        stale_local_sst_bytes,
-        "ordinary startup does not scan or replace disposable local SST bytes"
-    );
-}
-
-#[test]
-fn should_salvage_retain_verified_local_sst_when_cloud_object_is_missing() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Salvage)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 7);
-    let committed_sst_bytes = test_sst_bytes();
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: sst_name.clone(),
-            level: 0,
-            size_bytes: committed_sst_bytes.len() as u64,
-            content_crc32c: Some(crc32c::crc32c(&committed_sst_bytes)),
-            cf_id: 0,
-            sst_seq: 7,
-            smallest_key: Some(b"cloud-list-key".to_vec()),
-            largest_key: Some(b"cloud-list-key".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    std::fs::write(state.host_sst_dir().join(&sst_name), &committed_sst_bytes)
-        .expect("write valid local SST cache");
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("salvage should keep a manifest SST when the local cache is valid");
-
-    // Act
-    // Assert
-    assert!(
-        state
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.name == sst_name),
-        "salvage must not drop a manifest SST that still has a valid local recoverable copy"
-    );
-    assert_eq!(
-        std::fs::read(state.host_sst_dir().join(&sst_name)).expect("read retained local SST"),
-        committed_sst_bytes,
-        "valid local SST cache must remain intact"
-    );
-    assert!(
-        state.persistence_anomaly_detected(),
-        "salvage should still surface the invalid cloud copy as a persistence anomaly"
-    );
-    assert!(state.salvaged_local_ssts.contains(&sst_name));
-}
-
-#[test]
-fn should_reject_legacy_local_sst_with_corrupt_data_blocks_when_cloud_object_is_missing() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create recovery directory");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Salvage)
-            .expect("create runtime state");
-    let name = cntryl_midge_core::cloud_layout::file_name(0, 0, 8);
-    let corrupt_bytes = same_size_sst_with_different_crc(&test_sst_bytes());
-    state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: name.clone(),
-            size_bytes: corrupt_bytes.len() as u64,
-            content_crc32c: None,
-            ..Default::default()
-        });
-    std::fs::write(state.host_sst_dir().join(&name), corrupt_bytes)
-        .expect("persist damaged local SST");
-    let cloud = cloud_with_stale_sst_listing();
-
-    // Act
-    Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-        .expect("salvage missing cloud object");
-
-    // Assert
-    assert!(state.salvaged_local_ssts.is_empty());
-    assert!(state.manifest.files.is_empty());
-    assert!(state.persistence_anomaly_detected());
-    assert!(
-        state.host_sst_dir().join(name).exists(),
-        "unverified bytes remain available for inspection"
-    );
-}
-
-#[test]
-fn should_stage_intent_replay_sst_when_cloud_listing_is_stale_but_object_is_readable() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 2);
-    let sst_bytes = test_sst_bytes();
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        sst_bytes,
-    )
-    .expect("upload intent replay sst");
-
-    Engine::ensure_named_sst_cache_from_cloud_storage(
-        &mut state,
-        &cloud,
-        vec![CloudSstRecoveryProof::name_only(sst_name.clone())],
-    )
-    .expect("stale list should not make readable intent SST unstaged");
-
-    // Act
-    // Assert
-    assert!(
-        state.host_sst_dir().join(&sst_name).exists(),
-        "readable cloud SST should be staged despite stale LIST"
-    );
-}
-
-#[test]
-fn should_reject_intent_replay_sst_when_cloud_object_crc_differs_from_intent() {
-    // Arrange
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let mut state =
-        crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Strict)
-            .expect("create runtime state");
-    let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 7);
-    let sst_bytes = test_sst_bytes();
-    let expected_crc = crc32c::crc32c(&sst_bytes) ^ 0xffff_ffff;
-    state.intent_log.push(
-        cntryl_midge_durability::metadata::intent::IntentLogEntry::SstAdded {
-            file_meta: cntryl_midge_durability::metadata::intent::FileMeta {
-                name: sst_name.clone(),
-                level: 0,
-                size_bytes: sst_bytes.len() as u64,
-                content_crc32c: Some(expected_crc),
-                cf_id: 0,
-                smallest_key: Some(b"cloud-list-key".to_vec()),
-                largest_key: Some(b"cloud-list-key".to_vec()),
-                smallest_seq: Some(1),
-                largest_seq: Some(1),
-                key_bounds_complete: true,
-                earliest_expiration_millis: None,
-            },
-        },
-    );
-    let cloud = cloud_with_stale_sst_listing();
-    Engine::blocking_cloud_put(
-        &cloud,
-        &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-        sst_bytes,
-    )
-    .expect("upload intent SST with mismatched content proof");
-
-    let proofs = Engine::cloud_recovery_sst_proofs_for_intent_replay(&state);
-    let error = Engine::ensure_named_sst_cache_from_cloud_storage(&mut state, &cloud, proofs)
-        .expect_err("strict recovery must reject intent SST with mismatched content proof");
-
-    // Act
-    // Assert
-    assert!(
-        error.to_string().contains("crc") || error.to_string().contains("content"),
-        "unexpected intent SST proof error: {error}"
-    );
-    assert!(
-        !state.host_sst_dir().join(&sst_name).exists(),
-        "intent SST with mismatched proof must not be staged"
-    );
-}
+mod selected_cloud_recovery;
 
 #[derive(Default)]
 struct FailingReleaseLease {
@@ -2306,7 +985,7 @@ fn should_report_error_when_lease_release_keeps_failing() {
     let started = std::time::Instant::now();
 
     // Act
-    let result = super::LeaseState::release_fencing_parts(None, Some(engine_lease), None, None);
+    let result = super::LeaseState::release_fencing_parts(None, Some(engine_lease), None);
 
     // Assert
     assert!(
@@ -2327,274 +1006,6 @@ fn should_report_error_when_lease_release_keeps_failing() {
     );
 }
 
-mod salvage_removes_definitively_lost_ssts {
-    use super::*;
-
-    /// A salvage-mode runtime whose on-disk manifest authority lists one SST.
-    fn salvage_state_with_persisted_sst(
-        sst_seq: u64,
-        size_bytes: u64,
-    ) -> (tempfile::TempDir, crate::runtime::RuntimeState, String) {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let mut state =
-            crate::runtime::RuntimeState::try_new(temp_dir.path(), false, RecoveryPolicy::Salvage)
-                .expect("create runtime state");
-        let sst_name = cntryl_midge_core::cloud_layout::file_name(0, 0, sst_seq);
-        state
-            .manifest
-            .test_mut()
-            .files
-            .push(cntryl_midge_durability::metadata::FileMeta {
-                name: sst_name.clone(),
-                level: 0,
-                size_bytes,
-                cf_id: 0,
-                sst_seq,
-                ..Default::default()
-            });
-        cntryl_midge_durability::metadata::ManifestPersistence::save_snapshot_and_truncate_journal(
-            &state.db_path,
-            &state.manifest,
-        )
-        .expect("persist the manifest that lists the SST");
-        (temp_dir, state, sst_name)
-    }
-
-    fn persisted_names(state: &crate::runtime::RuntimeState) -> Vec<String> {
-        cntryl_midge_durability::metadata::ManifestPersistence::load(&state.db_path)
-            .expect("load persisted manifest")
-            .files
-            .into_iter()
-            .map(|file| file.name)
-            .collect()
-    }
-
-    #[test]
-    fn should_remove_the_manifest_entry_durably_when_salvage_finds_the_sst_missing_from_cloud() {
-        // Arrange
-        let (_temp, mut state, sst_name) = salvage_state_with_persisted_sst(6, 128);
-        let cloud = cloud_with_stale_sst_listing();
-
-        // Act
-        Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-            .expect("salvage tolerates a missing authoritative SST");
-
-        // Assert
-        assert!(state
-            .manifest
-            .files
-            .iter()
-            .all(|file| file.name != sst_name));
-        assert!(
-            !persisted_names(&state).contains(&sst_name),
-            "the removal must survive a restart, not be reverted by the next snapshot"
-        );
-    }
-
-    #[test]
-    fn should_remove_the_manifest_entry_durably_when_salvage_finds_the_sst_wrongly_sized() {
-        // Arrange
-        let bytes = test_sst_bytes();
-        let (_temp, mut state, sst_name) =
-            salvage_state_with_persisted_sst(7, bytes.len() as u64 + 1);
-        let cloud = cloud_with_stale_sst_listing();
-        Engine::blocking_cloud_put(
-            &cloud,
-            &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-            bytes,
-        )
-        .expect("upload wrongly sized SST");
-
-        // Act
-        Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-            .expect("salvage tolerates a wrongly sized authoritative SST");
-
-        // Assert
-        assert!(state
-            .manifest
-            .files
-            .iter()
-            .all(|file| file.name != sst_name));
-        assert!(!persisted_names(&state).contains(&sst_name));
-    }
-
-    #[test]
-    fn should_not_make_a_salvage_drop_durable_when_the_cloud_check_itself_fails() {
-        // Arrange: `sst` is a file, so stat-ing an SST beneath it fails with an
-        // error that is not NotFound. Nothing is known about the object, so it
-        // must not be erased from the durable manifest.
-        let (_temp, mut state, sst_name) = salvage_state_with_persisted_sst(9, 128);
-        let cloud_root = tempfile::tempdir().expect("create cloud root");
-        std::fs::write(cloud_root.path().join("sst"), b"not a directory")
-            .expect("create a file where the SST directory should be");
-
-        // Act
-        crate::runtime::cloud_startup::CloudStartupRecovery::validate_manifest_ssts_in_store(
-            &mut state,
-            &cntryl_midge_storage::filesystem::FileSystem::new(cloud_root.path())
-                .expect("host store"),
-        )
-        .expect("salvage tolerates an unverifiable authoritative SST");
-
-        // Assert
-        assert!(
-            persisted_names(&state).contains(&sst_name),
-            "an indeterminate failure must not erase the durable manifest entry"
-        );
-        assert!(
-            state
-                .manifest
-                .files
-                .iter()
-                .any(|file| file.name == sst_name),
-            "an indeterminate failure must remain in the running manifest"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_retain_indeterminate_sst_during_mixed_salvage() {
-        // Arrange: one manifest SST is absent while a self-referential symlink
-        // makes the other metadata check fail indeterminately.
-        let (_temp, mut state, missing_name) = salvage_state_with_persisted_sst(10, 128);
-        let indeterminate_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 11);
-        state
-            .manifest
-            .test_mut()
-            .files
-            .push(cntryl_midge_durability::metadata::FileMeta {
-                name: indeterminate_name.clone(),
-                level: 0,
-                size_bytes: 128,
-                cf_id: 0,
-                sst_seq: 11,
-                ..Default::default()
-            });
-        cntryl_midge_durability::metadata::ManifestPersistence::save_snapshot_and_truncate_journal(
-            &state.db_path,
-            &state.manifest,
-        )
-        .expect("persist both manifest SSTs");
-        let cloud_root = tempfile::tempdir().expect("create cloud root");
-        let cloud_sst_dir = cloud_root.path().join("sst");
-        std::fs::create_dir(&cloud_sst_dir).expect("create cloud SST directory");
-        std::os::unix::fs::symlink(&indeterminate_name, cloud_sst_dir.join(&indeterminate_name))
-            .expect("create indeterminate SST metadata path");
-
-        // Act
-        crate::runtime::cloud_startup::CloudStartupRecovery::validate_manifest_ssts_in_store(
-            &mut state,
-            &cntryl_midge_storage::filesystem::FileSystem::new(cloud_root.path())
-                .expect("host store"),
-        )
-        .expect("salvage tolerates mixed definitive and indeterminate losses");
-        cntryl_midge_durability::metadata::ManifestPersistence::save(
-            &state.db_path,
-            &state.manifest,
-        )
-        .expect("persist the running manifest again");
-
-        // Assert
-        assert!(!persisted_names(&state).contains(&missing_name));
-        assert!(persisted_names(&state).contains(&indeterminate_name));
-        assert!(state
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.name == indeterminate_name));
-    }
-
-    /// A cloud whose HEAD requests are refused, so object existence is unknown.
-    struct HeadRefusingCloudBackend {
-        inner: Arc<cntryl_midge_storage::cloud::MockCloudBackend>,
-    }
-
-    impl cntryl_midge_storage::cloud::CloudReadCapability for HeadRefusingCloudBackend {
-        cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_get, submit_get_with_metadata, submit_get_range, submit_get_range_with_identity);
-    }
-
-    impl cntryl_midge_storage::cloud::CloudWriteCapability for HeadRefusingCloudBackend {
-        cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_put);
-    }
-
-    impl cntryl_midge_storage::cloud::CloudDeleteCapability for HeadRefusingCloudBackend {
-        cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_delete);
-    }
-
-    impl cntryl_midge_storage::cloud::CloudListCapability for HeadRefusingCloudBackend {
-        cntryl_midge_storage::cloud::forward_cloud_backend!(inner; submit_list);
-    }
-
-    impl cntryl_midge_storage::cloud::CloudHeadCapability for HeadRefusingCloudBackend {
-        fn submit_head(&self, key: &str, callback: cntryl_midge_storage::cloud::CloudCallback) {
-            let _ = callback.send(cntryl_midge_storage::cloud::CloudEvent::Head {
-                key: key.to_string(),
-                result: cntryl_midge_storage::cloud::CloudOutcome::Err(
-                    cntryl_midge_storage::cloud::CloudError::Unauthorized(
-                        "injected HEAD refusal".into(),
-                    ),
-                ),
-            });
-        }
-    }
-
-    impl cntryl_midge_storage::cloud::CloudBackend for HeadRefusingCloudBackend {}
-
-    #[test]
-    fn should_keep_the_manifest_entry_when_the_cloud_head_request_fails() {
-        // Arrange: the object's existence cannot be established, so nothing is
-        // known about it and the durable manifest must keep listing it.
-        let (_temp, mut state, sst_name) = salvage_state_with_persisted_sst(12, 128);
-        let cloud = cntryl_midge_storage::cloud::CloudStorage::new(
-            Arc::new(HeadRefusingCloudBackend {
-                inner: Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new()),
-            }),
-            "midge".to_string(),
-        );
-
-        // Act
-        Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-            .expect("salvage tolerates an unverifiable authoritative SST");
-
-        // Assert
-        assert!(
-            persisted_names(&state).contains(&sst_name),
-            "an indeterminate HEAD failure must not erase the durable manifest entry"
-        );
-        assert!(state
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.name == sst_name));
-    }
-
-    #[test]
-    fn should_keep_the_manifest_entry_when_the_cloud_sst_is_valid() {
-        // Arrange
-        let bytes = test_sst_bytes();
-        let (_temp, mut state, sst_name) = salvage_state_with_persisted_sst(8, bytes.len() as u64);
-        let cloud = cloud_with_stale_sst_listing();
-        Engine::blocking_cloud_put(
-            &cloud,
-            &cntryl_midge_core::cloud_layout::object_key(&sst_name),
-            bytes,
-        )
-        .expect("upload SST");
-
-        // Act
-        Engine::validate_manifest_ssts_in_store(&mut state, &cloud)
-            .expect("a valid SST is retained");
-
-        // Assert
-        assert!(state
-            .manifest
-            .files
-            .iter()
-            .any(|file| file.name == sst_name));
-        assert!(persisted_names(&state).contains(&sst_name));
-    }
-}
-
 #[test]
 fn should_reject_commit_when_runtime_validity_expires_without_watchdog() -> MidgeResult<()> {
     // Arrange
@@ -2608,8 +1019,11 @@ fn should_reject_commit_when_runtime_validity_expires_without_watchdog() -> Midg
             },
         ] {
             let directory = tempfile::tempdir()?;
+            let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
             let options = if cloud {
-                OpenOptions::cloud_simulated(directory.path(), "authority-test", "db").build()?
+                OpenOptions::cloud_simulated(directory.path(), "authority-test", "db")
+                    .lease_clock_for_testing(Arc::new(clock.clone()))
+                    .build()?
             } else {
                 OpenOptions::local(directory.path()).build()?
             };
@@ -2617,19 +1031,9 @@ fn should_reject_commit_when_runtime_validity_expires_without_watchdog() -> Midg
             let cf = engine.get_column_family("default").expect("default CF");
             let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
             tx.put(b"expired".to_vec(), b"value".to_vec(), None)?;
-            let mut heartbeat = engine
-                .lease_state
-                .heartbeat
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            heartbeat.stop();
-            assert!(heartbeat.is_healthy());
-            heartbeat.validity_for_test().unwrap().expire_for_test();
             // Act
+            cloud_read_fencing::expire_writer(&engine, &clock);
             let result = tx.commit(writes);
-            drop(heartbeat);
             // Assert
             assert!(
                 matches!(result, Err(MidgeError::Fenced(_))),
@@ -2655,29 +1059,36 @@ fn should_reject_commit_when_runtime_validity_expires_without_watchdog() -> Midg
 
 #[test]
 fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> MidgeResult<()> {
-    const TTL: Duration = Duration::from_mins(10);
+    use cntryl_midge_storage::simulation::{Schedule, SimulatedObjectStore};
+
     // Arrange
     for cloud in [false, true] {
         let directory = tempfile::tempdir()?;
+        let current = directory.path().join("current");
+        let next = directory.path().join("next");
         let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
-        let build_options = |ttl| {
+        let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+        let options = |path: &std::path::Path| {
             let builder = if cloud {
-                OpenOptions::cloud_simulated(directory.path(), "authority-test", "db")
+                OpenOptions::cloud_simulated(path, "authority-test", "db")
+                    .object_store_for_testing(Arc::new(objects.process()))
             } else {
-                OpenOptions::local(directory.path())
+                OpenOptions::local(path)
             };
             builder
-                .lease_ttl(ttl)
+                .lease_ttl(Duration::from_mins(10))
                 .lease_clock_skew_tolerance(Duration::ZERO)
-                .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
+                .lease_clock_for_testing(Arc::new(clock.clone()))
                 .build()
         };
-        // All holders use the same TTL: filesystem takeover judges freshness
-        // with the acquiring holder's TTL. It is too long to run out while a
-        // holder does healthy I/O; the predecessor's expiry is explicit.
-        let options = build_options(TTL)?;
-        eprintln!("takeover cloud={cloud}: seed under healthy lease");
-        let mut seeder = Engine::open(options.clone())?;
+        let epoch = |engine: &Engine| -> MidgeResult<u64> {
+            if cloud {
+                Ok(selected_cloud_recovery::selected(&objects)?.epoch)
+            } else {
+                Ok(engine.lease_state.lease.as_ref().unwrap().epoch())
+            }
+        };
+        let mut seeder = Engine::open(options(&current)?)?;
         let cf = seeder.get_column_family("default").unwrap();
         let durability = if cloud {
             WriteOptions::cloud_strict()
@@ -2689,46 +1100,25 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
         seed.commit(durability)?;
         seeder.flush_cf(&cf)?;
         seeder.shutdown(Duration::from_secs(5))?;
-        eprintln!("takeover cloud={cloud}: prepare predecessor for expiry");
-        let predecessor = Engine::open(options.clone())?;
+        let predecessor = Engine::open(options(&current)?)?;
         let mut before_gc = predecessor.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         before_gc.put(b"stale-before".to_vec(), b"invalid".to_vec(), None)?;
         let mut after_gc = predecessor.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         after_gc.put(b"stale-after".to_vec(), b"invalid".to_vec(), None)?;
-        let mut heartbeat = predecessor
-            .lease_state
-            .heartbeat
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        heartbeat.stop();
-        assert!(heartbeat.is_healthy());
-        let validity = heartbeat.validity_for_test().unwrap();
-        let old_epoch = predecessor.lease_state.lease.as_ref().unwrap().epoch();
-        assert!(validity.remaining(old_epoch)? <= TTL);
-        validity.expire_for_test();
-        clock.advance(TTL + Duration::from_secs(1));
-        // The runtime shares this health flag and may correctly notice expiry
-        // even with both heartbeat workers stopped. Assert the actual authority
-        // boundary; separate tests cover expiry without any notification.
-        assert!(matches!(
-            validity.remaining(old_epoch),
-            Err(cntryl_midge_durability::lease::LeaseError::RenewalFailed(_))
-        ));
-        drop(heartbeat);
-        // Act
-        eprintln!("takeover cloud={cloud}: open healthy successor after expiry");
-        let mut successor = Engine::open(options.clone())?;
-        assert!(successor.lease_state.lease.as_ref().unwrap().epoch() > old_epoch);
+        let old_epoch = epoch(&predecessor)?;
+        cloud_read_fencing::expire_writer(&predecessor, &clock);
+
+        // Act: a new cloud writer has its own private cache. The local
+        // takeover must use the same directory and a higher lease epoch.
+        let target = if cloud { &next } else { &current };
+        let mut successor = Engine::open(options(target)?)?;
+        assert!(epoch(&successor)? > old_epoch);
         let first = before_gc.commit(WriteOptions::best_effort());
         let successor_cf = successor.get_column_family("default").unwrap();
         let mut update = successor.begin_tx(successor_cf.id(), TransactionMode::ReadWrite)?;
         update.put(b"seed".to_vec(), b"successor".to_vec(), None)?;
-        eprintln!("takeover cloud={cloud}: successor publication");
         update.commit(durability)?;
         successor.flush_cf(&successor_cf)?;
-        eprintln!("takeover cloud={cloud}: successor compaction");
         successor.compact_all()?;
         let second = after_gc.commit(if cloud {
             WriteOptions::cloud_async()
@@ -2736,8 +1126,7 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
             WriteOptions::best_effort()
         });
         successor.shutdown(Duration::from_secs(5))?;
-        eprintln!("takeover cloud={cloud}: reopen and assert durable state");
-        let mut reopened = Engine::open(options)?;
+        let mut reopened = Engine::open(options(target)?)?;
         let read = reopened.begin_tx(successor_cf.id(), TransactionMode::ReadOnly)?;
         // Assert
         assert!(matches!(first, Err(MidgeError::Fenced(_))));

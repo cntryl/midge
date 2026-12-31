@@ -2,11 +2,15 @@
 
 mod common;
 
+#[path = "storage_layer/selected_sst.rs"]
+mod selected_sst;
+
 #[path = "storage_layer/storage_verification.rs"]
 mod storage_verification;
 
 mod sst_reads_integration {
     use crate::common;
+    use crate::selected_sst::{corrupt_point_page, seeded_bytes};
     // Integration test for SST reads with read amplification metrics
 
     use crate::common::{open_with_mode, opts_for_mode, StorageMode};
@@ -18,27 +22,6 @@ mod sst_reads_integration {
             StorageMode::LocalDisk { db_path } => db_path.clone(),
             _ => panic!("expected local disk options"),
         }
-    }
-
-    fn corrupt_first_sst_data_byte(db_path: &std::path::Path) -> MidgeResult<()> {
-        use std::io::{Read, Seek, Write};
-
-        let sst_path = std::fs::read_dir(db_path.join("sst"))?
-            .map(|entry| entry.expect("read SST directory entry"))
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
-            .expect("flushed SST file");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(sst_path)?;
-        file.seek(std::io::SeekFrom::Start(4))?;
-        let mut byte = [0_u8; 1];
-        file.read_exact(&mut byte)?;
-        file.seek(std::io::SeekFrom::Start(4))?;
-        file.write_all(&[byte[0] ^ 0x01])?;
-        file.sync_all()?;
-        Ok(())
     }
 
     fn assert_published_sst(engine: &cntryl_midge::Engine) -> MidgeResult<()> {
@@ -158,10 +141,10 @@ mod sst_reads_integration {
         let engine = open_with_mode(&opts, "local");
         let cf = engine.create_column_family("test").expect("create cf");
         let mut tx = engine.begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)?;
-        tx.put(b"corrupt-key".to_vec(), b"corrupt-value".to_vec(), None)?;
+        tx.put(b"corrupt-key".to_vec(), seeded_bytes(96 * 1024, 42), None)?;
         tx.commit(WriteOptions::buffered())?;
         engine.flush_cf(&cf)?;
-        corrupt_first_sst_data_byte(&db_path)?;
+        corrupt_point_page(&db_path, 0)?;
 
         // Act
         let read_tx = engine.begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)?;
@@ -182,7 +165,8 @@ mod sst_reads_integration {
     fn should_error_given_corrupt_sst_when_transaction_scan_reads_flushed_range() -> MidgeResult<()>
     {
         // Arrange
-        let opts = opts_for_mode("local");
+        let mut opts = opts_for_mode("local");
+        opts.memtable_size = 256 * 1024;
         let db_path = local_db_path(&opts);
         let engine = open_with_mode(&opts, "local");
         let cf = engine.create_column_family("test").expect("create cf");
@@ -190,13 +174,13 @@ mod sst_reads_integration {
             let mut tx = engine.begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)?;
             tx.put(
                 format!("corrupt-range-{i}").into_bytes(),
-                b"corrupt-value".to_vec(),
+                seeded_bytes(48 * 1024, i),
                 None,
             )?;
             tx.commit(WriteOptions::buffered())?;
         }
         engine.flush_cf(&cf)?;
-        corrupt_first_sst_data_byte(&db_path)?;
+        corrupt_point_page(&db_path, 0)?;
 
         // Act
         let read_tx = engine.begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)?;
@@ -361,6 +345,7 @@ mod sst_visibility {
 mod streaming_scan_hardening {
     //! Hardening contract for lazy, fallible transaction scans.
 
+    use crate::selected_sst::{corrupt_point_page, seeded_bytes};
     use bytes::Bytes;
     use cntryl_midge::{
         Engine, Goal, IteratorState, MidgeError, MidgeResult, OpenOptions, Query, TransactionMode,
@@ -557,7 +542,7 @@ mod streaming_scan_hardening {
         seed_flushed_blocks(&engine, cf.id(), 8)?;
         let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         let mut scan = read.scan(&Query::new())?;
-        corrupt_second_sst_data_block(temp.path())?;
+        corrupt_point_page(temp.path(), 1)?;
 
         // Act
         let first = scan.next().transpose()?.expect("row before corruption");
@@ -597,7 +582,7 @@ mod streaming_scan_hardening {
         seed_flushed_blocks(&engine, cf.id(), 8)?;
         let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         let query = Query::new();
-        corrupt_second_sst_data_block(temp.path())?;
+        corrupt_point_page(temp.path(), 1)?;
 
         // Act
         let first = read.try_fold_scan::<_, MidgeError>(&query, Vec::new(), |_, key, _| {
@@ -779,7 +764,7 @@ mod streaming_scan_hardening {
         for index in 0..count {
             write.put(
                 format!("block-{index:03}").into_bytes(),
-                vec![b'x'; 8 * 1024],
+                seeded_bytes(24 * 1024, u32::try_from(index).unwrap()),
                 None,
             )?;
         }
@@ -790,43 +775,21 @@ mod streaming_scan_hardening {
         engine.flush_cf(&cf)
     }
 
-    fn corrupt_second_sst_data_block(db_path: &Path) -> MidgeResult<()> {
-        use std::io::{Read, Seek, Write};
-
-        let sst_path = std::fs::read_dir(db_path.join("sst"))?
-            .map(|entry| entry.expect("read SST directory entry"))
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
-            .expect("flushed SST file");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(sst_path)?;
-        let mut length = [0_u8; 4];
-        file.read_exact(&mut length)?;
-        let second_block = 4_u64.saturating_add(u64::from(u32::from_le_bytes(length)));
-        file.seek(std::io::SeekFrom::Start(second_block + 4))?;
-        let mut byte = [0_u8; 1];
-        file.read_exact(&mut byte)?;
-        file.seek(std::io::SeekFrom::Start(second_block + 4))?;
-        file.write_all(&[byte[0] ^ 0x01])?;
-        file.sync_all()?;
-        Ok(())
-    }
-
     fn keys(rows: &[(Bytes, Bytes)]) -> Vec<Vec<u8>> {
         rows.iter().map(|(key, _)| key.to_vec()).collect()
     }
 }
 
 mod compression_compatibility {
-    use cntryl_midge::__internal::codec::{CompressionAlgo, BLOCK_TRAILER_SIZE};
+    use crate::selected_sst::{seeded_bytes, single, tables};
     use cntryl_midge::{
-        Engine, EngineHealth, Goal, OpenOptions, Query, RecoveryPolicy, TransactionMode,
-        WorkloadProfile, WriteOptions,
+        Engine, EngineHealth, Goal, OpenOptions, Query, TransactionMode, WorkloadProfile,
+        WriteOptions,
     };
+    use cntryl_midge_core::codec::CompressionAlgo;
+    use cntryl_midge_table::sst::v12::{Footer, FOOTER_SIZE};
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::Duration;
     use xxhash_rust::xxh3::xxh3_64;
 
@@ -873,7 +836,6 @@ mod compression_compatibility {
         OpenOptions::local(path)
             .goal(goal)
             .workload(WorkloadProfile::WriteHeavy)
-            .recovery_policy(RecoveryPolicy::Strict)
             .background_compaction(false)
             .build()
             .expect("build local throughput options")
@@ -910,52 +872,6 @@ mod compression_compatibility {
         engine
             .shutdown(Duration::from_secs(10))
             .expect("clean adaptive database shutdown");
-    }
-
-    fn sorted_sst_files(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut files: Vec<_> = fs::read_dir(path.join("sst"))
-            .expect("read SST directory")
-            .filter_map(|entry| {
-                let entry = entry.expect("read SST entry");
-                let path = entry.path();
-                (path.is_file()
-                    && path.extension().and_then(|extension| extension.to_str()) == Some("sst"))
-                .then(|| {
-                    (
-                        PathBuf::from(entry.file_name()),
-                        fs::read(path).expect("read SST file"),
-                    )
-                })
-            })
-            .collect();
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-    }
-
-    fn sst_block_algorithms(bytes: &[u8]) -> Vec<u8> {
-        let footer_start = bytes
-            .len()
-            .checked_sub(84)
-            .expect("V5 SST has fixed footer");
-        let mut cursor = 0usize;
-        let mut algorithms = Vec::new();
-        while cursor < footer_start {
-            let length_end = cursor.checked_add(4).expect("block prefix end");
-            let payload_len = usize::try_from(u32::from_le_bytes(
-                bytes[cursor..length_end]
-                    .try_into()
-                    .expect("four-byte block prefix"),
-            ))
-            .expect("block payload length fits usize");
-            let block_end = length_end
-                .checked_add(payload_len)
-                .expect("block extent fits usize");
-            assert!(block_end <= footer_start, "block extends into V5 footer");
-            algorithms.push(bytes[block_end - BLOCK_TRAILER_SIZE]);
-            cursor = block_end;
-        }
-        assert_eq!(cursor, footer_start, "blocks exactly precede V5 footer");
-        algorithms
     }
 
     #[test]
@@ -1002,16 +918,6 @@ mod compression_compatibility {
             read.get(b"random").expect("read incompressible").as_deref(),
             Some(incompressible.as_slice())
         );
-    }
-
-    fn seeded_bytes(size: usize, seed: u32) -> Vec<u8> {
-        let mut state = seed;
-        (0..size)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                u8::try_from(state >> 24).expect("shifted state fits u8")
-            })
-            .collect()
     }
 
     #[test]
@@ -1066,9 +972,12 @@ mod compression_compatibility {
     ) {
         // Arrange
         let temp = tempfile::tempdir().expect("create policy-change database");
-        let batches = (0..4)
-            .map(|batch| adaptive_records(&format!("policy-{batch}"), 48))
-            .collect::<Vec<_>>();
+        // Interleave the four runs so their ranges overlap. Disjoint V12
+        // tables promote without rewriting a single compression frame.
+        let mut batches = [const { Vec::new() }; 4];
+        for (index, record) in adaptive_records("policy", 192).into_iter().enumerate() {
+            batches[index % 4].push(record);
+        }
         let mut latency =
             Engine::open(local_options(temp.path(), Goal::Latency)).expect("open latency engine");
         let cf = latency
@@ -1080,10 +989,10 @@ mod compression_compatibility {
         latency
             .shutdown(Duration::from_secs(10))
             .expect("shutdown latency engine");
-        let latency_ssts = sorted_sst_files(temp.path());
-        assert!(latency_ssts.iter().any(|(_, bytes)| {
-            sst_block_algorithms(bytes).contains(&CompressionAlgo::Lz4.to_u8())
-        }));
+        let latency_ssts = tables(temp.path()).unwrap();
+        assert!(latency_ssts
+            .iter()
+            .any(|table| table.uses(CompressionAlgo::Lz4)));
 
         let mut economy =
             Engine::open(local_options(temp.path(), Goal::Economy)).expect("open economy engine");
@@ -1091,9 +1000,11 @@ mod compression_compatibility {
             .get_column_family("policies")
             .expect("reopen column family");
         write_records_and_flush(&economy, &cf, &batches[3]);
-        assert!(sorted_sst_files(temp.path()).iter().any(|(_, bytes)| {
-            sst_block_algorithms(bytes).contains(&CompressionAlgo::Zstd9.to_u8())
-        }));
+        let mixed = tables(temp.path()).unwrap();
+        assert!(mixed.iter().any(|table| table.uses(CompressionAlgo::Zstd9)));
+        assert!(latency_ssts.iter().all(|prior| mixed
+            .iter()
+            .any(|table| { table.path == prior.path && table.bytes == prior.bytes })));
 
         // Act
         economy.compact_all().expect("compact mixed-policy SSTs");
@@ -1102,7 +1013,7 @@ mod compression_compatibility {
             .expect("shutdown economy engine");
         let report = cntryl_midge::StorageVerifier::verify_path(temp.path())
             .expect("verify compacted database");
-        let compacted_ssts = sorted_sst_files(temp.path());
+        let compacted_ssts = tables(temp.path()).unwrap();
         let reopened = Engine::open(local_options(temp.path(), Goal::Throughput))
             .expect("reopen compacted engine");
         let cf = reopened
@@ -1119,8 +1030,9 @@ mod compression_compatibility {
 
         // Assert
         assert!(report.authoritative);
-        assert!(compacted_ssts.iter().any(|(_, bytes)| {
-            sst_block_algorithms(bytes).contains(&CompressionAlgo::Zstd9.to_u8())
+        assert!(compacted_ssts.iter().any(|table| {
+            !mixed.iter().any(|prior| prior.path == table.path)
+                && table.uses(CompressionAlgo::Zstd9)
         }));
         assert_eq!(rows.len(), batches.iter().map(Vec::len).sum::<usize>());
         for batch in &batches {
@@ -1139,27 +1051,33 @@ mod compression_compatibility {
         let temp = tempfile::tempdir().expect("create footer database");
         let records = adaptive_records("footer", 32);
         write_fresh_adaptive_database(temp.path(), &records);
-        let sst_path = fs::read_dir(temp.path().join("sst"))
-            .expect("read SST directory")
-            .map(|entry| entry.expect("read SST directory entry"))
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "sst"))
-            .expect("SST path");
-        let mut bytes = fs::read(&sst_path).expect("read SST");
-        let footer_handle_byte = bytes.len() - 84 + 8;
-        bytes[footer_handle_byte] ^= 0x01;
-        fs::write(&sst_path, bytes).expect("corrupt footer");
+        let mut table = single(temp.path()).unwrap();
+        let footer = table.bytes.len() - FOOTER_SIZE;
+        // Flip a bit in the point-index root handle, retaining the original CRC.
+        table.bytes[footer + 16] ^= 0x01;
+        fs::write(&table.path, &table.bytes).expect("corrupt footer");
 
         // Act
         let error = cntryl_midge::StorageVerifier::verify_path(temp.path())
             .expect_err("footer corruption must fail verify");
+        let footer_error = Footer::decode(
+            &table.bytes[footer..],
+            table.footer.length,
+            table.footer.table,
+        )
+        .expect_err("the individual footer checksum must also fail");
 
         // Assert
         assert!(matches!(error, cntryl_midge::MidgeError::Corruption(_)));
         assert!(
-            error.to_string().contains("CRC mismatch")
-                || error.to_string().contains("footer CRC32C mismatch"),
-            "expected checksummed verification failure, got {error}"
+            error
+                .to_string()
+                .contains("local table differs from selected content"),
+            "{error}"
+        );
+        assert!(
+            footer_error.to_string().contains("CRC32C mismatch"),
+            "{footer_error}"
         );
     }
 
@@ -1236,8 +1154,15 @@ mod compression_compatibility {
         let column_family = engine
             .create_column_family("adaptive")
             .expect("create compacted column family");
-        write_records_and_flush(&engine, &column_family, &first_batch);
-        write_records_and_flush(&engine, &column_family, &second_batch);
+        for start in 0..2 {
+            let run: Vec<_> = expected_records
+                .iter()
+                .skip(start)
+                .step_by(2)
+                .cloned()
+                .collect();
+            write_records_and_flush(&engine, &column_family, &run);
+        }
 
         // Act
         engine
@@ -1287,7 +1212,7 @@ mod compression_compatibility {
     }
 
     #[test]
-    fn should_produce_byte_identical_sst_files_from_identical_adaptive_input() {
+    fn should_produce_identical_v12_frames_with_distinct_table_ids_from_identical_adaptive_input() {
         // Arrange
         let first = tempfile::tempdir().expect("create first deterministic database");
         let second = tempfile::tempdir().expect("create second deterministic database");
@@ -1296,28 +1221,172 @@ mod compression_compatibility {
         // Act
         write_fresh_adaptive_database(first.path(), &records);
         write_fresh_adaptive_database(second.path(), &records);
-        let first_ssts = sorted_sst_files(first.path());
-        let second_ssts = sorted_sst_files(second.path());
+        let first = single(first.path()).unwrap();
+        let mut second = single(second.path()).unwrap();
 
         // Assert
-        assert_ne!(
-            first_ssts,
-            [] as [(std::path::PathBuf, std::vec::Vec<u8>); 0]
-        );
-        assert_eq!(first_ssts, second_ssts);
+        assert_ne!(first.footer.table, second.footer.table);
+        // Independent creations require fresh immutable IDs. Re-encode only
+        // the footer identity and its CRC, then compare every file byte.
+        second.footer.table = first.footer.table;
+        let start = second.bytes.len() - FOOTER_SIZE;
+        second.bytes[start..].copy_from_slice(&second.footer.encode().unwrap());
+        assert_eq!(first.bytes, second.bytes);
     }
 }
 
 mod compatibility_fixtures {
-    use cntryl_midge::{
-        Engine, EngineHealth, MidgeError, OpenOptions, RecoveryPolicy, TransactionMode,
-    };
+    use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     fn fixtures_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compatibility")
+    }
+
+    #[test]
+    fn should_refuse_a_foreign_cloud_namespace_before_creating_the_cache_or_lease() {
+        use cntryl_midge::__internal::simulation::{Operation, Schedule, SimulatedObjectStore};
+        use cntryl_midge::{CloudProviderConfig, CloudStorageLocation, CloudStorageTopology};
+        use std::sync::Arc;
+
+        for prefix in ["control", "wal", "sst"] {
+            // Arrange
+            let empty = SimulatedObjectStore::versioned(Schedule::Eager);
+            let mut image = empty.image();
+            image.objects.insert(
+                format!("{prefix}/NAMESPACE"),
+                b"interrupted creation".to_vec(),
+            );
+            let store = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+            let location = |prefix: &str| {
+                CloudStorageLocation::new(
+                    CloudProviderConfig::aws_s3_static("bucket", "us-east-1", "access", "secret"),
+                    prefix,
+                )
+            };
+            let topology = CloudStorageTopology::new(location("control"))
+                .with_wal(location("wal"))
+                .with_sst(location("sst"));
+            let parent = tempfile::tempdir().unwrap();
+            let cache = parent.path().join("absent");
+            let options = OpenOptions::cloud_multi(&cache, topology)
+                .object_store_for_testing(Arc::new(store.process()))
+                .build()
+                .unwrap();
+
+            // Act
+            let result = Engine::open(options);
+
+            // Assert
+            assert!(
+                matches!(
+                    (&result, prefix),
+                    (Err(MidgeError::Corruption(_)), "control")
+                        | (Err(MidgeError::CompatibilityError(_)), "sst" | "wal")
+                ),
+                "{prefix} {:?}",
+                result.as_ref().err()
+            );
+            assert!(!cache.exists(), "{prefix}");
+            assert_eq!(store.image().objects, image.objects);
+            assert!(store.trace().iter().all(|(request, _)| !matches!(
+                request.operation,
+                Operation::Put | Operation::Delete
+            )));
+        }
+    }
+
+    #[test]
+    fn should_refuse_a_torn_simulated_cloud_claim_before_any_startup_write() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = root.join("cloud_store");
+        fs::create_dir(&store).unwrap();
+        let claim = store.join("NAMESPACE");
+        fs::write(&claim, b"partial").unwrap();
+        let options = OpenOptions::cloud_simulated(root, "bucket", "fixture")
+            .build()
+            .unwrap();
+
+        // Act
+        let result = Engine::open(options);
+
+        // Assert
+        assert!(
+            matches!(result, Err(MidgeError::Corruption(_))),
+            "{:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(store).unwrap().count(), 1);
+        assert_eq!(fs::read(claim).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn should_reject_incompatible_roots_before_any_writer_effect() {
+        use cntryl_midge::__internal::simulation::CrashDevice;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        for (path, contents) in [
+            ("FORMAT", &b"midge-format-version=8\n"[..]),
+            ("FORMAT", b"midge-format-version=999\n"),
+            ("FORMAT", b"midge-format-version=09\n"),
+            ("NAMESPACE", b"interrupted bootstrap"),
+            ("ROOT", b"selected history"),
+            ("ROOT.tmp", b"interrupted publication"),
+            ("manifest.json", b"old metadata"),
+            ("wal/00000000000000000001.wal", b"old WAL"),
+            ("sst/old.sst", b"old SST"),
+        ] {
+            // Arrange
+            let files = BTreeMap::from([(path.to_string(), contents.to_vec())]);
+            let device = CrashDevice::with_files(&files);
+            let names = device.names_ever();
+            let parent = tempfile::tempdir().unwrap();
+            let host = parent.path().join("absent");
+
+            // Act
+            let result = Engine::open(
+                OpenOptions::local(&host)
+                    .filesystem_for_testing(Arc::new(device.fs()))
+                    .build()
+                    .unwrap(),
+            );
+
+            // Assert: even a temporary lease that is cleaned up is a mutation.
+            assert!(
+                matches!(
+                    (&result, path),
+                    (Err(MidgeError::Corruption(_)), "NAMESPACE")
+                        | (Err(MidgeError::CompatibilityError(_)), _)
+                ),
+                "{path} {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(device.names_ever(), names, "{path}");
+            assert_eq!(device.files(), files, "{path}");
+            assert!(!host.exists());
+        }
+    }
+
+    #[test]
+    fn should_leave_host_directory_untouched_when_an_unsupported_marker_is_present() {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("FORMAT");
+        let bytes = b"midge-format-version=8\n";
+        fs::write(&marker, bytes).unwrap();
+
+        // Act
+        let result = Engine::open(OpenOptions::local(directory.path()).build().unwrap());
+
+        // Assert
+        assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(marker).unwrap(), bytes);
     }
 
     fn copy_fixture_dir(name: &str) -> tempfile::TempDir {
@@ -1355,7 +1424,7 @@ mod compatibility_fixtures {
         match error {
             MidgeError::CompatibilityError(message) => {
                 assert!(
-                    message.contains("unsupported on-disk format version"),
+                    message.contains("FORMAT 12"),
                     "expected unsupported-format compatibility error, got: {message}"
                 );
             }
@@ -1363,161 +1432,30 @@ mod compatibility_fixtures {
         }
     }
 
-    fn alter_binary_manifest_fixture(path: &Path, field: &str, scalar: Option<u8>) {
-        let mut bytes = fs::read(path).expect("read binary fixture manifest");
-        assert_eq!(&bytes[..8], b"MDGEMD09");
-        let payload_end = bytes.len() - 4;
-        let value = bytes[13..payload_end]
-            .windows(field.len())
-            .position(|candidate| candidate == field.as_bytes())
-            .expect("fixture field")
-            + 13
-            + field.len();
-        if let Some(scalar) = scalar {
-            // This fixture uses positive fixints and booleans for these fields.
-            assert!(bytes[value] < 128 || matches!(bytes[value], 0xc2 | 0xc3));
-            bytes[value] = scalar;
-        } else {
-            assert_eq!(
-                bytes[value], 0xc4,
-                "fixture bound must be a short byte string"
-            );
-            let length = usize::from(bytes[value + 1]);
-            bytes[value + 2..value + 2 + length].fill(b'z');
-        }
-        let checksum = crc32c::crc32c(&bytes[..payload_end]);
-        bytes[payload_end..].copy_from_slice(&checksum.to_be_bytes());
-        fs::write(path, bytes).expect("write independently checksummed fixture mutation");
-    }
-
     #[test]
-    fn should_preserve_populated_v9_fixture_given_strict_recovery_when_reopening() {
+    fn should_refuse_populated_format_nine_fixture_without_mutating_it() {
         // Arrange
         let temp = copy_fixture_dir("v9_populated_v5_sst_db");
         let before = fs::read(temp.path().join("FORMAT")).expect("read fixture marker");
 
-        for _ in 0..2 {
-            // Act
-            let report = cntryl_midge::StorageVerifier::verify_path(temp.path())
-                .expect("verify format 9 fixture");
-            let mut engine = Engine::open(
-                OpenOptions::local(temp.path())
-                    .recovery_policy(RecoveryPolicy::Strict)
-                    .build()
-                    .expect("build fixture options"),
-            )
-            .expect("open format 9 fixture");
-            let cf = engine
-                .get_column_family("default")
-                .expect("fixture column family");
-            let read = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin fixture read");
-
-            // Assert
-            assert_eq!(report.health, EngineHealth::Healthy);
-            assert_eq!(report.sst_files_verified, 1);
-            assert_eq!(
-                read.get(b"fixture/alpha")
-                    .expect("read persisted point")
-                    .as_deref(),
-                Some(b"value-alpha".as_slice())
-            );
-            drop(read);
-            engine
-                .shutdown(Duration::from_secs(5))
-                .expect("shutdown fixture engine");
-            assert_eq!(
-                fs::read(temp.path().join("FORMAT")).expect("reread fixture marker"),
-                before
-            );
-        }
-    }
-
-    fn open_published_v0_5_3_fixture(path: &Path, cloud: bool) -> Engine {
-        let options = if cloud {
-            OpenOptions::cloud_simulated(path, "midge-fixtures", "published-v0.5.3")
-        } else {
-            OpenOptions::local(path)
-        };
-        Engine::open(
-            options
-                .recovery_policy(RecoveryPolicy::Strict)
+        // Act
+        let verification = cntryl_midge::StorageVerifier::verify_path(temp.path());
+        let opening = Engine::open(
+            OpenOptions::local(temp.path())
                 .build()
-                .expect("build strict published fixture options"),
-        )
-        .expect("open published v0.5.3 fixture")
-    }
+                .expect("build fixture options"),
+        );
 
-    fn assert_published_v0_5_3_fixture_state(engine: &Engine) {
-        let default = engine
-            .get_column_family("default")
-            .expect("published default family");
-        let read = engine
-            .begin_tx(default.id(), TransactionMode::ReadOnly)
-            .expect("begin published default read");
-        assert_eq!(
-            read.get(b"fixture/current")
-                .expect("read current fixture value")
-                .as_deref(),
-            Some(b"v2-current".as_slice())
-        );
-        assert_eq!(
-            read.get(b"fixture/deleted")
-                .expect("read tombstoned fixture key"),
-            None
-        );
-        assert_eq!(
-            read.get(b"fixture/wal-only")
-                .expect("read acknowledged legacy WAL value")
-                .as_deref(),
-            Some(b"published-unflushed".as_slice())
-        );
-        drop(read);
-
-        let archive = engine
-            .get_column_family("archive")
-            .expect("published archive family");
-        let read = engine
-            .begin_tx(archive.id(), TransactionMode::ReadOnly)
-            .expect("begin published archive read");
-        assert_eq!(
-            read.get(b"archive/alpha")
-                .expect("read archived fixture value")
-                .as_deref(),
-            Some(b"archived-value".as_slice())
-        );
-    }
-
-    fn write_published_fixture_upgrade_values(engine: &Engine, cloud: bool) {
-        let durability = if cloud {
-            cntryl_midge::WriteOptions::cloud_strict()
-        } else {
-            cntryl_midge::WriteOptions::sync()
+        // Assert
+        assert_compatibility_error(verification.expect_err("FORMAT 9 verify must fail"));
+        let Err(open_error) = opening else {
+            panic!("FORMAT 9 open must fail");
         };
-        for (family, key, value) in [
-            (
-                "default",
-                b"fixture/after-upgrade".as_slice(),
-                b"upgraded-default".as_slice(),
-            ),
-            (
-                "archive",
-                b"archive/after-upgrade".as_slice(),
-                b"upgraded-archive".as_slice(),
-            ),
-        ] {
-            let cf = engine
-                .get_column_family(family)
-                .expect("published fixture family");
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin post-upgrade write");
-            tx.put(key.to_vec(), value.to_vec(), None)
-                .expect("stage post-upgrade value");
-            tx.commit(durability).expect("commit post-upgrade value");
-            engine.flush_cf(&cf).expect("flush post-upgrade value");
-        }
+        assert_compatibility_error(open_error);
+        assert_eq!(
+            fs::read(temp.path().join("FORMAT")).expect("reread marker"),
+            before
+        );
     }
 
     fn assert_published_fixture_artifacts(path: &Path, cloud: bool) {
@@ -1564,51 +1502,8 @@ mod compatibility_fixtures {
         }
     }
 
-    fn assert_published_fixture_upgrade_values(engine: &Engine) {
-        for (family, key, value) in [
-            (
-                "default",
-                b"fixture/after-upgrade".as_slice(),
-                b"upgraded-default".as_slice(),
-            ),
-            (
-                "archive",
-                b"archive/after-upgrade".as_slice(),
-                b"upgraded-archive".as_slice(),
-            ),
-        ] {
-            let cf = engine
-                .get_column_family(family)
-                .expect("post-upgrade fixture family");
-            let read = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin post-upgrade fixture read");
-            assert_eq!(
-                read.get(key)
-                    .expect("read post-upgrade fixture value")
-                    .as_deref(),
-                Some(value)
-            );
-        }
-    }
-
-    fn assert_published_fixture_upgrade_values_absent(engine: &Engine) {
-        for (family, key) in [
-            ("default", b"fixture/after-upgrade".as_slice()),
-            ("archive", b"archive/after-upgrade".as_slice()),
-        ] {
-            let cf = engine
-                .get_column_family(family)
-                .expect("published fixture family");
-            let read = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin restored fixture read");
-            assert_eq!(read.get(key).expect("read restored key"), None);
-        }
-    }
-
     #[test]
-    fn should_reopen_published_v0_5_3_fixtures_given_strict_recovery_and_new_writes() {
+    fn should_refuse_published_v0_5_3_fixtures_given_the_format_break() {
         for (fixture, cloud) in [
             ("v0_5_3_published_local", false),
             ("v0_5_3_published_cloud", true),
@@ -1617,87 +1512,45 @@ mod compatibility_fixtures {
             let temp = copy_fixture_dir(fixture);
             assert_published_fixture_artifacts(temp.path(), cloud);
 
-            // Act: open the published artifacts with current Strict startup.
-            let mut engine = open_published_v0_5_3_fixture(temp.path(), cloud);
+            let before = fs::read(temp.path().join("FORMAT")).expect("read old marker");
 
-            // Assert: multiple families, values, and the stored tombstone survive.
-            assert_published_v0_5_3_fixture_state(&engine);
-            write_published_fixture_upgrade_values(&engine, cloud);
-            engine
-                .shutdown(Duration::from_secs(10))
-                .expect("shutdown after upgrade writes");
-
-            // Act: a second Strict open recovers and reads the new flushed state.
-            let mut reopened = open_published_v0_5_3_fixture(temp.path(), cloud);
+            // Act
+            let verification = cntryl_midge::StorageVerifier::verify_path(temp.path());
+            let result = Engine::open(
+                OpenOptions::local(temp.path())
+                    .build()
+                    .expect("build strict fixture options"),
+            );
 
             // Assert
-            assert_published_v0_5_3_fixture_state(&reopened);
-            assert_published_fixture_upgrade_values(&reopened);
-            reopened
-                .shutdown(Duration::from_secs(10))
-                .expect("shutdown after second fixture reopen");
-        }
-    }
-
-    #[test]
-    fn should_preserve_published_format_9_state_when_upgrading_local_metadata() {
-        // Arrange
-        let temp = copy_fixture_dir("v0_5_3_published_local");
-        let names = [
-            "manifest.snapshot.json",
-            "manifest.journal",
-            "intent_log.json",
-            "wal/LEDGER",
-            "wal/00000000000000000002.wal",
-        ];
-        let source =
-            names.map(|name| fs::read(temp.path().join(name)).expect("read legacy source"));
-        let opts = OpenOptions::local(temp.path())
-            .recovery_policy(RecoveryPolicy::Strict)
-            .build()
-            .expect("strict local upgrade options");
-
-        // Act
-        Engine::upgrade_format_9(&opts, Duration::from_secs(10))
-            .expect("upgrade published FORMAT 9 metadata");
-
-        // Assert
-        assert_eq!(
-            fs::read(temp.path().join("FORMAT")).expect("read selected format"),
-            b"midge-format-version=10\n"
-        );
-        for (name, original) in names.into_iter().zip(source) {
+            assert_compatibility_error(verification.expect_err("old fixture must fail verify"));
+            let Err(open_error) = result else {
+                panic!("old fixture must fail open");
+            };
+            assert_compatibility_error(open_error);
             assert_eq!(
-                fs::read(temp.path().join(name)).expect("read preserved legacy bytes"),
-                original,
-                "upgrade mutated {name}"
+                fs::read(temp.path().join("FORMAT")).expect("reread marker"),
+                before
             );
         }
-        let mut engine = Engine::open(opts.clone()).expect("open upgraded published fixture");
-        assert_published_v0_5_3_fixture_state(&engine);
-        write_published_fixture_upgrade_values(&engine, false);
-        engine
-            .shutdown(Duration::from_secs(10))
-            .expect("shutdown after FORMAT 10 writes");
-        let mut reopened = Engine::open(opts).expect("reopen upgraded fixture");
-        assert_published_v0_5_3_fixture_state(&reopened);
-        assert_published_fixture_upgrade_values(&reopened);
-        reopened
-            .shutdown(Duration::from_secs(10))
-            .expect("shutdown reopened upgrade fixture");
     }
 
     #[test]
-    fn should_verify_only_head_selected_metadata_when_legacy_files_remain(
+    fn should_verify_only_root_selected_metadata_when_retired_files_remain(
     ) -> cntryl_midge::MidgeResult<()> {
         // Arrange
-        let source = copy_fixture_dir("v0_5_3_published_local");
+        let source = tempfile::tempdir()?;
         let options = OpenOptions::local(source.path()).build()?;
         let timeout = Duration::from_secs(10);
-        Engine::upgrade_format_9(&options, timeout)?;
+        let mut seeded = Engine::open(options.clone())?;
+        let family = seeded.create_column_family("selected")?;
+        let mut write = seeded.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        write.put(b"key".to_vec(), b"value".to_vec(), None)?;
+        write.commit(cntryl_midge::WriteOptions::sync())?;
+        seeded.shutdown(timeout)?;
         let before = cntryl_midge::StorageVerifier::verify_path(source.path())?;
         let retired = source.path().join("manifest.snapshot.json");
-        fs::write(&retired, b"retired format nine bytes")?;
+        fs::write(&retired, b"retired metadata bytes")?;
 
         // Act
         let after = cntryl_midge::StorageVerifier::verify_path(source.path())?;
@@ -1708,13 +1561,19 @@ mod compatibility_fixtures {
         assert_eq!(after.manifest_epoch, before.manifest_epoch);
         assert_eq!(after.sst_files_verified, before.sst_files_verified);
         assert_eq!(after.health, before.health);
-        assert_eq!(online.manifest_epoch, after.manifest_epoch);
-        assert_published_v0_5_3_fixture_state(&engine);
+        // Acquiring the next writer publishes a new generation. Compare
+        // the two verifiers at that generation.
+        let active = cntryl_midge::StorageVerifier::verify_path(source.path())?;
+        assert!(online.manifest_epoch > after.manifest_epoch);
+        assert_eq!(online.manifest_epoch, active.manifest_epoch);
+        let read = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+        assert_eq!(read.get(b"key")?.as_deref(), Some(b"value".as_slice()));
+        drop(read);
         engine.shutdown(timeout)?;
-        assert_eq!(fs::read(retired)?, b"retired format nine bytes");
-        let head = source.path().join("metadata/HEAD");
+        assert_eq!(fs::read(&retired)?, b"retired metadata bytes");
+        let head = source.path().join("ROOT");
         let mut selected = fs::read(&head)?;
-        *selected.last_mut().expect("selected HEAD") ^= 1;
+        *selected.last_mut().expect("selected ROOT") ^= 1;
         fs::write(&head, &selected)?;
         assert!(cntryl_midge::StorageVerifier::verify_path(source.path()).is_err());
         assert_eq!(fs::read(head)?, selected);
@@ -1722,129 +1581,95 @@ mod compatibility_fixtures {
     }
 
     #[test]
-    fn should_restore_published_data_from_format_10_backup() {
+    fn should_restore_selected_data_from_a_fresh_format_backup() {
         // Arrange
-        let source = copy_fixture_dir("v0_5_3_published_local");
+        let source = tempfile::tempdir().expect("source database");
         let output = tempfile::tempdir().expect("backup and restore parent");
         let artifact = output.path().join("artifact");
         let restore = output.path().join("restored");
         let timeout = Duration::from_secs(10);
         let opts = OpenOptions::local(source.path()).build().unwrap();
-        Engine::upgrade_format_9(&opts, timeout).expect("upgrade published fixture");
-        let mut engine = Engine::open(opts).expect("open FORMAT 10 source");
+        let mut engine = Engine::open(opts).expect("open new-format source");
+        let family = engine.create_column_family("archives").unwrap();
+        let mut write = engine
+            .begin_tx(family.id(), cntryl_midge::TransactionMode::ReadWrite)
+            .unwrap();
+        write
+            .put(b"before".to_vec(), b"selected".to_vec(), None)
+            .unwrap();
+        write.commit(cntryl_midge::WriteOptions::sync()).unwrap();
+
+        engine
+            .flush_cf(&family)
+            .expect("publish table before capture");
 
         // Act
-        let inventory = engine
-            .backup_to(&artifact, timeout)
-            .expect("backup upgraded source");
-        write_published_fixture_upgrade_values(&engine, false);
+        let inventory = engine.backup_to(&artifact, timeout).expect("backup source");
+        let mut write = engine
+            .begin_tx(family.id(), cntryl_midge::TransactionMode::ReadWrite)
+            .unwrap();
+        write
+            .put(b"after".to_vec(), b"later".to_vec(), None)
+            .unwrap();
+        write.commit(cntryl_midge::WriteOptions::sync()).unwrap();
         engine
             .shutdown(timeout)
-            .expect("shut down source after post-backup v10 writes");
+            .expect("shut down source after post-backup writes");
         let restore_opts = OpenOptions::local(restore).build().unwrap();
-        Engine::restore_backup(&artifact, restore_opts.clone()).expect("restore FORMAT 10 backup");
-        let mut restored = Engine::open(restore_opts).expect("open restored FORMAT 10 data");
+        Engine::restore_backup(&artifact, restore_opts.clone()).expect("restore backup");
+        let mut restored = Engine::open(restore_opts).expect("open restored data");
 
         // Assert
-        assert_eq!(inventory.database_format_version, 10);
+        assert_eq!(inventory.database_format_version, 12);
+        assert!(inventory.objects.iter().any(|object| object.path == "CUT"));
         assert!(inventory
             .objects
             .iter()
-            .any(|object| object.path == "wal/LEDGER"));
+            .all(|object| object.path != "ROOT" && object.path != "wal/LEDGER"));
         assert!(inventory
             .objects
             .iter()
-            .any(|object| object.path.starts_with("sst/")));
-        assert_published_v0_5_3_fixture_state(&restored);
-        assert_published_fixture_upgrade_values_absent(&restored);
+            .any(|object| Path::new(&object.path)
+                .extension()
+                .is_some_and(|ext| ext == "sst")
+                && !object.path.contains('/')));
+        let family = restored
+            .get_column_family("archives")
+            .expect("restored family");
+        let read = restored
+            .begin_tx(family.id(), cntryl_midge::TransactionMode::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            read.get(b"before").unwrap().as_deref(),
+            Some(b"selected".as_slice())
+        );
+        assert_eq!(read.get(b"after").unwrap(), None);
+        drop(read);
         restored.shutdown(timeout).expect("shut down restored data");
     }
 
     #[test]
-    fn should_recover_published_cloudsim_data_after_format_10_upgrade() {
+    fn should_refuse_published_format_nine_cloudsim_before_recovery() {
         // Arrange
         let source = copy_fixture_dir("v0_5_3_published_cloud");
-        let cloud_options = |path: &Path| {
-            OpenOptions::cloud_simulated(path, "midge-fixtures", "published-v0.5.3")
-                .recovery_policy(RecoveryPolicy::Strict)
+        let before = fs::read(source.path().join("FORMAT")).expect("read old marker");
+        let options =
+            OpenOptions::cloud_simulated(source.path(), "midge-fixtures", "published-v0.5.3")
                 .build()
-                .expect("strict CloudSim options")
-        };
-        let fresh_cache = |prior: &Path| {
-            let temp = tempfile::tempdir().expect("new cloud cache");
-            copy_dir_recursive(&prior.join("cloud_store"), &temp.path().join("cloud_store"))
-                .expect("retain only the simulated provider data");
-            temp
-        };
-        let timeout = Duration::from_secs(30);
+                .expect("strict CloudSim options");
 
         // Act
-        Engine::upgrade_format_9(&cloud_options(source.path()), timeout)
-            .expect("upgrade published cloud metadata");
-        let first = fresh_cache(source.path());
-        let mut engine = Engine::open(cloud_options(first.path())).expect("recover upgraded cloud");
-        assert_published_v0_5_3_fixture_state(&engine);
-        // Six flushes require reusing the three durable cloud staging slots.
-        for _ in 0..3 {
-            write_published_fixture_upgrade_values(&engine, true);
-        }
-        engine.shutdown(timeout).expect("shut down upgraded cloud");
-        let second = fresh_cache(first.path());
-        let mut reopened =
-            Engine::open(cloud_options(second.path())).expect("recover post-upgrade provider data");
+        let result = Engine::open(options);
 
         // Assert
+        let Err(error) = result else {
+            panic!("FORMAT 9 CloudSim must be refused");
+        };
+        assert_compatibility_error(error);
         assert_eq!(
-            fs::read(second.path().join("FORMAT")).expect("hydrated FORMAT"),
-            b"midge-format-version=10\n"
+            fs::read(source.path().join("FORMAT")).expect("reread marker"),
+            before
         );
-        assert_published_v0_5_3_fixture_state(&reopened);
-        assert_published_fixture_upgrade_values(&reopened);
-        reopened
-            .shutdown(timeout)
-            .expect("shut down upgraded recovery");
-    }
-
-    #[test]
-    fn should_restore_format_9_from_backup_after_format_10_writes() {
-        // Arrange
-        let source = copy_fixture_dir("v0_5_3_published_local");
-        let destination = tempfile::tempdir().expect("backup and restore workspace");
-        let artifact = destination.path().join("legacy-backup");
-        let options = OpenOptions::local(source.path())
-            .build()
-            .expect("source options");
-        let restored_root = destination.path().join("restored");
-        let restored_options = OpenOptions::local(&restored_root)
-            .build()
-            .expect("restore options");
-        let timeout = Duration::from_secs(30);
-        let mut original = Engine::open(options.clone()).expect("open original FORMAT 9");
-        original
-            .backup_to(&artifact, timeout)
-            .expect("capture rollback backup");
-        original
-            .shutdown(timeout)
-            .expect("release the original writer lease");
-
-        // Act
-        Engine::upgrade_format_9(&options, timeout).expect("upgrade after backup");
-        let mut upgraded = Engine::open(options).expect("open upgraded source");
-        write_published_fixture_upgrade_values(&upgraded, false);
-        upgraded
-            .shutdown(timeout)
-            .expect("close after FORMAT 10 writes");
-        Engine::restore_backup(&artifact, restored_options.clone()).expect("restore FORMAT 9");
-        let mut restored = Engine::open(restored_options).expect("reopen restored FORMAT 9");
-
-        // Assert
-        assert_eq!(
-            fs::read(restored_root.join("FORMAT")).expect("restored marker"),
-            b"midge-format-version=9\n"
-        );
-        assert_published_v0_5_3_fixture_state(&restored);
-        assert_published_fixture_upgrade_values_absent(&restored);
-        restored.shutdown(timeout).expect("close restored FORMAT 9");
     }
 
     #[test]
@@ -1858,7 +1683,6 @@ mod compatibility_fixtures {
             .expect_err("format 3 fixture must fail verify");
         let Err(open_error) = Engine::open(
             OpenOptions::local(temp.path())
-                .recovery_policy(RecoveryPolicy::Strict)
                 .build()
                 .expect("build options"),
         ) else {
@@ -1878,182 +1702,83 @@ mod compatibility_fixtures {
 
     #[test]
     fn should_reject_populated_v8_fixture_when_format_nine_has_no_migration() {
-        for policy in [RecoveryPolicy::Strict, RecoveryPolicy::Salvage] {
-            // Arrange
-            let temp = copy_fixture_dir("v8_populated_v4_sst_db");
-            let before = fs::read(temp.path().join("FORMAT")).expect("read old marker");
+        // Arrange
+        let temp = copy_fixture_dir("v8_populated_v4_sst_db");
+        let before = fs::read(temp.path().join("FORMAT")).expect("read old marker");
 
-            // Act
-            let result = Engine::open(
-                OpenOptions::local(temp.path())
-                    .recovery_policy(policy)
-                    .build()
-                    .expect("build options"),
-            );
-
-            // Assert
-            match result {
-                Err(error) => assert_compatibility_error(error),
-                Ok(_) => panic!("format 8 must be rejected under {policy:?}"),
-            }
-            assert_eq!(
-                fs::read(temp.path().join("FORMAT")).expect("read retained marker"),
-                before
-            );
-        }
-    }
-
-    #[test]
-    fn should_reject_format_nine_sst_v4_data_under_every_recovery_policy() {
-        for policy in [RecoveryPolicy::Strict, RecoveryPolicy::Salvage] {
-            // Arrange: its database marker and metadata codec are current;
-            // only the checksummed SST footer names the unsupported layout.
-            let temp = copy_fixture_dir("v9_populated_v4_sst_db");
-            let marker = fs::read(temp.path().join("FORMAT")).unwrap();
-            let sst = temp.path().join("sst/000000_00_00000000000000000001.sst");
-            let before = fs::read(&sst).unwrap();
-            // Act
-            let verification = cntryl_midge::StorageVerifier::verify_path(temp.path());
-            let opened = Engine::open(
-                OpenOptions::local(temp.path())
-                    .recovery_policy(policy)
-                    .build()
-                    .unwrap(),
-            );
-            // Assert
-            assert!(
-                matches!(verification, Err(MidgeError::CompatibilityError(ref message)) if message.contains("SST format version 4") && message.contains("V5")),
-                "{verification:?}"
-            );
-            let error = match opened {
-                Err(error) => error,
-                Ok(mut engine) => {
-                    let cf = engine.get_column_family("default").unwrap();
-                    let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
-                    let error = read
-                        .get(b"fixture/alpha")
-                        .expect_err("V4 reader must fail explicitly");
-                    drop(read);
-                    engine.shutdown(Duration::from_secs(5)).unwrap();
-                    error
-                }
-            };
-            assert!(
-                matches!(error, MidgeError::CompatibilityError(ref message) if message.contains("SST format version 4") && message.contains("V5"))
-            );
-            assert_eq!(fs::read(temp.path().join("FORMAT")).unwrap(), marker);
-            assert_eq!(fs::read(sst).unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn should_reject_manifest_bounds_when_valid_sst_summary_disagrees() {
-        // Arrange: the release fixture has a valid SST and a readable point value.
-        let baseline = copy_fixture_dir("v9_populated_v5_sst_db");
-        let baseline_report = cntryl_midge::StorageVerifier::verify_path(baseline.path())
-            .expect("verify unmodified fixture");
-        assert_eq!(baseline_report.health, EngineHealth::Healthy);
-        let mut baseline_engine = Engine::open(
-            OpenOptions::local(baseline.path())
-                .recovery_policy(RecoveryPolicy::Strict)
+        // Act
+        let result = Engine::open(
+            OpenOptions::local(temp.path())
                 .build()
-                .expect("build baseline options"),
-        )
-        .expect("open unmodified fixture");
-        let cf = baseline_engine
-            .get_column_family("default")
-            .expect("fixture column family");
-        let read = baseline_engine
-            .begin_tx(cf.id(), TransactionMode::ReadOnly)
-            .expect("begin baseline read");
-        assert_eq!(
-            read.get(b"fixture/alpha")
-                .expect("read baseline point")
-                .as_deref(),
-            Some(b"value-alpha".as_slice())
+                .expect("build options"),
         );
-        drop(read);
-        baseline_engine
-            .shutdown(Duration::from_secs(5))
-            .expect("shutdown baseline engine");
 
-        for wrong_key_bounds in [true, false] {
-            let temp = copy_fixture_dir("v9_populated_v5_sst_db");
-            {
-                let name = "manifest.snapshot.json";
-                let path = temp.path().join(name);
-                if wrong_key_bounds {
-                    alter_binary_manifest_fixture(&path, "smallest_key", None);
-                    alter_binary_manifest_fixture(&path, "largest_key", None);
-                    alter_binary_manifest_fixture(&path, "key_bounds_complete", Some(0xc3));
-                } else {
-                    alter_binary_manifest_fixture(&path, "smallest_seq", Some(99));
-                    alter_binary_manifest_fixture(&path, "largest_seq", Some(99));
-                }
-            }
-
-            // Act: SST bytes and their recorded size and CRC are unchanged.
-            let result = cntryl_midge::StorageVerifier::verify_path(temp.path());
-
-            // Assert: neither incorrect key bounds nor sequence bounds can pass.
-            assert!(
-                matches!(result, Err(MidgeError::Corruption(_))),
-                "wrong_key_bounds={wrong_key_bounds}: {result:?}"
-            );
-        }
+        // Assert
+        let Err(error) = result else {
+            panic!("format 8 must be refused");
+        };
+        assert_compatibility_error(error);
+        assert_eq!(
+            fs::read(temp.path().join("FORMAT")).expect("read retained marker"),
+            before
+        );
     }
 
     #[test]
-    fn should_verify_manifest_key_bounds_according_to_trust_state() {
-        for complete in [true, false] {
-            // Arrange: complete bounds agree with the SST; older advisory bounds
-            // may disagree without hiding a point key from readers.
-            let temp = copy_fixture_dir("v9_populated_v5_sst_db");
-            {
-                let name = "manifest.snapshot.json";
-                let path = temp.path().join(name);
-                alter_binary_manifest_fixture(
-                    &path,
-                    "key_bounds_complete",
-                    Some(if complete { 0xc3 } else { 0xc2 }),
-                );
-                if !complete {
-                    alter_binary_manifest_fixture(&path, "smallest_key", None);
-                    alter_binary_manifest_fixture(&path, "largest_key", None);
-                }
-            }
+    fn should_refuse_format_nine_before_inspecting_its_sst() {
+        // Arrange
+        let temp = copy_fixture_dir("v9_populated_v4_sst_db");
+        let marker = fs::read(temp.path().join("FORMAT")).unwrap();
+        let sst = temp.path().join("sst/000000_00_00000000000000000001.sst");
+        let before = fs::read(&sst).unwrap();
 
-            // Act
-            let report = cntryl_midge::StorageVerifier::verify_path(temp.path())
-                .expect("valid complete or advisory bounds must verify");
-            let mut engine = Engine::open(
-                OpenOptions::local(temp.path())
-                    .recovery_policy(RecoveryPolicy::Strict)
-                    .build()
-                    .expect("build fixture options"),
-            )
-            .expect("open fixture");
-            let cf = engine
-                .get_column_family("default")
-                .expect("fixture column family");
-            let read = engine
-                .begin_tx(cf.id(), TransactionMode::ReadOnly)
-                .expect("begin fixture read");
+        // Act
+        let verification = cntryl_midge::StorageVerifier::verify_path(temp.path());
+        let opened = Engine::open(OpenOptions::local(temp.path()).build().unwrap());
 
-            // Assert
-            assert_eq!(report.health, EngineHealth::Healthy);
-            assert_eq!(
-                read.get(b"fixture/alpha")
-                    .expect("read point through fixture")
-                    .as_deref(),
-                Some(b"value-alpha".as_slice()),
-                "complete={complete}"
-            );
-            drop(read);
-            engine
-                .shutdown(Duration::from_secs(5))
-                .expect("shutdown fixture engine");
-        }
+        // Assert
+        assert_compatibility_error(verification.expect_err("old format must be refused"));
+        let Err(open_error) = opened else {
+            panic!("old format must be refused");
+        };
+        assert_compatibility_error(open_error);
+        assert_eq!(fs::read(temp.path().join("FORMAT")).unwrap(), marker);
+        assert_eq!(fs::read(sst).unwrap(), before);
+    }
+
+    #[test]
+    fn should_detect_damage_to_selected_metadata_in_a_fresh_format() {
+        // Arrange
+        let temp = tempfile::tempdir().expect("database directory");
+        let options = OpenOptions::local(temp.path()).build().expect("options");
+        let mut engine = Engine::open(options).expect("open database");
+        let family = engine
+            .create_column_family("selected")
+            .expect("create family");
+        let mut write = engine
+            .begin_tx(family.id(), TransactionMode::ReadWrite)
+            .expect("begin write");
+        write
+            .put(b"key".to_vec(), b"value".to_vec(), None)
+            .expect("put");
+        write
+            .commit(cntryl_midge::WriteOptions::sync())
+            .expect("commit");
+        engine.shutdown(Duration::from_secs(5)).expect("shutdown");
+
+        // Act
+        let head = temp.path().join("ROOT");
+        let mut selected = fs::read(&head).expect("read selected metadata head");
+        *selected.last_mut().expect("nonempty ROOT") ^= 1;
+        fs::write(&head, &selected).expect("corrupt selected ROOT");
+        let result = cntryl_midge::StorageVerifier::verify_path(temp.path());
+
+        // Assert
+        assert!(
+            result.is_err(),
+            "corrupt selected metadata must fail verification"
+        );
+        assert_eq!(fs::read(head).expect("reread selected ROOT"), selected);
     }
 
     #[test]
@@ -2066,7 +1791,6 @@ mod compatibility_fixtures {
             .expect_err("V2 verify must fail");
         let Err(open_error) = Engine::open(
             OpenOptions::local(temp.path())
-                .recovery_policy(RecoveryPolicy::Strict)
                 .build()
                 .expect("build options"),
         ) else {
@@ -2079,40 +1803,38 @@ mod compatibility_fixtures {
     }
 
     #[test]
-    fn should_reject_v10_fixture_without_selected_head_when_reopening() {
+    fn should_reject_format_ten_fixture_after_the_hard_break() {
         // Arrange
         let temp = copy_fixture_dir("future_v10");
 
         // Act
         let verify_error = cntryl_midge::StorageVerifier::verify_path(temp.path())
-            .expect_err("FORMAT 10 fixture without HEAD should fail verify");
-        assert!(verify_error.to_string().contains("FORMAT 10 head"));
+            .expect_err("FORMAT 10 fixture must fail verify");
 
         let Err(open_error) = Engine::open(
             OpenOptions::local(temp.path())
-                .recovery_policy(RecoveryPolicy::Strict)
                 .build()
                 .expect("build options"),
         ) else {
-            panic!("FORMAT 10 fixture without HEAD should fail open");
+            panic!("FORMAT 10 fixture must fail open");
         };
         // Assert
-        assert!(open_error.to_string().contains("FORMAT 10 head"));
+        assert_compatibility_error(verify_error);
+        assert_compatibility_error(open_error);
     }
 
     #[test]
-    fn should_reject_future_v11_fixture_when_reopening() {
+    fn should_reject_future_v13_fixture_when_reopening() {
         // Arrange
         let temp = copy_fixture_dir("future_v10");
-        std::fs::write(temp.path().join("FORMAT"), b"midge-format-version=11\n")
-            .expect("write future FORMAT 11 marker");
+        std::fs::write(temp.path().join("FORMAT"), b"midge-format-version=13\n")
+            .expect("write future FORMAT 13 marker");
 
         // Act
         let verify_error = cntryl_midge::StorageVerifier::verify_path(temp.path())
             .expect_err("future fixture should fail verify");
         let Err(open_error) = Engine::open(
             OpenOptions::local(temp.path())
-                .recovery_policy(RecoveryPolicy::Strict)
                 .build()
                 .expect("build options"),
         ) else {

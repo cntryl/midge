@@ -1,15 +1,9 @@
-//! Keep an accepted publication in flight after one of its phases failed.
+//! Keep an accepted publication that could not be handed to its worker.
 //!
-//! Its local intent, and possibly its manifest edit, already name this
-//! compaction, so only the same publication can settle it. Each phase copies
-//! the current control state under a new metadata cut, so running a phase again
-//! is safe whether or not the failed attempt reached the store. Until it
-//! settles, the publication keeps its slot: no other compaction can publish,
-//! and its inputs stay owned.
-use super::{
-    CompactionCoordinator, CompactionPublishPhase, EventLoop, MidgeError,
-    PendingCompactionPublication,
-};
+//! Nothing was submitted, so trying again is safe. Until it settles, the
+//! publication keeps its slot: no other compaction can publish, and its inputs
+//! stay owned.
+use super::{CompactionCoordinator, EventLoop, MidgeError, PendingCompactionPublication};
 use crate::runtime::retry_schedule::RetrySchedule;
 use std::time::Duration;
 
@@ -53,14 +47,18 @@ impl PhaseRetry {
 }
 
 impl PendingCompactionPublication {
-    /// The phase that failed, while it waits for its next attempt.
-    pub(in crate::runtime::event_loop) fn waiting_phase(&self) -> Option<CompactionPublishPhase> {
-        self.phase_retry.waiting.then_some(self.expected_phase)
+    pub(super) fn accepts(&self, completion: &super::CompactionPublishCompletion) -> bool {
+        self.token == completion.token && self.capture_retry.is_none() && !self.phase_retry.waiting
+    }
+
+    /// Whether it waits for its next attempt.
+    pub(in crate::runtime::event_loop) fn waits_for_retry(&self) -> bool {
+        self.phase_retry.waiting
     }
 
     /// Set when a failed phase runs again, so a test can look at the kept
     /// publication before the background retry finishes it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(in crate::runtime::event_loop) fn retry_phase_in_for_test(&mut self, delay: Duration) {
         if self.phase_retry.waiting {
             self.phase_retry.schedule.defer_for(delay);
@@ -69,20 +67,12 @@ impl PendingCompactionPublication {
 }
 
 impl CompactionCoordinator {
-    /// Keep the pending publication and run `phase` again later. Returns false
-    /// when only a reopen can settle it: this process lost its authority, or
-    /// is shutting down. An unsettled column-family change also refuses the
-    /// phase, but only until the engine has settled it.
-    pub(super) fn retry_failed_phase(
-        event_loop: &mut EventLoop,
-        phase: CompactionPublishPhase,
-        error: &MidgeError,
-    ) -> bool {
+    /// Keep the pending publication and submit it again later. Returns false
+    /// when admission is impossible, authority is lost or shutdown has begun.
+    pub(super) fn retry_failed_publication(event_loop: &mut EventLoop, error: &MidgeError) -> bool {
         let refused =
             matches!(error, MidgeError::Fenced(_)) || event_loop.check_lease_health().is_err();
-        if event_loop.shutdown.shutting_down
-            || (refused && !event_loop.awaits_column_family_change())
-        {
+        if event_loop.shutdown.shutting_down || refused {
             return false;
         }
         let writer_epoch = event_loop.authority.fencing.writer_epoch;
@@ -94,22 +84,22 @@ impl CompactionCoordinator {
         else {
             return false;
         };
-        pending.expected_phase = phase;
+        if pending.capture_exceeds_capacity(error) {
+            return false;
+        }
         pending.capture_retry = None;
         // The caller is answered below. Its deadline must not end this work.
         pending.manual_deadline = None;
         pending.phase_retry.failed();
         tracing::warn!(
             %error,
-            ?phase,
             retry_after = ?pending.phase_retry.remaining(),
             "compaction publication failed; keeping it to try again"
         );
         let owner = Self::publication_owner(&pending.token);
         event_loop.publication.publication_gate.release(&owner);
         Self::record_compaction_failure(event_loop);
-        let answer = Self::phase_failure_for_caller(phase, error);
-        Self::fail_pending_compaction_waits(event_loop, &answer);
+        Self::fail_pending_compaction_waits(event_loop, error);
         event_loop.restore_publication_deferred_message();
         event_loop.schedule_next_flush_worker();
         event_loop.drain_auto_flush_memtables();
@@ -117,32 +107,19 @@ impl CompactionCoordinator {
         true
     }
 
-    pub(super) fn phase_failure_for_caller(
-        phase: CompactionPublishPhase,
-        error: &MidgeError,
-    ) -> MidgeError {
-        if phase != CompactionPublishPhase::IntentCleared || matches!(error, MidgeError::Timeout(_))
-        {
-            return error.replay();
-        }
-        MidgeError::Internal(format!(
-            "failed to mirror cleared compaction publication intent: {error}"
-        ))
-    }
-
-    /// Give up a waiting publication because no later attempt can run. Its
-    /// durable intent lets the next open settle it.
-    pub(in crate::runtime::event_loop) fn abandon_waiting_phase(event_loop: &mut EventLoop) {
-        let Some((phase, request_id)) = event_loop
+    /// Give up a waiting publication because no later attempt can run.
+    pub(in crate::runtime::event_loop) fn abandon_waiting_publication(event_loop: &mut EventLoop) {
+        let Some(request_id) = event_loop
             .publication
             .compaction_publication
             .get()
-            .and_then(|pending| Some((pending.waiting_phase()?, pending.token.request_id)))
+            .filter(|pending| pending.waits_for_retry())
+            .map(|pending| pending.token.request_id)
         else {
             return;
         };
         // A sibling can have started, and been selected, since the failure.
-        if !Self::select_publication_compute_owner(event_loop, phase, request_id) {
+        if !Self::select_publication_compute_owner(event_loop, request_id) {
             return;
         }
         Self::finish_failed_publication(

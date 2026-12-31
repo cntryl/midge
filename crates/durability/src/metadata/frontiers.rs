@@ -92,7 +92,7 @@ impl FlushFrontiers {
         Ok(())
     }
 
-    pub(super) fn set_validated(&mut self, cf_id: u32, value: FamilyFrontier) {
+    pub(crate) fn set_validated(&mut self, cf_id: u32, value: FamilyFrontier) {
         self.through.insert(
             cf_id,
             match value {
@@ -112,14 +112,14 @@ struct FrontierRow {
 
 impl Serialize for FlushFrontiers {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.through
-            .iter()
-            .map(|(&cf_id, &through_sequence)| FrontierRow {
-                cf_id,
-                through_sequence,
-            })
-            .collect::<Vec<_>>()
-            .serialize(serializer)
+        serializer.collect_seq(
+            self.through
+                .iter()
+                .map(|(&cf_id, &through_sequence)| FrontierRow {
+                    cf_id,
+                    through_sequence,
+                }),
+        )
     }
 }
 

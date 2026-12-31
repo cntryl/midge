@@ -1,30 +1,14 @@
-//! Inspect persisted V5 blocks rather than inferring GC from read absence.
-use cntryl_midge::__internal::{
-    codec::decompress_block_with_trailer,
-    sst::{
-        decoder::validate_data_block,
-        encoding,
-        types::{decode_range_tombstones, Footer},
-    },
-    types::EntryType,
-};
+//! Inspect verified V12 point and range pages in the selected cloud tables.
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::io::{FsPath, ReadFs, RealFs};
+use cntryl_midge_core::types::KeyState;
+use cntryl_midge_table::sst::v12::Reader;
 use std::path::Path;
 
-fn u64_at(bytes: &[u8], offset: usize) -> usize {
-    usize::try_from(u64::from_le_bytes(
-        bytes[offset..offset + 8].try_into().unwrap(),
-    ))
-    .unwrap()
-}
-
-fn block(bytes: &[u8], offset: usize, size: usize) -> bytes::Bytes {
-    decompress_block_with_trailer(&bytes[offset + 4..offset + size]).unwrap()
-}
-
 pub(super) fn tombstone_sequences(root: &Path, engine: &cntryl_midge::Engine, cf: u32) -> Vec<u64> {
+    let fs = RealFs::open_existing(root.join("cloud_store/sst")).unwrap();
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
     let mut sequences = Vec::new();
-    // Read only authoritative outputs; obsolete inputs can be deleted
-    // asynchronously after compact_all returns.
     for file in engine
         .metrics()
         .get_storage_layout()
@@ -34,52 +18,32 @@ pub(super) fn tombstone_sequences(root: &Path, engine: &cntryl_midge::Engine, cf
         .flat_map(|level| &level.files)
         .filter(|file| file.cf_id == cf)
     {
-        let bytes = std::fs::read(root.join("cloud_store/sst").join(&file.name)).unwrap();
-        let footer = Footer::decode(&bytes[bytes.len() - 84..]).unwrap();
-        let index = block(
-            &bytes,
-            usize::try_from(footer.index_handle.offset).unwrap(),
-            usize::try_from(footer.index_handle.size).unwrap(),
-        );
-        let mut pos = 0;
-        while pos < index.len() {
-            let key_len =
-                usize::try_from(u32::from_le_bytes(index[pos..pos + 4].try_into().unwrap()))
-                    .unwrap();
-            pos += 4 + key_len;
-            let data = block(&bytes, u64_at(&index, pos), u64_at(&index, pos + 8));
-            pos += 16;
-            validate_data_block(&data).unwrap();
-            let restart_count = usize::try_from(u32::from_le_bytes(
-                data[data.len() - 4..].try_into().unwrap(),
-            ))
-            .unwrap();
-            let data_end = data.len() - 4 - restart_count * 4;
-            let mut cursor = 0;
-            while cursor < data_end {
-                let (entry, next) = encoding::decode(&data[..data_end], cursor).unwrap();
-                if entry.entry_type == EntryType::Delete {
-                    sequences.push(entry.sequence);
+        let suffix = file
+            .name
+            .strip_suffix(".sst")
+            .unwrap()
+            .rsplit_once('-')
+            .unwrap()
+            .1;
+        let mut table = [0; 16];
+        hex::decode_to_slice(suffix, &mut table).unwrap();
+        let input = fs.open_read(&FsPath::new(&file.name)).unwrap();
+        let reader = Reader::open(input, table, cf, memory.clone().into()).unwrap();
+        reader.verify().unwrap();
+        reader
+            .visit_points(false, |_, state| {
+                if let KeyState::Tombstone(sequence) = state {
+                    sequences.push(sequence);
                 }
-                cursor = next;
-            }
-        }
-        let metadata = block(
-            &bytes,
-            usize::try_from(footer.meta_index_handle.offset).unwrap(),
-            usize::try_from(footer.meta_index_handle.size).unwrap(),
-        );
-        // V5 metadata stores its optional range block handle at bytes 8..24.
-        let size = u64_at(&metadata, 16);
-        if size != 0 {
-            let ranges = block(&bytes, u64_at(&metadata, 8), size);
-            sequences.extend(
-                decode_range_tombstones(&ranges)
-                    .unwrap()
-                    .iter()
-                    .map(|t| t.seq),
-            );
-        }
+                Ok(true)
+            })
+            .unwrap();
+        reader
+            .visit_ranges(false, |range| {
+                sequences.push(range.seq);
+                Ok(true)
+            })
+            .unwrap();
     }
     sequences.sort_unstable();
     sequences.dedup();

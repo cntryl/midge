@@ -1,9 +1,10 @@
 use super::{ensure_compaction_not_aborted, CompactionVersion};
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 #[cfg(test)]
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_core::types::{EntryType, RangeTombstone};
-use cntryl_midge_table::sst::traits::{RawSstVersionCursor, SstFactory};
+use cntryl_midge_table::sst::traits::{RawRangeCursor, RawSstVersionCursor, SstFactory};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::path::Path;
@@ -256,85 +257,151 @@ pub(super) fn collect_reader_input(
     })
 }
 
-/// One end of a range tombstone, named by its position in the file.
-#[derive(Clone, Copy)]
-struct RangeBound {
-    tombstone: u32,
+/// A start awaiting emission becomes a live end without another allocation.
+struct RangeEdge {
+    range: RangeTombstone,
     is_start: bool,
+    charge: ResourceReservation,
 }
 
-/// The start and end events of one file's range tombstones in merge order.
-///
-/// Only positions are sorted. A tombstone is copied when its event becomes the
-/// merge head, which charges that copy, so a file with many range deletes does
-/// not need several times their size while it is merged.
+impl RangeEdge {
+    fn key(&self) -> &[u8] {
+        if self.is_start {
+            &self.range.start
+        } else {
+            &self.range.end
+        }
+    }
+}
+
+impl Ord for RangeEdge {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .key()
+            .cmp(self.key())
+            .then_with(|| other.is_start.cmp(&self.is_start))
+            .then_with(|| self.range.seq.cmp(&other.range.seq))
+            .then_with(|| other.range.start.cmp(&self.range.start))
+            .then_with(|| other.range.end.cmp(&self.range.end))
+    }
+}
+
+impl PartialOrd for RangeEdge {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RangeEdge {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_start == other.is_start && self.range == other.range
+    }
+}
+
+impl Eq for RangeEdge {}
+
+/// Keep the current group of equal starts and the ends still in flight.
+/// A long run of disjoint ranges needs only one slot regardless of file size.
 struct RangeEvents {
-    tombstones: Vec<RangeTombstone>,
-    bounds: std::iter::Peekable<std::vec::IntoIter<RangeBound>>,
-    _reservation: cntryl_midge_core::common::resource_budget::ResourceReservation,
+    starts: std::iter::Peekable<RawRangeCursor>,
+    pending: BinaryHeap<RangeEdge>,
+    budget: ResourceBudget,
+    slots: ResourceReservation,
+    yielded: Option<ResourceReservation>,
 }
 
 impl RangeEvents {
-    fn new(
-        tombstones: Vec<RangeTombstone>,
-        budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
-    ) -> MidgeResult<Self> {
-        let count = u32::try_from(tombstones.len()).map_err(|_| {
-            MidgeError::ResourceLimit("SST holds too many range tombstones to merge".into())
-        })?;
-        let reservation = budget.reserve(
-            tombstones
-                .len()
-                .saturating_mul(2 * std::mem::size_of::<RangeBound>()),
-            "range tombstone events",
-        )?;
-        let mut bounds = Vec::with_capacity(tombstones.len().saturating_mul(2));
-        for tombstone in 0..count {
-            bounds.extend([true, false].map(|is_start| RangeBound {
-                tombstone,
-                is_start,
-            }));
-        }
-        // The position decides last, so the in-place sort is deterministic.
-        bounds.sort_unstable_by(|left, right| {
-            let (left_key, left_rank, left_seq) = Self::order(&tombstones, *left);
-            let (right_key, right_rank, right_seq) = Self::order(&tombstones, *right);
-            left_key
-                .cmp(right_key)
-                .then_with(|| left_rank.cmp(&right_rank))
-                .then_with(|| right_seq.cmp(&left_seq))
-                .then_with(|| left.tombstone.cmp(&right.tombstone))
-        });
+    fn new(starts: RawRangeCursor, budget: &ResourceBudget) -> MidgeResult<Self> {
         Ok(Self {
-            tombstones,
-            bounds: bounds.into_iter().peekable(),
-            _reservation: reservation,
+            starts: starts.peekable(),
+            pending: BinaryHeap::new(),
+            budget: budget.clone(),
+            slots: budget.reserve(0, "range event heap")?,
+            yielded: None,
         })
     }
 
-    /// Key, kind rank and sequence of the event, as in [`CompactionEvent`].
-    fn order(tombstones: &[RangeTombstone], bound: RangeBound) -> (&[u8], u8, u64) {
-        let tombstone = &tombstones[bound.tombstone as usize];
-        if bound.is_start {
-            (&tombstone.start, 1, tombstone.seq)
-        } else {
-            (&tombstone.end, 0, tombstone.seq)
+    fn peek_key(&mut self) -> MidgeResult<Option<&[u8]>> {
+        let pending = self.pending.peek().map(RangeEdge::key);
+        match self.starts.peek() {
+            Some(Ok(start)) => {
+                let key = start.start.as_slice();
+                Ok(Some(pending.map_or(key, |end| end.min(key))))
+            }
+            Some(Err(error)) => Err(error.replay()),
+            None => Ok(pending),
         }
     }
 
-    fn peek_key(&mut self) -> Option<&[u8]> {
-        let bound = *self.bounds.peek()?;
-        Some(Self::order(&self.tombstones, bound).0)
+    fn push_start(&mut self, range: RangeTombstone) -> MidgeResult<()> {
+        if range.start >= range.end {
+            return Err(MidgeError::Corruption("invalid compaction range".into()));
+        }
+        if self.pending.len() == self.pending.capacity() {
+            let capacity = self.pending.capacity().saturating_mul(2).max(1);
+            self.slots.resize(
+                capacity.saturating_mul(std::mem::size_of::<RangeEdge>()),
+                "range event heap",
+            )?;
+            self.pending.reserve_exact(capacity - self.pending.len());
+        }
+        let charge = self.budget.reserve(
+            range.start.capacity().saturating_add(range.end.capacity()),
+            "live range bounds",
+        )?;
+        self.pending.push(RangeEdge {
+            range,
+            is_start: true,
+            charge,
+        });
+        Ok(())
     }
 
-    fn next_event(&mut self) -> Option<CompactionEvent> {
-        let bound = self.bounds.next()?;
-        let tombstone = self.tombstones[bound.tombstone as usize].clone();
-        Some(if bound.is_start {
-            CompactionEvent::RangeStart(tombstone)
-        } else {
-            CompactionEvent::RangeEnd(tombstone)
-        })
+    fn load_starts(&mut self) -> MidgeResult<()> {
+        let Some(Ok(start)) = self.starts.peek() else {
+            return Ok(());
+        };
+        // Exclusive ends precede starts at the same key.
+        if self
+            .pending
+            .peek()
+            .is_some_and(|edge| edge.key() <= start.start.as_slice())
+        {
+            return Ok(());
+        }
+        while let Some(range) = self.starts.next().transpose()? {
+            self.push_start(range)?;
+            let Some(Ok(next)) = self.starts.peek() else {
+                break;
+            };
+            if self
+                .pending
+                .peek()
+                .is_none_or(|edge| edge.key() != next.start.as_slice())
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_event(&mut self) -> MidgeResult<Option<CompactionEvent>> {
+        self.load_starts()?;
+        let Some(mut edge) = self.pending.pop() else {
+            return Ok(None);
+        };
+        if !edge.is_start {
+            self.yielded = Some(edge.charge);
+            return Ok(Some(CompactionEvent::RangeEnd(edge.range)));
+        }
+        self.yielded = Some(
+            self.budget
+                .reserve(edge.charge.bytes(), "range start handoff")?,
+        );
+        let event = CompactionEvent::RangeStart(edge.range.clone());
+        edge.is_start = false;
+        self.pending.push(edge);
+        Ok(Some(event))
     }
 }
 
@@ -350,14 +417,10 @@ impl SstEventCursor {
         filename: &str,
         budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
     ) -> MidgeResult<Self> {
-        let mut reader = sst_factory.open_for_compaction(Path::new(filename), budget.clone())?;
-        let range_events = RangeEvents::new(reader.take_range_tombstones(), budget)?;
-        let versions = reader
-            .raw_version_cursor_with_budget(None, None, Some(budget.clone()))?
-            .peekable();
+        let input = sst_factory.open_compaction_cursors(Path::new(filename), budget.clone())?;
         Ok(Self {
-            range_events,
-            versions,
+            range_events: RangeEvents::new(input.ranges, budget)?,
+            versions: input.versions.peekable(),
         })
     }
 }
@@ -366,9 +429,14 @@ impl Iterator for SstEventCursor {
     type Item = MidgeResult<CompactionEvent>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match (self.range_events.peek_key(), self.versions.peek()) {
+        self.range_events.yielded = None;
+        let range = match self.range_events.peek_key() {
+            Ok(range) => range,
+            Err(error) => return Some(Err(error)),
+        };
+        match (range, self.versions.peek()) {
             (None, None) => None,
-            (Some(_), None) => self.range_events.next_event().map(Ok),
+            (Some(_), None) => self.range_events.next_event().transpose(),
             (None, Some(_)) => self
                 .versions
                 .next()
@@ -376,7 +444,7 @@ impl Iterator for SstEventCursor {
             // Both range events of a key precede its versions.
             (Some(event_key), Some(Ok(version))) => {
                 if event_key <= version.key.as_slice() {
-                    self.range_events.next_event().map(Ok)
+                    self.range_events.next_event().transpose()
                 } else {
                     self.versions
                         .next()

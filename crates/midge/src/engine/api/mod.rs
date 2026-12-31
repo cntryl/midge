@@ -18,8 +18,8 @@ pub use cntryl_midge_core::types::ConflictPolicy;
 pub use iterator::{Direction, Iterator as ScanIterator, IteratorState};
 pub use kv::{Key, Value};
 pub use options::{
-    BlockCachePolicy, CloudWritePolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder,
-    RecoveryPolicy, SharedMemoryBudget, Storage, WorkloadProfile,
+    CloudWritePolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget,
+    Storage, WorkloadProfile,
 };
 pub use query::Query;
 pub(crate) use transaction::TransactionInit;

@@ -13,8 +13,8 @@ use cntryl_stress::{
 };
 
 use cntryl_midge::{
-    BlockCachePolicy, ColumnFamilyHandle, ColumnFamilyId, Engine, MemoryBudget, OpenOptions,
-    TransactionMode, WriteOptions,
+    ColumnFamilyHandle, ColumnFamilyId, Engine, MemoryBudget, OpenOptions, TransactionMode,
+    WriteOptions,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -205,7 +205,6 @@ fn run_sst_cold_admission_churn(ctx: &mut StressContext) {
         .with_memtable_size_limit(CHURN_MEMTABLE_BYTES)
         .with_memtable_flush_threshold(CHURN_MEMTABLE_BYTES)
         .background_compaction(false)
-        .block_cache_policy(BlockCachePolicy::Lru)
         .build()
         .expect("build bounded SST churn options");
     let logical_data_bytes = (CHURN_KEYS_PER_SST * 2) * (KEY_SIZE + CHURN_VALUE_BYTES);

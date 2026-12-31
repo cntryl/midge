@@ -2,7 +2,7 @@
 //! against `Read`, `Write` and `Seek` reach storage only through the injected
 //! filesystem.
 
-use super::{File, FsError};
+use super::{Durability, File, FsError, ReadFile};
 use bytes::Bytes;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
@@ -31,7 +31,7 @@ impl<F> std::fmt::Debug for FileReader<F> {
 impl<F, T> FileReader<F>
 where
     F: Deref<Target = T>,
-    T: File + ?Sized,
+    T: ReadFile + ?Sized,
 {
     /// Read `file` from its first byte; its current length bounds the read.
     pub fn new(file: F) -> io::Result<Self> {
@@ -61,7 +61,7 @@ where
 impl<F, T> Read for FileReader<F>
 where
     F: Deref<Target = T>,
-    T: File + ?Sized,
+    T: ReadFile + ?Sized,
 {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self
@@ -115,6 +115,40 @@ pub struct FileWriter {
 }
 
 impl FileWriter {
+    /// Return the original handle without retrying a failed write or sync.
+    /// Any bytes still buffered are discarded.
+    #[must_use]
+    pub fn into_file(self) -> Box<dyn File> {
+        self.file
+    }
+
+    /// Discard an interrupted append back to a previously flushed offset.
+    ///
+    /// # Errors
+    /// Rejects offsets beyond the last complete write and propagates errors
+    /// truncating the same file handle that accepted the partial write.
+    pub fn rollback_append(&mut self, offset: u64) -> io::Result<()> {
+        if offset > self.position {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rollback past the flushed file extent",
+            ));
+        }
+        self.buffer.clear();
+        self.file.truncate(offset).map_err(FsError::into_io)?;
+        self.position = offset;
+        Ok(())
+    }
+
+    /// Flush pending chunks and sync the same file handle.
+    ///
+    /// # Errors
+    /// Propagates buffered write and storage barrier failures.
+    pub fn sync(&mut self, durability: Durability) -> io::Result<()> {
+        self.write_buffer()?;
+        self.file.sync(durability).map_err(FsError::into_io)
+    }
+
     #[must_use]
     pub fn new(file: Box<dyn File>) -> Self {
         Self {
@@ -122,6 +156,12 @@ impl FileWriter {
             position: 0,
             buffer: Vec::with_capacity(CHUNK_BYTES),
         }
+    }
+
+    /// Maximum number of bytes the next write will accept.
+    #[must_use]
+    pub fn write_capacity(&self) -> usize {
+        CHUNK_BYTES - self.buffer.len()
     }
 
     fn write_buffer(&mut self) -> io::Result<()> {
@@ -144,7 +184,7 @@ impl FileWriter {
 impl Write for FileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // Accept at most one chunk's room per call; `write_all` loops.
-        let accepted = bytes.len().min(CHUNK_BYTES - self.buffer.len());
+        let accepted = bytes.len().min(self.write_capacity());
         self.buffer.extend_from_slice(&bytes[..accepted]);
         if self.buffer.len() == CHUNK_BYTES {
             self.write_buffer()?;

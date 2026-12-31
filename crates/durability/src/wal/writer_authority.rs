@@ -4,7 +4,6 @@ use crate::lease::{ActiveWriterEffect, WriterEffectGroup, WriterEffectTicket};
 use crate::wal::traits::WriteAuthority;
 use crate::wal::writer_effect::{with_writer_effect, WriterEffectError};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[doc(hidden)]
@@ -90,14 +89,6 @@ impl PendingWriterEffect {
         ))
     }
 
-    pub(crate) fn same_authority(&self, other: &Self) -> bool {
-        match (&self.authority, &other.authority) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
     pub(crate) fn activate(self) -> MidgeResult<ActiveRequestEffect> {
         let active = self
             .ticket
@@ -113,16 +104,6 @@ impl PendingWriterEffect {
 }
 
 impl ActiveRequestEffect {
-    pub(crate) fn validate(&self) -> Result<(), WriterEffectError> {
-        if self.active.is_some() {
-            self.run(|| ()).map_err(|error| WriterEffectError {
-                error: error.error,
-                started: false,
-            })
-        } else {
-            Ok(())
-        }
-    }
     pub(crate) fn run<T>(&self, operation: impl FnOnce() -> T) -> Result<T, WriterEffectError> {
         with_writer_effect(
             |run| match (&self.authority, &self.active) {
@@ -154,6 +135,7 @@ mod tests {
     use crate::lease::{fs_leader_store::FsLeaderStore, LeaderStore, LeaseClock};
     use cntryl_midge_core::io::MockFs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -263,12 +245,10 @@ mod tests {
         let mut effects = 0;
 
         // Act
-        let validation = active.validate();
         let result = active.run(|| effects += 1);
 
         // Assert
         assert!(root.is_some());
-        assert!(validation.is_ok());
         assert!(result.is_ok());
         assert_eq!(effects, 1);
         assert_eq!(native.begin_calls.load(Ordering::SeqCst), 1);
@@ -314,47 +294,5 @@ mod tests {
 
         // Assert
         assert!(matches!(result, Err(MidgeError::Internal(_))));
-    }
-
-    #[test]
-    fn should_compare_pending_authorities_by_shared_identity() {
-        // Arrange
-        let shared = legacy_authority();
-        let first = PendingWriterEffect {
-            authority: Some(Arc::clone(&shared)),
-            ticket: None,
-            timeout: TIMEOUT,
-        };
-        let clone = PendingWriterEffect {
-            authority: Some(shared),
-            ticket: None,
-            timeout: TIMEOUT,
-        };
-        let different = PendingWriterEffect {
-            authority: Some(legacy_authority()),
-            ticket: None,
-            timeout: TIMEOUT,
-        };
-        let absent = PendingWriterEffect {
-            authority: None,
-            ticket: None,
-            timeout: TIMEOUT,
-        };
-
-        // Act
-        let shared_matches = first.same_authority(&clone);
-        let different_matches = first.same_authority(&different);
-        let absent_matches = first.same_authority(&absent);
-        let absent_matches_absent = absent.same_authority(&PendingWriterEffect {
-            authority: None,
-            ticket: None,
-            timeout: TIMEOUT,
-        });
-
-        // Assert
-        assert!(shared_matches);
-        assert!(!different_matches);
-        assert!(!absent_matches);
-        assert!(absent_matches_absent);
     }
 }

@@ -1,6 +1,9 @@
 use crate::{Engine, OpenOptions, TransactionMode};
 use std::time::Duration;
 
+mod selected;
+use selected::{installed, publish_large, publish_wal};
+
 #[cfg(feature = "internal-testing")]
 mod checkpoint_accounting;
 
@@ -23,38 +26,29 @@ fn should_recover_large_split_transaction_twice_in_fresh_small_caches() -> crate
 
 #[test]
 fn should_keep_cloud_wal_authority_when_recovery_scratch_is_full() -> crate::MidgeResult<()> {
-    use cntryl_midge_durability::metadata::{frontiers::FamilyFrontier, ManifestPersistence};
-
     // Arrange
     let directory = tempfile::tempdir()?;
     let path = directory.path();
     let timeout = Duration::from_secs(30);
     let small = downsizing_options(path, 256 * MIB, 24 * MIB as u64)?;
-    Engine::open(small.clone())?.shutdown(timeout)?;
-    let segment = publish_records(path, || large_transaction_records(true));
+    let segment = publish_large(path, true)?;
     assert!(segment.len() > 24 * MIB);
-    let catalog_key = cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY;
-    let catalog_path = path.join("cloud_store").join(catalog_key);
-    let catalog_bytes = std::fs::read(&catalog_path)?;
-    let catalog =
-        cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(&catalog_bytes)
-            .map_err(|error| crate::MidgeError::Internal(error.to_string()))?;
-    let key = catalog.entries()[0].object_key();
+    let before =
+        selected::store(path).read(&cntryl_midge_core::common::OperationDeadline::unbounded())?;
 
     // Act
     let result = Engine::open(small);
 
-    // Assert: WAL evidence remains authoritative and the whole unit can retry.
-    assert!(matches!(result, Err(crate::MidgeError::NoSpace(_))));
-    let manifest = ManifestPersistence::load(path).map_err(crate::MidgeError::RecoveryFailed)?;
-    assert!(manifest.files.is_empty());
-    assert_eq!(
-        manifest.flush_frontiers().get(0)?,
-        FamilyFrontier::Live {
-            through_sequence: 0
-        }
+    // Assert
+    assert!(
+        matches!(result, Err(crate::MidgeError::NoSpace(_))),
+        "{:?}",
+        result.err()
     );
-    assert_eq!(std::fs::read(path.join("cloud_store").join(key))?, segment);
+    let after =
+        selected::store(path).read(&cntryl_midge_core::common::OperationDeadline::unbounded())?;
+    assert_eq!(after.manifest, before.manifest);
+    segment.assert_unchanged(path);
     check_downsized_reopen(
         path,
         downsizing_options(path, 256 * MIB, 160 * MIB as u64)?,
@@ -67,7 +61,7 @@ fn downsizing_options(
     memory: usize,
     disk: u64,
 ) -> crate::MidgeResult<OpenOptions> {
-    OpenOptions::cloud_simulated(path, "bucket", "downsizing")
+    OpenOptions::cloud_simulated(path.join("db"), "bucket", "downsizing")
         .memory_budget(crate::MemoryBudget::Bytes(memory))
         .local_storage_budget(disk)
         .background_compaction(false)
@@ -75,27 +69,28 @@ fn downsizing_options(
 }
 
 fn recover_acknowledged_large_transaction(split: bool) -> crate::MidgeResult<()> {
-    // Arrange: the catalog holds the entire transaction and no SST coverage.
-    let legacy = tempfile::tempdir()?;
+    // Arrange
+    let seed = tempfile::tempdir()?;
     let cache = tempfile::tempdir()?;
     let next_cache = tempfile::tempdir()?;
     let opts = |path, memory| downsizing_options(path, memory, 160 * MIB as u64);
     let timeout = Duration::from_secs(30);
-    Engine::open(opts(legacy.path(), 16 * 1024 * MIB)?)?.shutdown(timeout)?;
-    let segment = publish_records(legacy.path(), || large_transaction_records(split));
+    let segment = publish_large(seed.path(), split)?;
     assert!(segment.len() > 32 * MIB);
     drop(segment);
+    std::fs::create_dir(cache.path().join("db"))?;
+    std::fs::create_dir(next_cache.path().join("db"))?;
     std::fs::rename(
-        legacy.path().join("cloud_store"),
-        cache.path().join("cloud_store"),
+        seed.path().join("db/cloud_store"),
+        cache.path().join("db/cloud_store"),
     )?;
 
     // Act and assert: each open installs every acknowledged value, and the
     // committed frontier covers the oversized unit only with all its SSTs.
     check_downsized_reopen(cache.path(), opts(cache.path(), 256 * MIB)?, timeout)?;
     std::fs::rename(
-        cache.path().join("cloud_store"),
-        next_cache.path().join("cloud_store"),
+        cache.path().join("db/cloud_store"),
+        next_cache.path().join("db/cloud_store"),
     )?;
     check_downsized_reopen(
         next_cache.path(),
@@ -109,20 +104,25 @@ fn check_downsized_reopen(
     options: OpenOptions,
     timeout: Duration,
 ) -> crate::MidgeResult<()> {
-    use cntryl_midge_durability::metadata::{frontiers::FamilyFrontier, ManifestPersistence};
-
     let mut engine = Engine::open(options)?;
-    let manifest = ManifestPersistence::load(path).map_err(crate::MidgeError::RecoveryFailed)?;
     assert!(
-        manifest.files.len() > 1,
+        installed(&engine).len() > 1,
         "oversized unit must span bounded SSTs"
     );
+    let metrics = engine.metrics().get_runtime_metrics()?;
     assert_eq!(
-        manifest.flush_frontiers().get(0)?,
-        FamilyFrontier::Live {
-            through_sequence: DOWNSIZE_ROWS + 2
-        },
+        metrics.manifest_flush_frontiers.get(&0).unwrap().unwrap(),
+        DOWNSIZE_ROWS + 2
     );
+    let mut uncovered = 0;
+    selected::store(path).replay(
+        &cntryl_midge_core::common::OperationDeadline::unbounded(),
+        |_, _| {
+            uncovered += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(uncovered, 0);
     let read = engine.begin_tx(0, TransactionMode::ReadOnly)?;
     for row in 2..=DOWNSIZE_ROWS + 1 {
         assert_eq!(
@@ -132,48 +132,6 @@ fn check_downsized_reopen(
     }
     drop(read);
     engine.shutdown(timeout)
-}
-
-fn large_transaction_records(split: bool) -> Vec<cntryl_midge_durability::wal::WalRecord> {
-    use bytes::Bytes;
-    use cntryl_midge_durability::wal::{WalOpKind, WalRecord};
-
-    let marker = |op, sequence, value| {
-        let mut record = WalRecord::new(op, Bytes::new(), value, sequence);
-        record.txn_id = Some(1);
-        record
-    };
-    let commit_sequence = DOWNSIZE_ROWS + 2;
-    let mut rows: Vec<_> = (2..commit_sequence)
-        .map(|sequence| {
-            let mut record = WalRecord::new(
-                WalOpKind::Put,
-                Bytes::copy_from_slice(&sequence.to_be_bytes()),
-                Some(Bytes::from(large_recovery_value(
-                    sequence,
-                    DOWNSIZE_VALUE_BYTES,
-                ))),
-                sequence,
-            );
-            record.txn_id = Some(1);
-            record
-        })
-        .collect();
-    if split {
-        rows.insert(0, marker(WalOpKind::TxnBegin, 1, None));
-        rows.push(marker(WalOpKind::TxnCommit, commit_sequence, None));
-        rows
-    } else {
-        let payload = cntryl_midge_durability::wal::encoding::encode_txn_batch_payload(
-            1,
-            1,
-            commit_sequence,
-            0,
-            &rows,
-        )
-        .expect("encode resident transaction");
-        vec![marker(WalOpKind::TxnBatch, commit_sequence, Some(payload))]
-    }
 }
 
 fn large_recovery_value(sequence: u64, len: usize) -> Vec<u8> {
@@ -202,173 +160,12 @@ fn value(sequence: u64) -> Vec<u8> {
 }
 
 fn options(path: &std::path::Path, budget: u64) -> OpenOptions {
-    OpenOptions::cloud_simulated(path, "bucket", "streaming-recovery")
+    OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(budget)
         .with_memtable_size_limit(64 * 1024)
         .background_compaction(false)
         .build()
         .expect("options")
-}
-
-fn publish_wal(path: &std::path::Path, records: u64) -> Vec<u8> {
-    publish_records(path, || (1..=records).map(record).collect())
-}
-
-fn record(sequence: u64) -> cntryl_midge_durability::wal::WalRecord {
-    cntryl_midge_durability::wal::WalRecord::new(
-        cntryl_midge_durability::wal::WalOpKind::Put,
-        bytes::Bytes::from(sequence.to_be_bytes().to_vec()),
-        Some(bytes::Bytes::from(value(sequence))),
-        sequence,
-    )
-}
-
-/// Publish sealed segments `(id, bytes, last sequence)`, written by the
-/// catalog's epoch, and drop the local WAL cache.
-fn publish_segments(path: &std::path::Path, segments: &[(u64, Vec<u8>, u64)]) {
-    let catalog_path = path.join("cloud_store/wal/publication-catalog.v1.json");
-    let mut catalog = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(&catalog_path).expect("read catalog"),
-    )
-    .expect("decode catalog");
-    for (id, bytes, maximum) in segments {
-        // The catalog chains each entry onto its head, whatever the object's
-        // own header links.
-        let link = cntryl_midge_durability::wal::format::segment::footer_link(bytes)
-            .expect("scan a published segment")
-            .expect("a published segment is sealed");
-        assert_eq!((link.id, link.last_seq), (*id, *maximum));
-        let publication = cntryl_midge_durability::wal::cloud_catalog::CatalogEntry::describing(
-            &cntryl_midge_durability::wal::cloud_segment::SegmentValidation {
-                writer_epoch: catalog.fencing_epoch(),
-                prev: catalog.head(),
-                facts: cntryl_midge_durability::wal::format::segment::sealed_footer(bytes)
-                    .unwrap()
-                    .unwrap()
-                    .sealed_facts(),
-            },
-            bytes,
-        );
-        let object = path.join("cloud_store").join(publication.object_key());
-        std::fs::create_dir_all(object.parent().expect("parent")).expect("object directory");
-        std::fs::write(object, bytes).expect("publish WAL");
-        catalog
-            .append_run(catalog.fencing_epoch(), &[publication])
-            .expect("publish to the catalog");
-    }
-    let encoded = catalog.encode().expect("encode catalog");
-    std::fs::write(catalog_path, &encoded).expect("publish catalog");
-    std::fs::write(
-        path.join("cloud_store/wal/publication-catalog.v1.mirror.json"),
-        &encoded,
-    )
-    .expect("publish catalog mirror");
-    std::fs::remove_dir_all(path.join("wal")).expect("drop the local WAL cache");
-}
-
-#[test]
-fn should_set_aside_cataloged_segment_that_breaks_the_chain_when_salvaging() {
-    // Arrange: the catalog chains segment 2 onto segment 1, but segment 2's
-    // object links another segment 1. Planning admits the chain before
-    // anything replays (#844), so salvage never replays past the break.
-    let dir = tempfile::tempdir().expect("database directory");
-    let opts = options(dir.path(), 1024 * 1024);
-    let mut engine = Engine::open(opts).expect("initialize metadata");
-    engine
-        .shutdown(std::time::Duration::from_secs(10))
-        .expect("shutdown");
-    drop(engine);
-    let epoch = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(
-            dir.path()
-                .join("cloud_store/wal/publication-catalog.v1.json"),
-        )
-        .expect("read catalog"),
-    )
-    .expect("decode catalog")
-    .fencing_epoch();
-    let (first, link) = cntryl_midge_durability::wal::format::segment::SegmentBuilder::new(
-        1,
-        epoch,
-        cntryl_midge_durability::wal::format::ChainLink::GENESIS,
-    )
-    .record(&record(1))
-    .seal();
-    let forged = cntryl_midge_durability::wal::format::ChainLink {
-        digest: [0x42; 16],
-        ..link
-    };
-    let (second, _) =
-        cntryl_midge_durability::wal::format::segment::SegmentBuilder::new(2, epoch, forged)
-            .record(&record(2))
-            .seal();
-    publish_segments(dir.path(), &[(1, first, 1), (2, second, 2)]);
-    let salvage = OpenOptions::cloud_simulated(dir.path(), "bucket", "streaming-recovery")
-        .local_storage_budget(1024 * 1024)
-        .with_memtable_size_limit(64 * 1024)
-        .background_compaction(false)
-        .recovery_policy(crate::RecoveryPolicy::Salvage)
-        .build()
-        .expect("salvage options");
-
-    // Act
-    let result = Engine::open(salvage);
-
-    // Assert: segment 1 replays; segment 2 is set aside, not replayed.
-    let engine = result.expect("salvage sets the break aside");
-    let cf = engine.get_column_family("default").expect("default family");
-    let tx = engine
-        .begin_tx(cf.id(), TransactionMode::ReadOnly)
-        .expect("read transaction");
-    assert!(tx.get(&1_u64.to_be_bytes()).expect("read 1").is_some());
-    assert!(tx.get(&2_u64.to_be_bytes()).expect("read 2").is_none());
-}
-
-fn publish_records(
-    path: &std::path::Path,
-    make_records: impl FnOnce() -> Vec<cntryl_midge_durability::wal::WalRecord>,
-) -> Vec<u8> {
-    let catalog_path = path.join("cloud_store/wal/publication-catalog.v1.json");
-    let mut catalog = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(&catalog_path).expect("read catalog"),
-    )
-    .expect("decode catalog");
-    let records = make_records();
-    let maximum = records
-        .iter()
-        .map(|record| record.seq)
-        .max()
-        .expect("records");
-    let mut segment = cntryl_midge_durability::wal::format::segment::SegmentBuilder::new(
-        1,
-        catalog.fencing_epoch(),
-        cntryl_midge_durability::wal::format::ChainLink::GENESIS,
-    );
-    for record in &records {
-        segment = segment.record(record);
-    }
-    let (bytes, _) = segment.seal();
-    let publication =
-        cntryl_midge_durability::wal::cloud_catalog::CatalogEntry::from_sealed_bytes(&bytes)
-            .expect("sealed WAL");
-    assert_eq!(publication.max_sequence(), maximum);
-    let object = path.join("cloud_store").join(publication.object_key());
-    std::fs::create_dir_all(object.parent().expect("parent")).expect("object directory");
-    std::fs::write(object, &bytes).expect("publish WAL");
-    catalog
-        .append_run(catalog.fencing_epoch(), &[publication])
-        .expect("publish to the catalog");
-    let encoded = catalog.encode().expect("encode catalog");
-    std::fs::write(catalog_path, &encoded).expect("publish catalog");
-    std::fs::write(
-        path.join("cloud_store/wal/publication-catalog.v1.mirror.json"),
-        &encoded,
-    )
-    .expect("publish catalog mirror");
-    // The segment comes from a writer whose cache is not this one, so this
-    // cache starts its WAL history again, past the published segment.
-    std::fs::remove_dir_all(path.join("wal")).expect("drop the local WAL cache");
-    bytes
 }
 
 #[test]
@@ -377,11 +174,6 @@ fn should_recover_single_cloud_wal_larger_than_configured_local_disk() {
         // Arrange
         let dir = tempfile::tempdir().expect("database directory");
         let opts = options(dir.path(), budget);
-        let mut engine = Engine::open(opts.clone()).expect("initialize metadata");
-        engine
-            .shutdown(std::time::Duration::from_secs(10))
-            .expect("shutdown");
-        drop(engine);
         let records = budget * 3 / 2048;
         let source = publish_wal(dir.path(), records);
         assert!(source.len() as u64 > budget);
@@ -406,16 +198,9 @@ fn should_recover_single_cloud_wal_larger_than_configured_local_disk() {
         }
 
         // Assert
-        assert!(
-            !dir.path().join("cloud_recovery/wal").exists(),
-            "replay must not stage the remote backlog"
-        );
-        assert!(
-            std::fs::read_dir(dir.path().join("cloud_store/sst"))
-                .expect("checkpoint directory")
-                .count()
-                > 1
-        );
+        source.assert_retired(dir.path(), records * 3);
+        assert!(installed(&recovered).len() > 1);
+        assert!(!dir.path().join("db/cache/wal").exists());
         recovered
             .shutdown(std::time::Duration::from_secs(30))
             .expect("shutdown recovered engine");
@@ -477,22 +262,8 @@ fn should_exit_after_durable_recovery_checkpoint_in_child() {
 fn should_recover_entire_wal_after_process_exits_between_checkpoints() {
     // Arrange
     let dir = tempfile::tempdir().expect("database directory");
-    let opts = options(dir.path(), 256 * 1024);
-    let mut engine = Engine::open(opts.clone()).expect("initialize metadata");
-    engine
-        .shutdown(std::time::Duration::from_secs(10))
-        .expect("shutdown");
-    drop(engine);
     let records = 384;
     let source = publish_wal(dir.path(), records);
-    let catalog_path = dir
-        .path()
-        .join("cloud_store/wal/publication-catalog.v1.json");
-    let before = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(&catalog_path).expect("catalog"),
-    )
-    .expect("decode");
-
     // Act
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", "engine::startup::streaming_recovery::tests::should_exit_after_durable_recovery_checkpoint_in_child", "--nocapture"])
@@ -508,25 +279,8 @@ fn should_recover_entire_wal_after_process_exits_between_checkpoints() {
         std::fs::read(dir.path().join("checkpoint-crash-observed")).expect("exact crash marker"),
         b"after durable checkpoint"
     );
-    let after = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(&catalog_path).expect("catalog"),
-    )
-    .expect("decode");
-    assert_eq!(
-        before.entries(),
-        after.entries(),
-        "checkpoints cannot retire source WAL"
-    );
-    assert_eq!(
-        std::fs::read(
-            dir.path()
-                .join("cloud_store")
-                .join(after.entry(1).unwrap().object_key())
-        )
-        .expect("source WAL"),
-        source
-    );
-    expire_child_lease(dir.path());
+    source.assert_unchanged(dir.path());
+    let opts = restart_options(dir.path(), 256 * 1024);
     let mut recovered = Engine::open(opts).expect("restart incremental replay");
 
     // Assert
@@ -552,25 +306,22 @@ fn should_recover_entire_wal_after_process_exits_between_checkpoints() {
 }
 
 #[cfg(feature = "failpoints")]
-fn expire_child_lease(path: &std::path::Path) {
-    let lease = cntryl_midge_storage::simulated::simulated_cloud_root(path)
-        .join(cntryl_midge_core::cloud_layout::CloudObjectLayout::LEASE_OBJECT_KEY);
-    let text = std::fs::read_to_string(&lease).expect("crashed lease record");
-    let text = text
-        .lines()
-        .map(|line| {
-            if line.starts_with("acquired: ") {
-                "acquired: 1970-01-01T00:00:00Z"
-            } else if line.starts_with("expires: ") {
-                "expires: 1970-01-01T00:00:00Z"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    std::fs::write(lease, text).expect("expire crashed lease");
+fn restart_clock(path: &std::path::Path, budget: u64) -> std::sync::Arc<dyn crate::Clock> {
+    let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+    let prior = options(path, budget);
+    clock.advance(prior.lease_ttl() + prior.lease_clock_skew_tolerance() + Duration::from_secs(1));
+    std::sync::Arc::new(clock)
+}
+
+#[cfg(feature = "failpoints")]
+fn restart_options(path: &std::path::Path, budget: u64) -> OpenOptions {
+    OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
+        .local_storage_budget(budget)
+        .with_memtable_size_limit(64 * 1024)
+        .background_compaction(false)
+        .lease_clock_for_testing(restart_clock(path, budget))
+        .build()
+        .unwrap()
 }
 
 #[cfg(feature = "failpoints")]
@@ -668,11 +419,6 @@ fn should_bound_working_disk_at_publication_boundaries_when_recovering_large_wal
     // Arrange
     let dir = tempfile::tempdir().expect("database directory");
     let budget = 256 * 1024;
-    let mut engine = Engine::open(options(dir.path(), budget)).expect("initialize metadata");
-    engine
-        .shutdown(std::time::Duration::from_secs(10))
-        .expect("shutdown");
-    drop(engine);
     let source = publish_wal(dir.path(), 384);
     assert!(source.len() as u64 > 3 * budget);
 
@@ -682,41 +428,7 @@ fn should_bound_working_disk_at_publication_boundaries_when_recovering_large_wal
     // Assert
     assert_child_output(&output, 0);
     assert_observed_peak(dir.path(), budget);
-    assert!(!dir.path().join("cloud_recovery/wal").exists());
-}
-
-#[cfg(feature = "failpoints")]
-fn publish_two_family_records(path: &std::path::Path, second_id: u32) -> Vec<u8> {
-    publish_records(path, || {
-        // A transaction is single-family (#843): the default family's write
-        // stands alone and the second family's commits as its own batch.
-        let mut first = record(1);
-        first.key = bytes::Bytes::from_static(b"atomic");
-        let mut operation = record(3);
-        operation.txn_id = Some(1);
-        operation.key = bytes::Bytes::from_static(b"atomic");
-        operation.cf_id = second_id;
-        let payload = cntryl_midge_durability::wal::encoding::encode_txn_batch_payload(
-            1,
-            2,
-            4,
-            second_id,
-            &[operation],
-        )
-        .expect("transaction payload");
-        let mut batch = cntryl_midge_durability::wal::WalRecord::new(
-            cntryl_midge_durability::wal::WalOpKind::TxnBatch,
-            bytes::Bytes::from_static(b"txn"),
-            Some(payload),
-            4,
-        );
-        batch.txn_id = Some(1);
-        batch.cf_id = second_id;
-        [first, batch]
-            .into_iter()
-            .chain((5..=384).map(record))
-            .collect()
-    })
+    source.assert_retired(dir.path(), 384 * 3);
 }
 
 #[cfg(feature = "failpoints")]
@@ -725,24 +437,8 @@ fn should_recover_every_family_after_only_first_family_checkpoint_is_published()
     // Arrange
     let dir = tempfile::tempdir().expect("database directory");
     let budget = 256 * 1024;
-    let opts = options(dir.path(), budget);
-    let mut engine = Engine::open(opts.clone()).expect("initialize metadata");
-    let second_id = engine
-        .create_column_family("second")
-        .expect("second family")
-        .id();
-    engine
-        .shutdown(std::time::Duration::from_secs(10))
-        .expect("shutdown");
-    drop(engine);
-    let source = publish_two_family_records(dir.path(), second_id);
-    let catalog_path = dir
-        .path()
-        .join("cloud_store/wal/publication-catalog.v1.json");
-    let before = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(&catalog_path).expect("catalog"),
-    )
-    .expect("decode catalog");
+    let second_id = 1;
+    let source = selected::publish_rows(dir.path(), 384, Some(second_id)).unwrap();
 
     // Act
     let output = checkpoint_child(dir.path(), budget, false);
@@ -750,32 +446,11 @@ fn should_recover_every_family_after_only_first_family_checkpoint_is_published()
     // Assert
     assert_child_output(&output, 73);
     assert_observed_peak(dir.path(), budget);
-    let manifest = cntryl_midge_durability::metadata::ManifestPersistence::load(dir.path())
-        .expect("checkpoint manifest");
-    assert!(manifest.files.iter().any(|file| file.cf_id == 0));
-    assert!(
-        !manifest.files.iter().any(|file| file.cf_id == second_id),
-        "crash must interrupt publication between transaction families"
-    );
-    let after = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(catalog_path).expect("catalog"),
-    )
-    .expect("decode catalog");
-    assert_eq!(
-        before.entries(),
-        after.entries(),
-        "partial family checkpoint cannot retire source WAL"
-    );
-    assert_eq!(
-        std::fs::read(
-            dir.path()
-                .join("cloud_store")
-                .join(after.entry(1).unwrap().object_key())
-        )
-        .expect("source WAL"),
-        source
-    );
-    expire_child_lease(dir.path());
+    let uncovered = selected::uncovered(dir.path());
+    assert_eq!(uncovered.first(), Some(&second_id));
+    assert_eq!(uncovered.len(), 381);
+    source.assert_unchanged(dir.path());
+    let opts = restart_options(dir.path(), budget);
     let mut recovered = Engine::open(opts).expect("recover unfinished family");
     for (family, sequence) in [(0, 1), (second_id, 3)] {
         let tx = recovered
@@ -805,14 +480,12 @@ fn should_recover_every_family_after_only_first_family_checkpoint_is_published()
 }
 
 #[cfg(feature = "failpoints")]
-fn spilled_options(path: &std::path::Path) -> OpenOptions {
-    OpenOptions::cloud_simulated(path, "bucket", "streaming-recovery")
+fn spilled_options(path: &std::path::Path) -> crate::OpenOptionsBuilder {
+    OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(4 * 1024 * 1024)
         .transaction_memory_pool_size(8 * 1024)
         .with_memtable_size_limit(8 * 1024)
         .background_compaction(false)
-        .build()
-        .expect("spilled options")
 }
 
 #[cfg(feature = "failpoints")]
@@ -828,7 +501,7 @@ fn should_exit_after_cloud_durable_spilled_transaction_in_child() {
         return;
     };
     let path = std::path::PathBuf::from(path);
-    let engine = Engine::open(spilled_options(&path)).expect("open spill writer");
+    let engine = Engine::open(spilled_options(&path).build().unwrap()).expect("open spill writer");
     fail::cfg("midge::flush_worker::before_build", "pause").expect("pause SST publication");
     let mut tx = engine
         .begin_tx(0, TransactionMode::ReadWrite)
@@ -850,33 +523,22 @@ fn should_exit_after_cloud_durable_spilled_transaction_in_child() {
 fn should_recover_accepted_spilled_transaction_above_configured_spill_threshold() {
     // Arrange
     let dir = tempfile::tempdir().expect("database directory");
-    let opts = spilled_options(dir.path());
-
     // Act
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", "engine::startup::streaming_recovery::tests::should_exit_after_cloud_durable_spilled_transaction_in_child", "--nocapture"])
         .env("MIDGE_RECOVERY_SPILL_CHILD", dir.path()).output().expect("run spill child");
     assert_child_output(&output, 74);
     assert!(dir.path().join("spill-commit-observed").exists());
-    let catalog = cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog::decode(
-        &std::fs::read(
-            dir.path()
-                .join("cloud_store/wal/publication-catalog.v1.json"),
-        )
-        .expect("catalog"),
-    )
-    .expect("decode catalog");
-    assert!(
-        !catalog.entries().is_empty(),
-        "accepted transaction must have replayable remote WAL"
+    assert_eq!(
+        selected::uncovered(dir.path()),
+        vec![0],
+        "spilled transaction must be recovered from the WAL"
     );
-    let manifest =
-        cntryl_midge_durability::metadata::ManifestPersistence::load(dir.path()).expect("manifest");
-    assert!(
-        manifest.files.is_empty(),
-        "test must recover spilled transaction from WAL"
-    );
-    expire_child_lease(dir.path());
+    assert_eq!(selected::uploaded(dir.path()).len(), 0);
+    let opts = spilled_options(dir.path())
+        .lease_clock_for_testing(restart_clock(dir.path(), 4 * 1024 * 1024))
+        .build()
+        .unwrap();
     let mut recovered =
         Engine::open(opts).expect("recover transaction above spill and freeze thresholds");
 
@@ -910,13 +572,7 @@ fn should_abandon_orphan_names_when_checkpoint_publication_is_interrupted() {
         // Arrange
         let dir = tempfile::tempdir().expect("crash directory");
         let budget = 512 * 1024;
-        let opts = options(dir.path(), budget);
-        let mut engine = Engine::open(opts.clone()).expect("initialize metadata");
-        engine
-            .shutdown(std::time::Duration::from_secs(10))
-            .expect("shutdown seed");
-        drop(engine);
-        publish_wal(dir.path(), 384);
+        let source = publish_wal(dir.path(), 384);
 
         // Act
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -926,35 +582,29 @@ fn should_abandon_orphan_names_when_checkpoint_publication_is_interrupted() {
             .env("MIDGE_RECOVERY_CRASH_POINT", crash_point)
             .output().expect("crash child");
         assert_child_output(&output, 73);
-        let before = cntryl_midge_durability::metadata::ManifestPersistence::load(dir.path())
-            .expect("crashed manifest");
-        let cloud_ssts = dir.path().join("cloud_store/sst");
-        let orphan_names: Vec<_> = std::fs::read_dir(&cloud_ssts)
-            .into_iter()
-            .flatten()
-            .map(|entry| {
-                entry
-                    .expect("cloud SST")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .filter(|name| !before.files.iter().any(|file| &file.name == name))
-            .collect();
-        expire_child_lease(dir.path());
-        let mut recovered = Engine::open(opts).expect("resume interrupted recovery");
+        source.assert_unchanged(dir.path());
+        let uploaded = selected::uploaded(dir.path());
+        let unpublished = matches!(
+            crash_point,
+            "midge::flush_worker::after_cloud_sst_upload"
+                | "midge::flush_worker::before_manifest_persist"
+        );
+        if unpublished {
+            assert_eq!(
+                uploaded.len(),
+                1,
+                "expected a real orphan after {crash_point}"
+            );
+        }
+        let mut recovered =
+            Engine::open(restart_options(dir.path(), budget)).expect("resume interrupted recovery");
 
         // Assert
-        let after = cntryl_midge_durability::metadata::ManifestPersistence::load(dir.path())
-            .expect("recovered manifest");
-        assert!(
-            after.next_sst_seqs.get(&0) >= before.next_sst_seqs.get(&0),
-            "{crash_point}"
-        );
-        for orphan in orphan_names {
-            assert!(
-                !after.files.iter().any(|file| file.name == orphan),
-                "orphan name reused after {crash_point}: {orphan}"
+        for name in uploaded {
+            assert_eq!(
+                installed(&recovered).contains(&name),
+                !unpublished,
+                "{crash_point}: {name}"
             );
         }
         {
@@ -1070,28 +720,16 @@ fn should_not_reuse_flush_sst_name_when_crash_follows_remote_upload() {
         .output()
         .expect("crash child");
     assert_child_output(&output, 75);
-    let crashed = cntryl_midge_durability::metadata::ManifestPersistence::load(dir.path())
-        .expect("crashed manifest");
-    let orphans: Vec<String> = std::fs::read_dir(dir.path().join("cloud_store/sst"))
-        .into_iter()
-        .flatten()
-        .map(|entry| {
-            entry
-                .expect("cloud SST")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .filter(|name| !crashed.files.iter().any(|file| &file.name == name))
-        .collect();
-    assert!(
-        !orphans.is_empty(),
+    assert_eq!(selected::uncovered(dir.path()), vec![0]);
+    let orphans = selected::uploaded(dir.path());
+    assert_eq!(
+        orphans.len(),
+        1,
         "the child must leave an uploaded, unpublished SST"
     );
-    expire_child_lease(dir.path());
 
     // Act
-    let mut engine = Engine::open(options(dir.path(), 4 * 1024 * 1024))
+    let mut engine = Engine::open(restart_options(dir.path(), 4 * 1024 * 1024))
         .expect("reopen after crash between upload and publication");
     let cf = engine.get_column_family("default").expect("default family");
     let mut tx = engine
@@ -1106,13 +744,9 @@ fn should_not_reuse_flush_sst_name_when_crash_follows_remote_upload() {
         .expect("flush must not collide with the orphaned SST name");
 
     // Assert
-    let recovered =
-        cntryl_midge_durability::metadata::ManifestPersistence::load(dir.path()).expect("manifest");
+    let live = installed(&engine);
     for orphan in &orphans {
-        assert!(
-            !recovered.files.iter().any(|file| &file.name == orphan),
-            "orphaned SST name reused: {orphan}"
-        );
+        assert!(!live.contains(orphan), "orphaned SST name reused: {orphan}");
     }
     {
         let tx = engine
@@ -1164,14 +798,14 @@ fn commit_one(engine: &Engine, key: &[u8], value: Vec<u8>) -> crate::MidgeResult
 #[test]
 fn should_replay_only_admitted_writes_when_cloud_topologies_share_the_same_limit(
 ) -> crate::MidgeResult<()> {
-    use cntryl_midge_storage::simulation::SimulatedObjectStore;
+    use cntryl_midge_storage::simulation::{Schedule, SimulatedObjectStore};
 
     for provider in [false, true] {
         for spilled in [false, true] {
             // Arrange
             let dir = tempfile::tempdir()?;
             let builder = if provider {
-                let store = SimulatedObjectStore::eager();
+                let store = SimulatedObjectStore::versioned(Schedule::Eager);
                 OpenOptions::cloud(
                     dir.path(),
                     crate::CloudStorageLocation::new(
@@ -1287,29 +921,44 @@ fn should_keep_accepted_cloud_commit_replayable_when_batch_is_between_half_and_f
 }
 
 #[test]
-fn should_reject_startup_publication_when_validity_expires_without_watchdog() {
+fn should_reject_startup_publication_when_validity_expires_without_watchdog(
+) -> crate::MidgeResult<()> {
+    use crate::runtime::{StartupEvent, StartupObserver};
+    use cntryl_midge_core::simulation::clock::SimulatedClock;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Expire(SimulatedClock, Duration);
+    impl StartupObserver for Expire {
+        fn observe(&self, event: StartupEvent) {
+            if matches!(event, StartupEvent::LeaseAcquired { .. }) {
+                self.0.advance(self.1);
+            }
+        }
+    }
+
     // Arrange
-    let validity = std::sync::Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
-    validity
-        .activate(
-            1,
-            std::time::Instant::now() + std::time::Duration::from_mins(1),
-        )
-        .unwrap();
-    let config = crate::runtime::RuntimeConfig {
-        writer_epoch: 1,
-        lease_validity: Some(std::sync::Arc::clone(&validity)),
-        lease_healthy: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            true,
-        ))),
-        ..crate::runtime::RuntimeConfig::default()
-    };
-    validity.expire_for_test();
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let source = publish_wal(path, 3);
+    let clock = SimulatedClock::new();
+    let prior = options(path, 512 * 1024);
+    let expiry = prior.lease_ttl() + prior.lease_clock_skew_tolerance() + Duration::from_secs(1);
+    let opts = OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
+        .cloud_wal_recovery_memory_budget(4 * MIB)
+        .lease_clock_for_testing(Arc::new(clock.clone()))
+        .startup_observer_for_testing(Arc::new(Expire(clock, expiry)))
+        .build()?;
+
     // Act
-    let result = super::validate_lease(&config);
+    let result = Engine::open(opts);
+
     // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::Fenced(_))
-    ));
+    let error = result
+        .err()
+        .expect("expired recovery must refuse admission");
+    assert!(matches!(error, crate::MidgeError::Fenced(_)), "{error:?}");
+    source.assert_unchanged(path);
+    assert_eq!(selected::uncovered(path), vec![0; 3]);
+    Ok(())
 }

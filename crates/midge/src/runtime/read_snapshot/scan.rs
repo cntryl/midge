@@ -1,11 +1,13 @@
+use super::selected::TableScan;
 use super::{
     Arc, FileMeta, KeyState, LevelRangeCandidates, MidgeError, MidgeResult, RangeCandidates,
-    RangeCoverSweep, RangeTombstone, ReadSnapshot, SstFileIo, SstStateScan,
+    RangeCoverSweep, RangeTombstone, ReadSnapshot,
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_table::memtable::SkipListMemtable;
 use cntryl_midge_table::sst::cache::CacheFill;
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
+use cntryl_midge_table::sst::v12::Reader;
 
 #[cfg(test)]
 #[path = "l0_scan_tests.rs"]
@@ -17,7 +19,7 @@ mod tests;
 enum SnapshotStateIterator {
     /// A lazy memtable cursor; its cost follows the rows taken (#920).
     Memory(Box<dyn Iterator<Item = (bytes::Bytes, KeyState)> + Send>),
-    Sst(Box<SstStateScan>),
+    Sst(TableScan),
     SstLevel(Box<SstLevelStateIterator>),
 }
 
@@ -34,7 +36,7 @@ impl SnapshotStateIterator {
 struct SstLevelStateIterator {
     snapshot: Arc<ReadSnapshot>,
     files: std::vec::IntoIter<Arc<FileMeta>>,
-    current: Option<SstStateScan>,
+    current: Option<TableScan>,
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     reverse: bool,
@@ -101,28 +103,30 @@ impl SstLevelStateIterator {
                 .diagnostics
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
-            let reader = match self.snapshot.scan_sst_reader(&file_meta) {
+            let reader = match self.snapshot.scan_reader(&file_meta) {
                 Ok(reader) => reader,
                 Err(error) => return Some(Err(error)),
             };
             if let Err(error) = self.collect_tombstones(&reader) {
                 return Some(Err(error));
             }
-            self.current = Some(reader.raw_state_scan(
+            self.current = match reader.raw_state_scan(
                 self.start.clone(),
                 self.end.clone(),
                 self.reverse,
                 self.sequence,
-                self.cache_fill,
-            ));
+            ) {
+                Ok(scan) => Some(Box::new(scan.with_cache_fill(self.cache_fill))),
+                Err(error) => return Some(Err(error)),
+            };
         }
     }
 
-    fn collect_tombstones(&mut self, reader: &SstFileIo) -> MidgeResult<()> {
+    fn collect_tombstones(&mut self, reader: &Reader<'static>) -> MidgeResult<()> {
         if !self.collect_tombstones {
             return Ok(());
         }
-        for tombstone in reader.range_tombstones_ref() {
+        reader.visit_ranges(false, |tombstone| {
             self.snapshot
                 .diagnostics
                 .sst_metrics()
@@ -137,8 +141,8 @@ impl SstLevelStateIterator {
                 self.opened_tombstones
                     .push(ScanTombstone::new(&self.snapshot, tombstone)?);
             }
-        }
-        Ok(())
+            Ok(true)
+        })
     }
 
     fn next(&mut self) -> Option<MidgeResult<(bytes::Bytes, KeyState)>> {
@@ -235,9 +239,10 @@ impl ScanTombstone {
             .saturating_add(tombstone.end.len())
             .saturating_add(4 * std::mem::size_of::<Self>());
         let charge = snapshot
-            .read_resources
+            .sst_view
+            .selected
             .as_ref()
-            .map(|reads| reads.data_budget().reserve(bytes, "SST scan range sweep"))
+            .map(|tables| tables.memory.reserve(bytes, "SST scan range sweep"))
             .transpose()?;
         Ok(Self {
             range: tombstone.clone(),
@@ -320,9 +325,9 @@ impl SnapshotScan {
         file_meta: &FileMeta,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
-    ) -> MidgeResult<Arc<SstFileIo>> {
-        let reader = self.snapshot.scan_sst_reader(file_meta)?;
-        for tombstone in reader.range_tombstones_ref() {
+    ) -> MidgeResult<Arc<Reader<'static>>> {
+        let reader = self.snapshot.scan_reader(file_meta)?;
+        reader.visit_ranges(false, |tombstone| {
             self.snapshot
                 .diagnostics
                 .sst_metrics()
@@ -333,7 +338,8 @@ impl SnapshotScan {
                 ScanTombstone::new(&self.snapshot, tombstone)?
                     .insert(&mut self.range_cover, &mut self.range_charges);
             }
-        }
+            Ok(true)
+        })?;
         Ok(reader)
     }
 
@@ -366,13 +372,16 @@ impl SnapshotScan {
             let reader = self.append_reader_tombstones(&file_meta, start, end)?;
             self.sources
                 .push(SnapshotStateSource::new(SnapshotStateIterator::Sst(
-                    Box::new(reader.raw_state_scan(
-                        self.start.clone(),
-                        self.end.clone(),
-                        self.reverse,
-                        self.sequence,
-                        self.cache_fill,
-                    )),
+                    Box::new(
+                        reader
+                            .raw_state_scan(
+                                self.start.clone(),
+                                self.end.clone(),
+                                self.reverse,
+                                self.sequence,
+                            )?
+                            .with_cache_fill(self.cache_fill),
+                    ),
                 )));
         }
         Ok(())

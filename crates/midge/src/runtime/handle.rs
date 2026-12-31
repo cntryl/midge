@@ -7,46 +7,12 @@ use super::{
     SpilledTransactionSubmission, TransactionSubmission,
 };
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_durability::selection::remote::CloudReadLease;
 use crossbeam::channel::Sender;
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 
 const WRITE_STALL_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// Remote SST retention ends when this cloud holder loses its lease. Local
-/// snapshot pins cannot retain files against a successor in another process.
-#[derive(Clone)]
-pub(super) struct CloudReadAuthority {
-    healthy: Option<Arc<std::sync::atomic::AtomicBool>>,
-    validity: Option<Arc<cntryl_midge_durability::lease::LeaseValidity>>,
-    epoch: u64,
-}
-
-impl CloudReadAuthority {
-    pub(super) fn from_config(config: &super::RuntimeConfig) -> Option<Self> {
-        config.hybrid_storage.as_ref().map(|_| Self {
-            healthy: config.lease_healthy.clone(),
-            validity: config.lease_validity.clone(),
-            epoch: config.writer_epoch,
-        })
-    }
-
-    fn check(&self) -> MidgeResult<()> {
-        if self
-            .healthy
-            .as_ref()
-            .is_some_and(|healthy| !healthy.load(Ordering::Acquire))
-        {
-            return Err(MidgeError::Fenced("cloud read lease is unhealthy".into()));
-        }
-        if let Some(validity) = &self.validity {
-            validity
-                .remaining(self.epoch)
-                .map_err(|error| error.into_validation_error("cloud read lease validity lost"))?;
-        }
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 #[path = "handle/read_authority_tests.rs"]
@@ -81,9 +47,9 @@ pub struct RuntimeHandle {
     /// Latest nonblocking pending-upload gauge published by the event loop.
     pub(crate) pending_cloud_uploads: Arc<crate::runtime::frontiers::ObservedPendingCloudUploads>,
     /// Shared local disk admission for transaction spill runs.
-    pub(crate) storage_budget: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-    pub(crate) sst_read_fs: Option<Arc<dyn cntryl_midge_core::io::Fs>>,
-    pub(super) read_authority: Option<CloudReadAuthority>,
+    /// Remote SST retention ends when this cloud holder loses its lease. Local
+    /// snapshot pins cannot retain files against a successor elsewhere.
+    pub(super) read_authority: Option<CloudReadLease>,
     pub(crate) lifecycle: Arc<RuntimeLifecycle>,
     pub(super) runtime_response_timeout: Duration,
 }
@@ -158,7 +124,7 @@ impl RuntimeHandle {
         self.lifecycle.ensure_readable()?;
         self.read_authority
             .as_ref()
-            .map_or(Ok(()), CloudReadAuthority::check)
+            .map_or(Ok(()), CloudReadLease::check)
     }
 
     /// Recheck after blocking I/O, including failed reads: a successor may have
@@ -175,11 +141,8 @@ impl RuntimeHandle {
     pub(crate) fn begin_snapshot_acquisition(
         &self,
         sequence_floor: u64,
-    ) -> RuntimeSnapshotAcquisition<'_> {
-        RuntimeSnapshotAcquisition {
-            guard: Some(self.snapshot_pins.begin_acquisition(sequence_floor)),
-            handle: self,
-        }
+    ) -> snapshot_pins::SnapshotAcquisitionGuard<'_> {
+        self.snapshot_pins.begin_acquisition(sequence_floor)
     }
 
     pub(crate) fn register_snapshot_pin_while_acquiring(
@@ -192,28 +155,8 @@ impl RuntimeHandle {
             .register_while_acquired(snapshot_id, sequence, pinned_sst_names)
     }
 
-    /// Queue at most one snapshot-release GC retry. A burst of releases while
-    /// the event loop is busy would otherwise fill the bounded queue and make
-    /// unrelated requests (DDL, writes) fail with `WriteStall`.
-    fn queue_gc_retry(&self) {
-        if !self.snapshot_pins.claim_gc_retry_slot() {
-            return;
-        }
-        if self.msg_tx.try_send(RuntimeMsg::RetryGc).is_err() {
-            self.snapshot_pins.begin_queued_gc_retry();
-        }
-    }
-
     pub(crate) fn unregister_snapshot_pin(&self, snapshot_id: u64) -> bool {
-        let (removed, released_last_sst_pin) =
-            self.snapshot_pins.unregister_with_gc_hint(snapshot_id);
-        if released_last_sst_pin {
-            // Snapshot release must never block transaction drop, especially
-            // after shutdown has entered Closing. Maintenance can retry GC on
-            // its normal cadence if this bounded queue is currently full.
-            self.queue_gc_retry();
-        }
-        removed
+        self.snapshot_pins.unregister(snapshot_id)
     }
 
     /// Submit a message to the runtime (fire-and-forget).
@@ -908,16 +851,13 @@ impl RuntimeHandle {
 
 fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8) -> MidgeError {
     use crate::runtime::write_admission::{
-        PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
-        PRESSURE_MEMORY, PRESSURE_UPLOAD_STALLED,
+        PRESSURE_CLOUD_CAPACITY, PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
     };
     let causes = [
         (PRESSURE_MEMORY, "memtable memory pressure"),
         (PRESSURE_L0, "no free L0 slot"),
         (PRESSURE_COMPACTION_DEBT, "pending compaction debt"),
-        (PRESSURE_CLOUD_PENDING, "cloud WAL backlog"),
         (PRESSURE_CLOUD_CAPACITY, "cloud storage capacity"),
-        (PRESSURE_UPLOAD_STALLED, "cloud WAL upload pressure"),
     ];
     let reasons: Vec<_> = causes
         .into_iter()
@@ -929,21 +869,4 @@ fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8)
         message.push_str(&reasons.join(", "));
     }
     MidgeError::WriteStall(message)
-}
-
-/// Snapshot acquisition held by an API thread. When it ends it queues a GC
-/// retry on the API queue if GC deferred behind it, so the retry runs after
-/// the request that caller was waiting on.
-pub(crate) struct RuntimeSnapshotAcquisition<'a> {
-    guard: Option<snapshot_pins::SnapshotAcquisitionGuard<'a>>,
-    handle: &'a RuntimeHandle,
-}
-
-impl Drop for RuntimeSnapshotAcquisition<'_> {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        if self.handle.snapshot_pins.take_gc_deferred() {
-            self.handle.queue_gc_retry();
-        }
-    }
 }

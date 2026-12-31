@@ -14,10 +14,11 @@
 //!   are evaluated when an effect lands, never when it is submitted. Every
 //!   request is answered, as the executor answers `Timeout` at a deadline, so
 //!   admission reservations are always released.
-//! - **Identity is S3's.** An `ETag` is a digest of the content, so deleting an
+//! - **Default identity is S3's.** An `ETag` is a digest of the content, so deleting an
 //!   object and putting identical bytes again repeats its identity, and a
 //!   stale `If-Match` then succeeds against the successor. Conditional
-//!   requests compare identities only, never sizes.
+//!   requests compare identities only, never sizes. The opt-in versioned store
+//!   also issues an immutable generation when each successful write lands.
 //! - **Replay is stable.** A request is named by its operation, its key and
 //!   how many earlier requests of that operation named that key. Random
 //!   generation names in keys are replaced by `*`, so names repeat across
@@ -32,14 +33,15 @@
 //!   sends nothing; other processes keep their views, and the dead one's
 //!   late effects can still land (#835).
 //!
-//! Listing returns every key in one page; real providers page at about a
-//! thousand keys.
+//! Bounded listings use the last returned object key as a continuation.
 
 use crate::cloud::{CloudBackend, CloudCallback, CloudError, CloudEvent, ObjectMetadata};
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 #[cfg(test)]
 #[path = "object_store_tests.rs"]
@@ -73,9 +75,8 @@ impl Operation {
     }
 }
 
-/// A stable name for one request: its operation, its key with random
-/// generation names replaced by `*`, and how many earlier requests of that
-/// operation named that key.
+/// A stable name for one request. Generation names and WAL digests are
+/// normalized for scheduling. The object store retains the complete key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RequestId {
     pub operation: Operation,
@@ -92,18 +93,59 @@ fn is_generation_name(segment: &str) -> bool {
             .all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// `key` with random generation names replaced by `*`.
+/// The WAL digest includes the random database and writer identities.
+/// Preserve the segment ID so a replay can target exactly one upload.
+fn wal_digest(key: &str) -> Option<&str> {
+    let (parent, leaf) = key.rsplit_once('/')?;
+    let (id, digest) = leaf.split_once('-')?;
+    (parent.rsplit('/').next() == Some("wal")
+        && id.len() == 20
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(digest)
+}
+
+/// A selected object's name with its random identities replaced.
+/// Tables, catalog bodies and roots get new names in every run, so a replay
+/// can only target them by kind and occurrence.
+fn selected_kind(segment: &str) -> Option<String> {
+    let random = |name: &str, length: usize| {
+        name.len() == length && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if random(segment, 64) {
+        return Some("*".into());
+    }
+    if let Some(table) = segment.strip_suffix(".sst") {
+        return table
+            .split_once('-')
+            .is_some_and(|(database, _)| random(database, 32))
+            .then(|| "*.sst".into());
+    }
+    let (kind, id) = segment.split_once('-')?;
+    (matches!(kind, "MANIFEST" | "INTENTS" | "HISTORY") && random(id, 32))
+        .then(|| format!("{kind}-*"))
+}
+
 fn stable_key(key: &str) -> String {
-    key.split('/')
+    let mut stable = key
+        .split('/')
         .map(|segment| {
             if is_generation_name(segment) {
-                "*"
+                "*".to_owned()
+            } else if let Some(kind) = selected_kind(segment) {
+                kind
             } else {
-                segment
+                segment.to_owned()
             }
         })
         .collect::<Vec<_>>()
-        .join("/")
+        .join("/");
+    if let Some(digest) = wal_digest(key) {
+        stable.truncate(stable.len() - digest.len());
+        stable.push('*');
+    }
+    stable
 }
 
 /// The text every failed request reports, so a caller can tell a refusal
@@ -203,14 +245,6 @@ fn etag(bytes: &[u8]) -> String {
     format!("\"{high:016x}{low:016x}\"")
 }
 
-fn metadata(bytes: &[u8]) -> ObjectMetadata {
-    ObjectMetadata {
-        size: bytes.len() as u64,
-        etag: etag(bytes),
-        generation: None,
-    }
-}
-
 /// Whether `stored` carries the identity a conditional header names.
 fn identity_matches(stored: &[u8], expected: &str) -> bool {
     etag(stored).trim_matches('"') == expected.trim().trim_matches('"')
@@ -223,7 +257,75 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-type Objects = BTreeMap<String, Vec<u8>>;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Generations {
+    last: u64,
+    live: BTreeMap<String, u64>,
+    #[serde(default)]
+    suspended: bool,
+    #[serde(default)]
+    by_etag: bool,
+}
+
+#[derive(Default)]
+struct Objects {
+    bytes: BTreeMap<String, Vec<u8>>,
+    generations: Option<Generations>,
+}
+
+impl Objects {
+    fn generation(&self, key: &str) -> Option<u64> {
+        self.generations.as_ref()?.live.get(key).copied()
+    }
+
+    fn metadata(&self, key: &str, bytes: &[u8]) -> ObjectMetadata {
+        ObjectMetadata {
+            size: bytes.len() as u64,
+            etag: etag(bytes),
+            generation: self.generation(key).map(|n| match &self.generations {
+                Some(generations) if generations.by_etag => {
+                    crate::ObjectGeneration::S3(n.to_string())
+                }
+                _ => crate::ObjectGeneration::Gcs(n.to_string()),
+            }),
+        }
+    }
+
+    fn check_generation(&self, key: &str, headers: &[(String, String)]) -> Result<(), CloudError> {
+        let Some(expected) = header(headers, "x-goog-if-generation-match") else {
+            return Ok(());
+        };
+        let matches = if expected == "0" {
+            self.generations.is_some() && !self.bytes.contains_key(key)
+        } else {
+            self.generation(key)
+                .is_some_and(|n| n.to_string() == expected)
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(CloudError::PreconditionFailed(format!(
+                "{key} is not at generation {expected}"
+            )))
+        }
+    }
+
+    fn insert(&mut self, key: &str, bytes: &[u8]) -> Result<(), CloudError> {
+        if let Some(generations) = &mut self.generations {
+            generations.last = generations
+                .last
+                .checked_add(1)
+                .ok_or_else(|| CloudError::Protocol("generation exhausted".into()))?;
+            if generations.suspended {
+                generations.live.remove(key);
+            } else {
+                generations.live.insert(key.to_owned(), generations.last);
+            }
+        }
+        self.bytes.insert(key.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+}
 
 /// One request's effect, evaluated when it lands.
 enum Effect {
@@ -245,6 +347,8 @@ enum Effect {
     },
     List {
         prefix: String,
+        after: Option<String>,
+        limit: usize,
     },
     RangeRead {
         key: String,
@@ -259,7 +363,9 @@ impl Effect {
     fn conditional(&self) -> bool {
         match self {
             Self::Put { headers, .. } | Self::Delete { headers, .. } => {
-                header(headers, "if-match").is_some() || header(headers, "if-none-match").is_some()
+                header(headers, "if-match").is_some()
+                    || header(headers, "if-none-match").is_some()
+                    || header(headers, "x-goog-if-generation-match").is_some()
             }
             _ => false,
         }
@@ -278,15 +384,25 @@ impl Effect {
             Self::Head { key } => CloudEvent::Head {
                 key: key.clone(),
                 result: objects
+                    .bytes
                     .get(key)
-                    .map(|bytes| metadata(bytes))
+                    .map(|bytes| objects.metadata(key, bytes))
                     .ok_or_else(|| CloudError::NotFound(key.clone())),
             },
-            Self::List { prefix } => CloudEvent::List {
+            Self::List {
+                prefix,
+                after,
+                limit,
+            } => CloudEvent::List {
                 prefix: prefix.clone(),
                 result: Ok(objects
+                    .bytes
                     .keys()
-                    .filter(|key| key.starts_with(prefix.as_str()))
+                    .filter(|key| {
+                        key.starts_with(prefix.as_str())
+                            && after.as_ref().is_none_or(|end| *key > end)
+                    })
+                    .take(*limit)
                     .cloned()
                     .collect()),
             },
@@ -311,7 +427,7 @@ fn land_put(
     bytes: &[u8],
     headers: &[(String, String)],
 ) -> CloudEvent {
-    let existing = objects.get(key);
+    let existing = objects.bytes.get(key);
     let result = if header(headers, "if-none-match") == Some("*") && existing.is_some() {
         Err(CloudError::PreconditionFailed(format!("{key} exists")))
     } else if let Some(expected) = header(headers, "if-match") {
@@ -321,16 +437,12 @@ fn land_put(
                 "{key} is not at {expected}"
             ))),
         }
-    } else if header(headers, "x-goog-if-generation-match").is_some() {
-        Err(CloudError::PreconditionFailed(
-            "the simulated store reports no generations".into(),
-        ))
     } else {
         Ok(())
     };
-    if result.is_ok() {
-        objects.insert(key.to_string(), bytes.to_vec());
-    }
+    let result = result
+        .and_then(|()| objects.check_generation(key, headers))
+        .and_then(|()| objects.insert(key, bytes));
     CloudEvent::Put {
         key: key.to_string(),
         result,
@@ -338,16 +450,18 @@ fn land_put(
 }
 
 fn land_delete(objects: &mut Objects, key: &str, headers: &[(String, String)]) -> CloudEvent {
-    let result = match (objects.get(key), header(headers, "if-match")) {
+    let result = match (objects.bytes.get(key), header(headers, "if-match")) {
         // Deleting an absent object succeeds, conditional or not.
         (None, _) => Ok(()),
         (Some(stored), Some(expected)) if !identity_matches(stored, expected) => Err(
             CloudError::PreconditionFailed(format!("{key} is not at {expected}")),
         ),
-        (Some(_), _) => {
-            objects.remove(key);
-            Ok(())
-        }
+        (Some(_), _) => objects.check_generation(key, headers).map(|()| {
+            objects.bytes.remove(key);
+            if let Some(generations) = &mut objects.generations {
+                generations.live.remove(key);
+            }
+        }),
     };
     CloudEvent::Delete {
         key: key.to_string(),
@@ -357,6 +471,7 @@ fn land_delete(objects: &mut Objects, key: &str, headers: &[(String, String)]) -
 
 fn land_get(objects: &Objects, key: &str, with_metadata: bool) -> CloudEvent {
     let stored = objects
+        .bytes
         .get(key)
         .cloned()
         .ok_or_else(|| CloudError::NotFound(key.to_string()));
@@ -364,7 +479,7 @@ fn land_get(objects: &Objects, key: &str, with_metadata: bool) -> CloudEvent {
         CloudEvent::GetWithMetadata {
             key: key.to_string(),
             result: stored.map(|bytes| {
-                let metadata = metadata(&bytes);
+                let metadata = objects.metadata(key, &bytes);
                 (bytes, metadata)
             }),
         }
@@ -384,9 +499,10 @@ fn read_range(
     expected: Option<&ObjectMetadata>,
 ) -> Result<Vec<u8>, CloudError> {
     let stored = objects
+        .bytes
         .get(key)
         .ok_or_else(|| CloudError::NotFound(key.to_string()))?;
-    if expected.is_some_and(|expected| !metadata(stored).same_version(expected)) {
+    if expected.is_some_and(|expected| !objects.metadata(key, stored).same_version(expected)) {
         return Err(CloudError::PreconditionFailed(format!(
             "{key} changed version"
         )));
@@ -459,6 +575,8 @@ struct StoreState {
     /// Late effects not yet landed, in arrival order.
     late: Vec<(RequestId, Effect)>,
     trace: Vec<(RequestId, Fate)>,
+    /// How long each request under a key prefix takes to answer.
+    slow: Option<(String, Duration)>,
 }
 
 /// What a store holds at one point, so a campaign can replay from it.
@@ -466,6 +584,7 @@ struct StoreState {
 pub struct StoreImage {
     /// Every stored object, as the provider names it.
     pub objects: BTreeMap<String, Vec<u8>>,
+    generations: Option<Generations>,
     /// How many requests each operation has made to each key, so request
     /// ids, and the fates a seeded schedule draws for them, continue.
     occurrences: Vec<((Operation, String), u64)>,
@@ -537,11 +656,12 @@ impl SimulatedObjectStore {
     pub fn new(schedule: Schedule) -> Self {
         Self {
             state: Arc::new(Mutex::new(StoreState {
-                objects: BTreeMap::new(),
+                objects: Objects::default(),
                 schedule,
                 occurrences: BTreeMap::new(),
                 late: Vec::new(),
                 trace: Vec::new(),
+                slow: None,
             })),
             alive: Arc::new(AtomicBool::new(true)),
         }
@@ -569,6 +689,38 @@ impl SimulatedObjectStore {
         Self::new(Schedule::Eager)
     }
 
+    /// A simulation that exposes immutable provider object generations.
+    #[must_use]
+    pub fn versioned(schedule: Schedule) -> Self {
+        let store = Self::new(schedule);
+        store.lock().objects.generations = Some(Generations::default());
+        store
+    }
+
+    /// Object versions as in S3: a read reports the version, but a
+    /// conditional request can only name the `ETag`.
+    #[must_use]
+    pub fn versioned_by_etag(schedule: Schedule) -> Self {
+        let store = Self::versioned(schedule);
+        if let Some(generations) = &mut store.lock().objects.generations {
+            generations.by_etag = true;
+        }
+        store
+    }
+
+    /// Objects written from now on have no immutable generation, as in a
+    /// bucket whose versioning is suspended. Earlier ones keep theirs.
+    pub fn suspend_versioning(&self) {
+        if let Some(generations) = &mut self.lock().objects.generations {
+            generations.suspended = true;
+        }
+    }
+
+    /// Every later request for a key under `prefix` takes this long.
+    pub fn delay_requests(&self, prefix: &str, delay: Duration) {
+        self.lock().slow = Some((prefix.into(), delay));
+    }
+
     /// A store holding what `image` captured, deciding later fates by
     /// `schedule`.
     #[must_use]
@@ -576,7 +728,15 @@ impl SimulatedObjectStore {
         let store = Self::new(schedule);
         {
             let mut state = store.lock();
-            state.objects.clone_from(&image.objects);
+            state.objects.bytes.clone_from(&image.objects);
+            state.objects.generations.clone_from(&image.generations);
+            // Crash fixtures can remove a stored object. Keep the allocation
+            // watermark, while invalidating any precondition on the lost key.
+            if let Some(generations) = &mut state.objects.generations {
+                generations
+                    .live
+                    .retain(|key, _| image.objects.contains_key(key));
+            }
             state.occurrences = image.occurrences.iter().cloned().collect();
             state.late = image
                 .late
@@ -592,7 +752,8 @@ impl SimulatedObjectStore {
     pub fn image(&self) -> StoreImage {
         let state = self.lock();
         StoreImage {
-            objects: state.objects.clone(),
+            objects: state.objects.bytes.clone(),
+            generations: state.objects.generations.clone(),
             occurrences: state
                 .occurrences
                 .iter()
@@ -633,6 +794,7 @@ impl SimulatedObjectStore {
     pub fn stored_bytes_under(&self, prefix: &str) -> u64 {
         self.lock()
             .objects
+            .bytes
             .iter()
             .filter(|(key, _)| key.starts_with(prefix))
             .map(|(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
@@ -675,19 +837,22 @@ impl SimulatedObjectStore {
     /// The bytes stored at `key`, as the provider names it.
     #[must_use]
     pub fn object(&self, key: &str) -> Option<Vec<u8>> {
-        self.lock().objects.get(key).cloned()
+        self.lock().objects.bytes.get(key).cloned()
     }
 
     /// Every stored key, as the provider names it.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
-        self.lock().objects.keys().cloned().collect()
+        self.lock().objects.bytes.keys().cloned().collect()
     }
 
     fn submit(&self, operation: Operation, key: &str, effect: Effect, callback: &CloudCallback) {
+        let _ = callback.send(self.execute(operation, key, effect));
+    }
+
+    fn execute(&self, operation: Operation, key: &str, effect: Effect) -> CloudEvent {
         if !self.alive.load(Ordering::SeqCst) {
-            let _ = callback.send(failed(effect.land(&mut Objects::new()), Failure::Transport));
-            return;
+            return failed(effect.land(&mut Objects::default()), Failure::Transport);
         }
         let mut state = self.lock();
         let stable = stable_key(key);
@@ -721,22 +886,52 @@ impl SimulatedObjectStore {
             fate = Fate::FailAfter(Failure::Server);
         }
         state.trace.push((id.clone(), fate));
+        let slow = state
+            .slow
+            .as_ref()
+            .filter(|(prefix, _)| key.starts_with(prefix))
+            .map(|(_, delay)| *delay);
         let answer = match fate {
             Fate::Normal => effect.land(&mut state.objects),
-            Fate::FailBefore(failure) => failed(effect.land(&mut Objects::new()), failure),
+            Fate::FailBefore(failure) => failed(effect.land(&mut Objects::default()), failure),
             Fate::FailAfter(failure) => failed(effect.land(&mut state.objects), failure),
             Fate::Late => {
-                let answer = failed(effect.land(&mut Objects::new()), Failure::Timeout);
+                let answer = failed(effect.land(&mut Objects::default()), Failure::Timeout);
                 state.late.push((id, effect));
                 answer
             }
         };
         drop(state);
-        let _ = callback.send(answer);
+        // Other requests proceed while this one is under way.
+        if let Some(delay) = slow {
+            std::thread::sleep(delay);
+        }
+        answer
     }
 }
 
 impl crate::cloud::CloudReadCapability for SimulatedObjectStore {
+    fn submit_get_range_with_reservation(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+        expected: ObjectMetadata,
+        timeout: Duration,
+        _reservation: Option<Arc<ResourceReservation>>,
+        callback: CloudCallback,
+    ) {
+        // The simulated read computes and sends its answer before returning.
+        // Holding the reservation here also covers faults and slow responses.
+        self.submit_get_range_with_identity(
+            key,
+            range.start,
+            range.end,
+            expected,
+            timeout,
+            callback,
+        );
+    }
+
     fn submit_get_range_with_identity(
         &self,
         key: &str,
@@ -835,12 +1030,46 @@ impl crate::cloud::CloudDeleteCapability for SimulatedObjectStore {
 }
 
 impl crate::cloud::CloudListCapability for SimulatedObjectStore {
+    fn list_page(
+        &self,
+        prefix: &str,
+        page: crate::cloud::CloudListPageRequest,
+        options: crate::cloud::CloudRequestOptions,
+        callback: crate::cloud::CloudListPageCallback,
+    ) {
+        let result = (|| {
+            page.validate(prefix)?;
+            if options.timeout().is_some_and(|timeout| timeout.is_zero()) {
+                return Err(CloudError::Timeout(
+                    "simulated LIST deadline exhausted".into(),
+                ));
+            }
+            let effect = Effect::List {
+                prefix: prefix.to_owned(),
+                after: page.continuation.clone(),
+                limit: page.max_keys + 1,
+            };
+            let CloudEvent::List { result, .. } = self.execute(Operation::List, prefix, effect)
+            else {
+                unreachable!("list effect always returns a listing")
+            };
+            let mut keys = result?;
+            let more = keys.len() > page.max_keys;
+            keys.truncate(page.max_keys);
+            let next = more.then(|| keys.last().cloned()).flatten();
+            page.accept(prefix, keys, next).map(Some)
+        })();
+        let _ = callback.send(result);
+    }
+
     fn submit_list(&self, prefix: &str, callback: CloudCallback) {
         self.submit(
             Operation::List,
             prefix,
             Effect::List {
                 prefix: prefix.to_string(),
+                after: None,
+                limit: usize::MAX,
             },
             &callback,
         );

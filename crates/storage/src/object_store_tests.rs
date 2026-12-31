@@ -94,6 +94,30 @@ fn answered(rx: &mpsc::Receiver<CloudEvent>) -> &'static str {
 }
 
 #[test]
+fn should_target_one_wal_segment_when_a_restart_changes_its_digest() {
+    // Arrange
+    let first = format!("db/wal/{:020}-{}", 7, "a".repeat(64));
+    let second = format!("db/wal/{:020}-{}", 7, "b".repeat(64));
+    let other = format!("db/wal/{:020}-{}", 8, "a".repeat(64));
+    let target = id(Operation::Put, "db/wal/00000000000000000007-*", 0);
+    let store = scripted(&[(target.clone(), Fate::FailBefore(Failure::Server))]);
+
+    // Act
+    let initial = answered(&put(&store, &first, b"first", &[]));
+    let unrelated = answered(&put(&store, &other, b"other", &[]));
+    let retry = answered(&put(&store, &first, b"first", &[]));
+    let replaced = answered(&put(&store, &second, b"second", &[("If-None-Match", "*")]));
+
+    // Assert
+    assert_eq!(initial, "server-error");
+    assert_eq!([unrelated, retry, replaced], ["ok"; 3]);
+    assert_eq!(store.trace()[0].0, target);
+    assert_eq!(store.object(&first).unwrap(), b"first");
+    assert_eq!(store.object(&second).unwrap(), b"second");
+    assert_eq!(store.object(&other).unwrap(), b"other");
+}
+
+#[test]
 fn should_land_late_put_when_its_client_already_gave_up() {
     // Arrange: the first put of the segment reaches the provider late.
     let store = scripted(&[(id(Operation::Put, "wal/1", 0), Fate::Late)]);
@@ -135,6 +159,110 @@ fn should_evaluate_late_condition_when_effect_lands() {
     assert_eq!(answered(&late), "timeout");
     assert_eq!(answered(&winner), "ok");
     assert_eq!(store.object("lease"), Some(b"new holder".to_vec()));
+}
+
+#[test]
+fn should_refuse_stale_pins_when_a_versioned_table_is_recreated_after_a_crash() {
+    // Arrange
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
+    let key = "sst/table.sst";
+    assert_eq!(answered(&put(&store, key, b"one", &[])), "ok");
+    let original = head(&store, key).expect("first version");
+    let stale = original.gcs_generation().expect("pinned generation");
+    let guard = [("x-goog-if-generation-match", stale)];
+    store.set_schedule(Schedule::Scripted(BTreeMap::from([
+        (id(Operation::Put, key, 1), Fate::Late),
+        (id(Operation::Delete, key, 0), Fate::Late),
+    ])));
+    assert_eq!(answered(&put(&store, key, b"two", &guard)), "timeout");
+    assert_eq!(answered(&delete(&store, key, &guard)), "timeout");
+    store.process_crash();
+    let recovered = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
+    assert_eq!(head(&recovered, key).unwrap(), original);
+
+    // Act
+    assert_eq!(answered(&delete(&recovered, key, &guard)), "ok");
+    assert_eq!(answered(&put(&recovered, key, b"one", &[])), "ok");
+    let replacement = head(&recovered, key).expect("replacement");
+    let landed = recovered.land_late_effects();
+    let (tx, rx) = mpsc::channel();
+    recovered.submit_get_range_with_identity(key, 0, 3, original.clone(), ANSWER_WAIT, tx);
+
+    // Assert
+    assert_eq!(landed, 2);
+    assert_eq!(answered(&rx), "precondition-failed");
+    assert_eq!(original.etag, replacement.etag);
+    assert_ne!(original.generation, replacement.generation);
+    assert_eq!(head(&recovered, key).unwrap(), replacement);
+    assert_eq!(recovered.object(key).as_deref(), Some(b"one".as_slice()));
+}
+
+#[test]
+fn should_reject_late_replacement_when_the_pinned_object_is_missing_after_a_crash() {
+    // Arrange: an outstanding conditional replacement survives a lost object.
+    let key = "table";
+    let store = SimulatedObjectStore::versioned(Schedule::Scripted(BTreeMap::from([(
+        id(Operation::Put, key, 1),
+        Fate::Late,
+    )])));
+    assert_eq!(answered(&put(&store, key, b"one", &[])), "ok");
+    let pin = head(&store, key).unwrap();
+    let guard = [("x-goog-if-generation-match", pin.gcs_generation().unwrap())];
+    assert_eq!(answered(&put(&store, key, b"two", &guard)), "timeout");
+    store.process_crash();
+    let mut image = store.image();
+    assert!(image.objects.remove(key).is_some());
+
+    // Act
+    let recovered = SimulatedObjectStore::from_image(Schedule::Eager, &image);
+    let landed = recovered.land_late_effects();
+
+    // Assert
+    assert_eq!(landed, 1);
+    assert!(recovered.object(key).is_none());
+    assert_eq!(answered(&put(&recovered, key, b"one", &[])), "ok");
+    assert_ne!(head(&recovered, key).unwrap().generation, pin.generation);
+}
+
+#[test]
+fn should_pin_the_new_generation_when_a_versioned_write_lands_after_the_reply() {
+    // Arrange
+    let key = "table";
+    let store = SimulatedObjectStore::versioned(Schedule::Scripted(BTreeMap::from([(
+        id(Operation::Put, key, 1),
+        Fate::Late,
+    )])));
+    assert_eq!(answered(&put(&store, key, b"one", &[])), "ok");
+    let predecessor = head(&store, key).unwrap();
+    let guard = [(
+        "x-goog-if-generation-match",
+        predecessor.gcs_generation().unwrap(),
+    )];
+    assert_eq!(answered(&put(&store, key, b"two", &guard)), "timeout");
+    assert_eq!(head(&store, key).unwrap(), predecessor);
+
+    // Act
+    let landed = store.land_late_effects();
+    let (tx, rx) = mpsc::channel();
+    store.submit_get_with_metadata(key, tx);
+    let CloudEvent::GetWithMetadata { result, .. } = rx.recv_timeout(ANSWER_WAIT).unwrap() else {
+        panic!("expected a versioned read");
+    };
+
+    // Assert
+    let (bytes, current) = result.unwrap();
+    assert_eq!(landed, 1);
+    assert_eq!(bytes, b"two");
+    assert_ne!(predecessor.generation, current.generation);
+    assert_eq!(head(&store, key).unwrap(), current);
+    assert_eq!(
+        answered(&put(&store, key, b"bad", &guard)),
+        "precondition-failed"
+    );
+    assert_eq!(
+        answered(&delete(&store, key, &guard)),
+        "precondition-failed"
+    );
 }
 
 #[test]

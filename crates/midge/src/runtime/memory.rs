@@ -1,7 +1,7 @@
 use super::{RuntimeState, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
-use cntryl_midge_table::memtable::SkipListMemtable;
+use cntryl_midge_table::memtable::{size_bound, SkipListMemtable};
 use std::sync::Arc;
 
 /// Byte reservations shared by the runtime and the public transaction facade.
@@ -20,6 +20,41 @@ pub(crate) struct EngineMemory {
     /// foreground memory is free, so writers keep room to make progress.
     pub(crate) read_overflow: ResourceBudget,
     memtables: ResourceBudget,
+    checkpoint_limit: Option<CheckpointLimit>,
+}
+
+#[derive(Clone, Copy)]
+enum CheckpointLimit {
+    Row(usize),
+    Transaction(usize),
+}
+
+impl CheckpointLimit {
+    fn for_cloud(options: &crate::OpenOptions) -> Option<Self> {
+        options.cloud_wal_recovery_memory_budget_bytes()?;
+        let limit = options.wal_checkpoint_limit();
+        Some(if options.has_explicit_cloud_wal_recovery_memory() {
+            Self::Transaction(limit)
+        } else {
+            Self::Row(limit)
+        })
+    }
+
+    fn check(self, growth: &MemtableGrowthBound) -> MidgeResult<()> {
+        // Default replay can partition one transaction across several tables.
+        // No partition can split a row. Explicit allowances also cap the sum.
+        let (bytes, limit) = match self {
+            Self::Row(limit) => (growth.largest_row, limit),
+            Self::Transaction(limit) => (growth.encoded_bytes, limit),
+        };
+        let encoded = size_bound::FIXED_SST_BYTES.saturating_add(bytes);
+        if encoded > limit {
+            return Err(MidgeError::ResourceLimit(format!(
+                "transaction needs {encoded} checkpoint bytes, recovery permits {limit}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl EngineMemory {
@@ -65,6 +100,7 @@ impl EngineMemory {
             read_overflow: foreground
                 .child_with_parent_headroom(foreground.limit(), foreground.limit() / 8),
             memtables: foreground.child(foreground.limit()),
+            checkpoint_limit: CheckpointLimit::for_cloud(options),
             // Ordinary work leaves a flush allowance idle. Large flush
             // publications can borrow idle capacity while protecting WAL.
             // A large WAL frame can use idle foreground bytes. The work
@@ -90,13 +126,18 @@ impl EngineMemory {
         self.reads.limit() / 16
     }
 
+    pub(crate) fn recovery_memtables(&self) -> &ResourceBudget {
+        &self.memtables
+    }
+
     pub(crate) fn account_recovered_tables(&self, state: &RuntimeState) -> MidgeResult<()> {
         for family in state.column_families.values() {
             for table in std::iter::once(&family.memtable).chain(&family.immutable_memtables) {
                 let bytes = table.size_bytes();
                 if bytes != 0 {
                     table.retain_applied_memory(
-                        self.memtables.reserve(bytes, "recovered memtable")?,
+                        self.recovery_memtables()
+                            .reserve(bytes, "recovered memtable")?,
                     );
                 }
             }
@@ -122,17 +163,17 @@ impl Drop for MemtableGrowth {
 #[derive(Default)]
 pub(crate) struct MemtableGrowthBound {
     points: usize,
+    encoded_bytes: usize,
+    largest_row: usize,
     ranges: usize,
     endpoint_bytes: usize,
 }
 
 impl MemtableGrowthBound {
     pub(crate) fn add(&mut self, operation: &TransactionOp) {
-        let point_bytes = match operation {
-            TransactionOp::Put { key, value, .. } => {
-                SkipListMemtable::point_growth_bound(key.len(), value.len())
-            }
-            TransactionOp::Delete { key, .. } => SkipListMemtable::point_growth_bound(key.len(), 0),
+        let encoded = match operation {
+            TransactionOp::Put { key, value, .. } => self.add_point(key.len(), value.len()),
+            TransactionOp::Delete { key, .. } => self.add_point(key.len(), 0),
             TransactionOp::DeleteRange {
                 start_key, end_key, ..
             } => {
@@ -141,10 +182,18 @@ impl MemtableGrowthBound {
                     .endpoint_bytes
                     .saturating_add(start_key.len())
                     .saturating_add(end_key.len());
-                0
+                size_bound::range_bytes(start_key.len(), end_key.len())
             }
         };
-        self.points = self.points.saturating_add(point_bytes);
+        self.largest_row = self.largest_row.max(encoded);
+        self.encoded_bytes = self.encoded_bytes.saturating_add(encoded);
+    }
+
+    fn add_point(&mut self, key: usize, value: usize) -> usize {
+        self.points = self
+            .points
+            .saturating_add(SkipListMemtable::point_growth_bound(key, value));
+        size_bound::point_bytes(key, value)
     }
 
     pub(crate) fn reserve(
@@ -155,6 +204,11 @@ impl MemtableGrowthBound {
         let Some(engine) = &state.memory else {
             return Ok(None);
         };
+        // Check the same encoded bound used by checkpoint replay before
+        // assigning sequences to either a resident or a spilled write.
+        if let Some(limit) = engine.checkpoint_limit {
+            limit.check(&self)?;
+        }
         let table = &state
             .get_cf(family)
             .ok_or_else(|| {

@@ -121,11 +121,14 @@ fn overlap(
 ) -> (usize, EngineMemorySnapshot) {
     std::thread::scope(|scope| {
         let compaction_hold =
-            HeldWorker::at("midge::compaction::after_remote_partition_evicted", "");
+            HeldWorker::at("midge::compaction::after_private_output_verified", "");
         let compaction = scope.spawn(|| engine.compact_all());
         compaction_hold.wait();
 
-        let flush_hold = HeldWorker::at("midge::sst::before_write_data_block", "midge-flush-");
+        let flush_hold = HeldWorker::at(
+            "midge::flush_worker::after_sst_finalization",
+            "midge-flush-",
+        );
         let flush_request = scope.spawn(|| engine.flush_cf(flush));
         flush_hold.wait();
 
@@ -163,6 +166,12 @@ fn overlap(
                 && metrics.flush_inflight > 0
         );
         assert!(!first.is_finished() && !second.is_finished());
+        let storage = metrics.local_storage.expect("private cache budget");
+        assert!(
+            storage.usage.flush_staging_reserved_bytes >= VALUE_BYTES as u64,
+            "the finalized flush must retain its output reservation: {storage:?}"
+        );
+        assert!(storage.total_committed_bytes <= storage.max_local_bytes);
         let ledger = metrics.memory_budget.unwrap();
         assert_held_pools(&ledger, budget);
 
@@ -185,10 +194,6 @@ fn assert_held_pools(ledger: &EngineMemorySnapshot, budget: usize) {
     assert_eq!(ledger.limit_bytes, budget);
     assert!(ledger.used_bytes < budget && ledger.used_bytes <= ledger.peak_bytes);
     assert!(ledger.peak_bytes <= budget);
-    assert!(
-        ledger.flush_bytes >= VALUE_BYTES,
-        "the held flush must charge its incompressible output: {ledger:?}"
-    );
     assert!(
         [
             ledger.foreground_bytes,

@@ -6,9 +6,17 @@ use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOption
 use std::thread;
 use std::time::Duration;
 
+fn staged_tables(root: &std::path::Path) -> usize {
+    std::fs::read_dir(root.join("cache"))
+        .expect("private cache")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+        .count()
+}
+
 /// A value that defeats SST compression, so its on-disk footprint tracks its
 /// logical size closely enough to reliably cross a storage budget.
-fn incompressible_value(len: usize, seed: u8) -> Vec<u8> {
+pub(super) fn incompressible_value(len: usize, seed: u8) -> Vec<u8> {
     let mut random = 0x9e37_79b9_u32 ^ u32::from(seed);
     (0..len)
         .map(|_| {
@@ -71,7 +79,7 @@ fn should_keep_all_large_values_readable_after_cloud_publication_releases_stagin
         let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
             panic!("cloud fixture");
         };
-        assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
+        assert_eq!(staged_tables(local_cache_path), 0);
         assert!(count_files_recursive(&local_cache_path.join("cloud_store/sst")) > 0);
 
         // Assert: every large value survives publication and staging cleanup.
@@ -143,13 +151,12 @@ fn should_keep_writes_running_when_published_ssts_exceed_local_budget() {
 
     // Assert
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let local_sst_dir = temp_dir.path().join("sst");
     loop {
         let metrics = engine
             .metrics()
             .get_runtime_metrics()
             .expect("runtime metrics");
-        let local_sst_files = count_files_recursive(&local_sst_dir);
+        let local_sst_files = staged_tables(temp_dir.path());
         if metrics.hybrid_total_committed_bytes <= budget_bytes && local_sst_files == 0 {
             break;
         }
@@ -214,7 +221,7 @@ fn should_accept_more_writes_after_cloud_flush_releases_staging() {
         let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
             panic!("cloud fixture");
         };
-        assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
+        assert_eq!(staged_tables(local_cache_path), 0);
 
         // Resume writes after eviction
         for i in 0..5 {
@@ -286,7 +293,7 @@ fn should_read_published_cloud_ssts_without_local_replica() {
         );
     }
 
-    assert_eq!(count_files_recursive(&temp_dir.path().join("sst")), 0);
+    assert_eq!(staged_tables(temp_dir.path()), 0);
     assert!(count_files_recursive(&temp_dir.path().join("cloud_store/sst")) > 0);
 }
 
@@ -321,7 +328,7 @@ fn should_fetch_from_cloud_after_local_eviction() {
 
     // Act: read from the published cloud SST after local staging is removed.
     assert!(count_files_recursive(&temp_dir.path().join("cloud_store/sst")) > 0);
-    assert_eq!(count_files_recursive(&temp_dir.path().join("sst")), 0);
+    assert_eq!(staged_tables(temp_dir.path()), 0);
 
     // Now read evicted data (must trigger a cloud fetch to succeed)
     let tx = engine
@@ -397,7 +404,7 @@ fn should_recover_every_published_cloud_value_without_restoring_local_sst_replic
             let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
                 panic!("cloud fixture");
             };
-            assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
+            assert_eq!(staged_tables(local_cache_path), 0);
         }
     });
 }
@@ -447,7 +454,7 @@ fn should_preserve_snapshot_values_when_cloud_publication_removes_local_staging(
         let StorageMode::CloudBacked { local_cache_path } = &opts.storage_mode else {
             panic!("cloud fixture");
         };
-        assert_eq!(count_files_recursive(&local_cache_path.join("sst")), 0);
+        assert_eq!(staged_tables(local_cache_path), 0);
         assert!(count_files_recursive(&local_cache_path.join("cloud_store/sst")) > 0);
 
         // Assert: every old/new snapshot member has its exact version.

@@ -76,7 +76,7 @@ mod list_budget;
 
 pub use blocking::BlockingCloud;
 pub use config::CloudWritePolicyConfig;
-pub use config::{CloudRetryPolicy, CloudWritePolicy};
+pub use config::{CloudRetryPolicy, CloudWritePolicy, WalUploadRetryPolicy};
 
 use super::{StorageBackend, StorageCallback, StorageEvent, StorageObjectMetadata, StorageOutcome};
 #[cfg(test)]
@@ -188,6 +188,7 @@ pub use dispatcher::CloudStorage;
 mod proof;
 #[cfg(test)]
 pub(crate) use proof::blocking_cloud_object_proof;
+#[cfg(test)]
 pub(crate) use proof::validate_object_proof;
 pub use proof::{blocking_cloud_object_proof_within, CloudObjectProof};
 

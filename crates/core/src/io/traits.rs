@@ -10,9 +10,11 @@
 //! - Explicit durability control (fsync vs unsafe)
 //! - Swappable real and mock implementations
 
+use crate::common::resource_budget::ResourceReservation;
 use bytes::Bytes;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Filesystem errors
@@ -135,8 +137,24 @@ pub trait ReadObserver: Send + Sync {
     );
 }
 
+/// Identity of a file that is still open, independent of its path and contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileIdentity {
+    Native { volume: u64, file: u64 },
+    Simulated { device: usize, inode: u64 },
+}
+
 /// The read-only operations of an individual file handle.
 pub trait ReadFile: Send + Sync {
+    /// Return the identity if this handle remains attached to the opened file
+    /// across renames. Path-based handles cannot supply this evidence.
+    ///
+    /// # Errors
+    /// Returns an error when the backing filesystem cannot query the handle.
+    fn file_identity(&self) -> FsResult<Option<FileIdentity>> {
+        Ok(None)
+    }
+
     /// Read at specific offset
     ///
     /// # Errors
@@ -144,6 +162,24 @@ pub trait ReadFile: Send + Sync {
     /// Returns an error when the read cannot be satisfied by the backing
     /// filesystem or storage backend.
     fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes>;
+
+    /// Read with a reservation that callback-based backends retain until
+    /// terminal completion, including when the caller times out.
+    /// # Errors
+    /// Returns the same errors as [`Self::read_at`].
+    fn read_at_charged(
+        &self,
+        offset: u64,
+        len: u64,
+        _reservation: Arc<ResourceReservation>,
+    ) -> FsResult<Bytes> {
+        self.read_at(offset, len)
+    }
+
+    /// Whether back-to-back ranges benefit from caller-side read-ahead.
+    fn prefers_read_ahead(&self) -> bool {
+        false
+    }
 
     /// Get file length.
     ///

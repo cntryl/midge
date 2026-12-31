@@ -4,12 +4,12 @@
 //! - Appending records to WAL
 //! - Syncing WAL to disk
 //! - Rotating WAL segments
-//! - Handing sealed WAL segments to hybrid storage for cloud upload
+//! - Handing sealed WAL segments to the cloud owner
 //! - Tracking `local_durable_seq` and `cloud_durable_seq` frontiers
 //! - Managing pending requests waiting for cloud durability
 //!
 //! ARCHITECTURAL RULES:
-//! - ALWAYS uses `FsWalWriter` (never creates new backends)
+//! - Appends through the journal that recovery left
 //! - Assigns global sequence numbers via `state.next_sequence()`
 //! - Tracks two durability frontiers for `CloudAsync` mode
 //! - Does NOT block event loop waiting for cloud
@@ -38,7 +38,7 @@
 //!   durable work, degrades health, and records a sealed segment that needs
 //!   restart recovery. A transition never returns while still `Transitioning`;
 //! - the frontier-moving entry points (`begin_sync_transition`,
-//!   `commit_sync_transition`, `flush_for_cloud_upload_within`, `rotate`,
+//!   `commit_sync_transition`, `rotate`, `submit_selected_seal`,
 //!   `complete_cloud_upload_seal`, `cancel_reversible_cloud_flush`) require a
 //!   protocol ticket or rotation receipt, so no caller can run half of a
 //!   paired transition.
@@ -49,7 +49,7 @@ use apply_op::TransactionApplyOp;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_durability::wal::policy::BatchConfig;
-use cntryl_midge_durability::wal::{DurabilityPolicy, FsWalFactoryIo, WalRecord, WalWriter};
+use cntryl_midge_durability::wal::{DurabilityPolicy, WalRecord, WalWriter};
 #[cfg(all(test, feature = "failpoints"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -290,29 +290,6 @@ enum WalTransitionOperation {
     Rotate,
 }
 
-/// When the ledger floor must follow a completed WAL fsync (#904).
-///
-/// `Exact` records the receipt's end offset before the sync is acknowledged.
-/// `Amortizable` is used only by strict transaction groups, whose
-/// acknowledgement may precede the floor edit when the opt-in sync floor
-/// allows it. Ticketed barriers (batched windows, shutdown, DDL,
-/// verification, rotation preparation) are always `Exact`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncCadence {
-    Exact,
-    Amortizable,
-}
-
-/// What handling a completed fsync's floor did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FloorEdit {
-    /// The exact floor edit was attempted and the open segment's recorded
-    /// floor is at least the receipt's end.
-    Recorded,
-    /// The amortized floor kept the receipt's end for a later edit.
-    Deferred,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WalSyncReceipt {
     durable_sequence: u64,
@@ -366,10 +343,9 @@ pub struct WalActor {
     fenced_writer: Option<Box<dyn WalWriter>>,
     /// Operational counters of the owning engine; shared with every writer.
     counters: cntryl_midge_core::telemetry::CounterSink,
-    storage_budget: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-    /// The event loop's read resources (reader and block caches), shared by
-    /// transaction validation so its SST reads reuse cached readers (#492).
-    read_resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+    storage_budget: Option<cntryl_midge_storage::LocalStorageBudget>,
+    /// Where transaction validation reports its SST reads.
+    read_diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     /// Buffered writes pending sync
     pending_sync_count: usize,
     /// Durability policy (determines sync behavior)
@@ -400,11 +376,6 @@ pub struct WalActor {
     sync_authority_prevalidated: bool,
     /// Largest transaction WAL footprint recovery can replay, when bounded.
     max_replayable_txn_bytes: Option<usize>,
-    /// Opt-in amortized sync floor (#904); `None` records every sync exactly.
-    sync_floor: Option<crate::config::AmortizedSyncFloor>,
-    /// The completed, acknowledged fsync whose ledger edit the amortized floor
-    /// deferred. Always `None` while `sync_floor` is `None`.
-    unrecorded_floor: Option<sync_floor::UnrecordedFloor>,
 
     // === Optional instrumentation ===
     sync_calls: u64,
@@ -426,7 +397,6 @@ mod spill;
 mod spill_validation;
 mod staged_writes;
 mod strict_pipeline;
-mod sync_floor;
 #[cfg(test)]
 mod test_append;
 mod transaction;
@@ -439,63 +409,6 @@ pub(crate) use staged_writes::StagedWriteOverlay;
 pub(crate) use validation_proof::{CommitValidationProof, ValidationCut};
 
 impl WalActor {
-    #[cfg(test)]
-    pub(crate) fn reopen_empty_writer_from_state_for_test(
-        &mut self,
-        state: &RuntimeState,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        if self.pending_sync_count != 0
-            || self.bytes_since_sync != 0
-            || state.wal.pending_writes != 0
-        {
-            return Err(cntryl_midge_core::common::MidgeError::Internal(
-                "cannot realign WAL fixture with pending writes or syncs".into(),
-            ));
-        }
-        let fs = state.wal.history.segment_files().ok_or_else(|| {
-            cntryl_midge_core::common::MidgeError::Internal(
-                "cannot realign a memory-mode WAL fixture writer".into(),
-            )
-        })?;
-        let writer = match &self.io {
-            WalIoState::Open { writer, .. }
-                if writer.tail().first_seq.is_none()
-                    && writer.tail().last_seq.is_none()
-                    && writer.current_pos()
-                        == cntryl_midge_durability::wal::format::HEADER_LEN as u64 =>
-            {
-                FsWalFactoryIo::new(Arc::clone(&fs))
-                    .with_io_timeout(self.storage_io_timeout)
-                    .with_counters(self.counters.clone())
-                    .with_write_authority(self.write_authority())
-                    .open_segment(state.wal.open_segment())?
-            }
-            WalIoState::Open { .. } => {
-                return Err(cntryl_midge_core::common::MidgeError::Internal(
-                    "cannot realign WAL fixture after the writer has accepted records".into(),
-                ));
-            }
-            _ => {
-                return Err(cntryl_midge_core::common::MidgeError::Internal(
-                    "cannot realign WAL fixture while the actor is not open".into(),
-                ));
-            }
-        };
-        match &mut self.io {
-            WalIoState::Open {
-                fs: current_fs,
-                writer: current_writer,
-            } => {
-                *current_fs = fs;
-                *current_writer = writer;
-                Ok(())
-            }
-            _ => Err(cntryl_midge_core::common::MidgeError::Internal(
-                "WAL actor changed state while realigning fixture writer".into(),
-            )),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn replace_writer_for_test(&mut self, writer: Box<dyn WalWriter>) {
         writer.set_write_authority(self.write_authority());
@@ -515,14 +428,30 @@ impl WalActor {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn install_filesystem_for_test(
-        &mut self,
-        fs: Arc<dyn Fs>,
-        writer: Box<dyn WalWriter>,
-    ) {
-        writer.set_write_authority(self.write_authority());
-        self.io = WalIoState::Open { fs, writer };
+    /// Stop the private WAL before asking the cloud owner to release.
+    /// Dropping the writer joins its worker and reports the closed tip.
+    pub(crate) fn close_private_wal(&mut self, state: &RuntimeState) -> MidgeResult<()> {
+        let WalIoState::Open { fs, writer } = &self.io else {
+            return Err(MidgeError::Fenced("private WAL not open".into()));
+        };
+        let owner = state
+            .wal
+            .cloud_owner()
+            .ok_or_else(|| MidgeError::Fenced("missing private WAL owner".into()))?;
+        owner.check(fs, self.current_epoch)?;
+        if state.wal.pending_writes != 0
+            || self.open_segment_max_sequence() != 0
+            || writer.selected_prefix() != state.wal.selected
+        {
+            return Err(MidgeError::Busy("private WAL not drained".into()));
+        }
+        self.io = WalIoState::Fenced {
+            fs: fs.clone(),
+            reason: "private WAL closed".into(),
+            sealed_segment: None,
+            authority_lost: false,
+        };
+        Ok(())
     }
 
     fn writer(&self) -> Option<&dyn WalWriter> {
@@ -548,15 +477,6 @@ impl WalActor {
             WalIoState::Memory
             | WalIoState::Transitioning { writer: None, .. }
             | WalIoState::Fenced { .. } => None,
-        }
-    }
-
-    fn filesystem(&self) -> Option<Arc<dyn Fs>> {
-        match &self.io {
-            WalIoState::Open { fs, .. }
-            | WalIoState::Transitioning { fs, .. }
-            | WalIoState::Fenced { fs, .. } => Some(Arc::clone(fs)),
-            WalIoState::Memory => None,
         }
     }
 
@@ -676,28 +596,6 @@ impl WalActor {
         }
     }
 
-    fn take_transition_writer(&mut self) -> Option<Box<dyn WalWriter>> {
-        match &mut self.io {
-            WalIoState::Transitioning { writer, .. } => writer.take(),
-            WalIoState::Memory | WalIoState::Open { .. } | WalIoState::Fenced { .. } => None,
-        }
-    }
-
-    fn install_transition_writer(&mut self, writer: Box<dyn WalWriter>) -> MidgeResult<()> {
-        writer.set_write_authority(self.write_authority());
-        match &mut self.io {
-            WalIoState::Transitioning {
-                writer: current, ..
-            } => {
-                *current = Some(writer);
-                Ok(())
-            }
-            _ => Err(MidgeError::Internal(
-                "replacement WAL writer arrived outside rotation transition".to_string(),
-            )),
-        }
-    }
-
     fn io_error(&self) -> Option<MidgeError> {
         match &self.io {
             WalIoState::Memory | WalIoState::Open { .. } => None,
@@ -748,8 +646,6 @@ impl WalActor {
         authority_lost: bool,
     ) {
         let reason = reason.into();
-        // A fenced WAL records no further floor, so a deferred end is dead.
-        self.unrecorded_floor = None;
         let previous = std::mem::replace(&mut self.io, WalIoState::Memory);
         self.io = match previous {
             WalIoState::Memory => WalIoState::Memory,
@@ -827,8 +723,8 @@ impl WalActor {
         });
     }
 
-    /// Open the WAL actor over `state`'s segment ledger: a file-backed WAL
-    /// appends to the ledger's open segment, a memory-mode one nowhere.
+    /// Open the WAL actor over the journal that recovery left in `state`.
+    /// Memory mode appends nowhere.
     pub(crate) fn open(
         state: &RuntimeState,
         durability_policy: DurabilityPolicy,
@@ -837,15 +733,22 @@ impl WalActor {
         storage_io_timeout: Duration,
     ) -> MidgeResult<Self> {
         let counters = cntryl_midge_core::telemetry::CounterSink::default();
-        let io = match state.wal.history.segment_files() {
-            None => WalIoState::Memory,
-            Some(fs) => {
-                let factory = FsWalFactoryIo::new(Arc::clone(&fs))
-                    .with_io_timeout(storage_io_timeout)
-                    .with_counters(counters.clone());
-                let writer = factory.open_segment(state.wal.open_segment())?;
-                WalIoState::Open { fs, writer }
+        let io = if let Some(writer) =
+            state
+                .wal
+                .take_selected_writer(&state.fs, writer_epoch, storage_io_timeout)?
+        {
+            WalIoState::Open {
+                fs: state.fs.clone(),
+                writer,
             }
+        } else {
+            if !state.is_memory_mode() {
+                return Err(MidgeError::Fenced(
+                    "a persistent database needs its recovered journal".into(),
+                ));
+            }
+            WalIoState::Memory
         };
 
         let actor = Self {
@@ -853,7 +756,7 @@ impl WalActor {
             io,
             counters,
             storage_budget: None,
-            read_resources: None,
+            read_diagnostics: None,
             pending_sync_count: 0,
             durability_policy,
             bytes_since_sync: 0,
@@ -870,8 +773,6 @@ impl WalActor {
             leader_holder_id: String::new(),
             sync_authority_prevalidated: false,
             max_replayable_txn_bytes: None,
-            sync_floor: None,
-            unrecorded_floor: None,
         };
 
         // Log resolved WAL mode for diagnostics
@@ -890,10 +791,6 @@ impl WalActor {
         self.durability_policy
     }
 
-    pub(crate) fn set_sync_floor(&mut self, floor: Option<crate::config::AmortizedSyncFloor>) {
-        self.sync_floor = floor;
-    }
-
     pub(crate) fn set_max_replayable_txn_bytes(&mut self, limit: Option<usize>) {
         self.max_replayable_txn_bytes = limit;
     }
@@ -909,22 +806,19 @@ impl WalActor {
         }
     }
 
-    pub(crate) fn set_storage_budget(&mut self, storage: Arc<cntryl_midge_storage::HybridStorage>) {
-        self.storage_budget = Some(storage);
+    pub(crate) fn set_local_budget(&mut self, budget: cntryl_midge_storage::LocalStorageBudget) {
+        self.storage_budget = Some(budget);
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_read_resources(&self) -> bool {
-        self.read_resources.is_some()
+    pub(crate) fn storage_budget(&self) -> Option<&cntryl_midge_storage::LocalStorageBudget> {
+        self.storage_budget.as_ref()
     }
 
-    /// Lets transaction validation read through the event loop's reader and
-    /// block caches instead of opening SSTs per validated op (#492).
-    pub(crate) fn set_read_resources(
+    pub(crate) fn set_read_diagnostics(
         &mut self,
-        resources: Option<Arc<crate::runtime::read_resources::ReadResources>>,
+        diagnostics: Option<Arc<crate::diagnostics::RuntimeDiagnostics>>,
     ) {
-        self.read_resources = resources;
+        self.read_diagnostics = diagnostics;
     }
 
     fn admit_wal_records(&self, state: &RuntimeState, records: &[WalRecord]) -> MidgeResult<u64> {
@@ -935,9 +829,6 @@ impl WalActor {
         else {
             return Ok(0);
         };
-        if !storage.ephemeral_sst_cache_enabled() {
-            return Ok(0);
-        }
         let bytes = records.iter().try_fold(0_u64, |total, record| {
             let frame = cntryl_midge_durability::wal::encoding::record_frame_size_bound(record)?;
             total
@@ -952,30 +843,19 @@ impl WalActor {
         Ok(bytes)
     }
 
-    /// Live ledger members are owned by the seal/upload/retirement protocol.
-    /// Journal files, orphans, and unresolved unlinks contribute no credit.
+    /// WAL bytes that sealing the open segment will release.
     pub(crate) fn reclaimable_cloud_wal_bytes(&self, state: &RuntimeState) -> u64 {
         if !self.is_cloud_async() || self.is_fenced() || state.is_memory_mode() {
             return 0;
         }
-        let sealed = state
-            .wal
-            .history
-            .ledger()
-            .member_facts()
-            .filter_map(|member| member.sealed.as_ref())
-            .map(|facts| facts.data_len.saturating_add(facts.footer_frame_bytes()))
-            .fold(0_u64, u64::saturating_add);
         // A non-empty open segment has its own scheduled seal deadline.
-        let open = self
-            .writer()
+        self.writer()
             .filter(|_| state.wal.pending_writes > 0)
             .map_or(0, |writer| {
                 writer
                     .current_pos()
                     .saturating_sub(cntryl_midge_durability::wal::format::HEADER_LEN as u64)
-            });
-        sealed.saturating_add(open)
+            })
     }
 
     fn settle_wal_append(&self, admitted: u64, previous_position: u64) {
@@ -1200,8 +1080,11 @@ impl WalActor {
     ) -> Option<DurabilityPolicy> {
         let effective_durability = durability_policy.unwrap_or(self.durability_policy);
         let compatible = if self.is_cloud_async() {
-            effective_durability == DurabilityPolicy::CloudAsync
-                && self.supports_sequenced_submission()
+            match effective_durability {
+                DurabilityPolicy::Strict => self.writer().is_some(),
+                DurabilityPolicy::CloudAsync => self.supports_sequenced_submission(),
+                _ => false,
+            }
         } else {
             matches!(
                 effective_durability,
@@ -1223,30 +1106,17 @@ impl WalActor {
             .unwrap_or_default()
     }
 
+    /// How close the retained segment history is to its limit.
+    pub(crate) fn history_pressure(&self) -> cntryl_midge_durability::wal::traits::HistoryPressure {
+        self.writer()
+            .map(cntryl_midge_durability::wal::WalWriter::history_pressure)
+            .unwrap_or_default()
+    }
+
     /// The highest sequence the open segment holds, or zero when it holds
     /// none: what a seal ticket names.
     pub(crate) fn open_segment_max_sequence(&self) -> u64 {
         self.open_tail().last_seq.unwrap_or(0)
-    }
-
-    /// Retire every WAL segment below `to` through `state`'s ledger. Memory
-    /// mode keeps no segment files, so only the ledger moves.
-    ///
-    /// # Errors
-    ///
-    /// Refuses while the actor is fenced: a fenced writer changes no
-    /// history. Otherwise returns the ledger's error, having removed nothing.
-    pub(crate) fn retire_wal_below(
-        &self,
-        state: &mut RuntimeState,
-        to: cntryl_midge_durability::wal::ledger::SegmentId,
-    ) -> MidgeResult<crate::runtime::wal_history::RetiredWal> {
-        if self.is_fenced() {
-            return Err(self
-                .io_error()
-                .unwrap_or_else(|| MidgeError::RecoveryFailed("the WAL is fenced".to_string())));
-        }
-        state.wal.history.retire_below(to)
     }
 
     #[cfg(test)]
@@ -1272,7 +1142,7 @@ mod tests;
 
 impl WalActor {
     /// Replace the open writer's authority check, as a lease would.
-    #[cfg(all(test, feature = "failpoints"))]
+    #[cfg(test)]
     pub(crate) fn set_write_authority_for_test(
         &self,
         authority: cntryl_midge_durability::wal::traits::WriteAuthority,

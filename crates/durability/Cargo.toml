@@ -39,18 +39,18 @@ rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 time.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-xxhash-rust.workspace = true
 
 [dev-dependencies]
 cntryl-midge-core = { workspace = true, features = ["internal-testing"] }
+cntryl-midge-durability = { path = ".", features = ["internal-testing"] }
 cntryl-midge-storage = { workspace = true, features = ["internal-testing"] }
 cntryl-midge-table = { workspace = true, features = ["internal-testing"] }
 cntryl-stress.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
 tracing-subscriber.workspace = true
 
 [[bench]]

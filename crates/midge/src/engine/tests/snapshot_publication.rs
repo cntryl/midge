@@ -104,11 +104,12 @@ fn should_report_unknown_outcome_when_shutdown_blocks_cloud_confirmation_after_a
         let value = vec![7; 16 * 1024];
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         tx.put(b"k".to_vec(), value.clone(), None)?;
-        let has_run = std::fs::read_dir(directory.path().join("txn")).is_ok_and(|mut entries| {
-            entries.any(|entry| {
-                entry.is_ok_and(|item| item.path().extension().is_some_and(|ext| ext == "run"))
-            })
-        });
+        let has_run =
+            std::fs::read_dir(directory.path().join("cache/txn")).is_ok_and(|mut entries| {
+                entries.any(|entry| {
+                    entry.is_ok_and(|item| item.path().extension().is_some_and(|ext| ext == "run"))
+                })
+            });
         assert_eq!(has_run, spilled);
 
         // Act: close submission after the applied value is visible but before
@@ -272,12 +273,7 @@ fn assert_generation_snapshot(
     );
     assert!(!expected_ssts.is_empty());
     assert!(
-        expected_ssts.is_subset(
-            &engine
-                .runtime_handle
-                .snapshot_pins
-                .pinned_sst_names(Duration::from_secs(10))
-        ),
+        expected_ssts.is_subset(&engine.runtime_handle.snapshot_pins.pinned_sst_names()),
         "captured snapshot sources must remain pinned while its transaction is live"
     );
 }
@@ -479,10 +475,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
 
     let old_snapshot = engine.begin_tx(old_family.id(), TransactionMode::ReadOnly)?;
     let old_sequence = old_snapshot.start_sequence();
-    let old_pins = engine
-        .runtime_handle
-        .snapshot_pins
-        .pinned_sst_names(Duration::from_secs(10));
+    let old_pins = engine.runtime_handle.snapshot_pins.pinned_sst_names();
     assert!(!old_pins.is_empty(), "flushed family snapshot pins its SST");
     assert_eq!(
         old_snapshot.get(b"generation")?.as_deref(),
@@ -500,12 +493,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
     let new_snapshot = engine.begin_tx(new_family.id(), TransactionMode::ReadOnly)?;
 
     // Assert: the captured old source and its GC pin survive later publications.
-    assert!(old_pins.is_subset(
-        &engine
-            .runtime_handle
-            .snapshot_pins
-            .pinned_sst_names(Duration::from_secs(10))
-    ));
+    assert!(old_pins.is_subset(&engine.runtime_handle.snapshot_pins.pinned_sst_names()));
     assert!(new_snapshot.start_sequence() > old_sequence);
     assert_eq!(
         old_snapshot.get(b"generation")?.as_deref(),

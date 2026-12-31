@@ -436,7 +436,6 @@ impl Transaction {
     /// Create a new transaction with the given ID and mode.
     pub(crate) fn new(init: TransactionInit) -> Self {
         let runtime_handle = init.runtime_handle;
-        let storage_budget = runtime_handle.storage_budget.clone();
         Self {
             runtime_handle,
             coordinator: init.coordinator,
@@ -448,8 +447,7 @@ impl Transaction {
                 &init.root,
                 init.memory_mode,
                 init.id,
-            )
-            .with_storage_budget(storage_budget),
+            ),
             assertions: Vec::new(),
             assertion_charge: None,
             memory_pool: init.transaction_memory_pool,
@@ -468,8 +466,8 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns `MidgeError::InvalidArgument` when called on a read-only transaction.
-    /// Returns `MidgeError::ResourceLimit` if the key and value (including the V4
-    /// entry header) cannot fit in a 64 MiB decoded SST block.
+    /// Returns `MidgeError::ResourceLimit` if the entry, including SST V12
+    /// framing, cannot fit in a 64 MiB decoded data page.
     pub fn put(
         &mut self,
         key: Vec<u8>,
@@ -495,8 +493,8 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns `MidgeError::InvalidArgument` when called on a read-only transaction.
-    /// Returns `MidgeError::ResourceLimit` if the key and value (including the V4
-    /// entry header) cannot fit in a 64 MiB decoded SST block.
+    /// Returns `MidgeError::ResourceLimit` if the entry, including SST V12
+    /// framing, cannot fit in a 64 MiB decoded data page.
     pub fn insert(
         &mut self,
         key: Vec<u8>,
@@ -522,8 +520,8 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns `MidgeError::InvalidArgument` when called on a read-only transaction.
-    /// Returns `MidgeError::ResourceLimit` if the key and value (including the V4
-    /// entry header) cannot fit in a 64 MiB decoded SST block.
+    /// Returns `MidgeError::ResourceLimit` if the entry, including SST V12
+    /// framing, cannot fit in a 64 MiB decoded data page.
     pub fn delete(&mut self, key: Vec<u8>) -> MidgeResult<()> {
         if self.is_read_only() {
             return Err(MidgeError::InvalidArgument(

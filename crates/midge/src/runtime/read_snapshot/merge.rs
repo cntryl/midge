@@ -66,12 +66,6 @@ impl ReadSnapshot {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn is_visible_state(state: &KeyState, snapshot_seq: u64) -> bool {
-        snapshot_seq == u64::MAX
-            || Self::state_sequence(state).is_some_and(|state_seq| state_seq <= snapshot_seq)
-    }
-
     pub(super) fn range_tombstone_overlaps_query(
         tombstone: &RangeTombstone,
         start: Option<&[u8]>,

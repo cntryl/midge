@@ -115,7 +115,7 @@ mod tests {
     fn should_refuse_install_when_gate_is_not_held_by_publication_owner() {
         // Arrange
         let mut gate = ManifestPublicationGate::default();
-        assert!(gate.try_acquire(ManifestPublicationOwner::WalPrune));
+        assert!(gate.try_acquire(ManifestPublicationOwner::Flush { flush_id: 9 }));
         let mut slot = PublicationSlot::default();
 
         // Act
@@ -130,7 +130,7 @@ mod tests {
     fn should_leave_other_owner_gate_alone_when_nothing_is_pending() {
         // Arrange
         let mut gate = ManifestPublicationGate::default();
-        assert!(gate.try_acquire(ManifestPublicationOwner::WalPrune));
+        assert!(gate.try_acquire(ManifestPublicationOwner::Flush { flush_id: 9 }));
         let mut slot = PublicationSlot::<&str>::default();
 
         // Act
@@ -154,13 +154,13 @@ mod tests {
         slot.install(&gate, owner.clone(), "captured")
             .expect("install");
         assert!(gate.release(&owner));
-        assert!(gate.try_acquire(ManifestPublicationOwner::WalPrune));
+        assert!(gate.try_acquire(ManifestPublicationOwner::Flush { flush_id: 9 }));
 
         // Act
         let finished = slot.finish(&mut gate);
 
         // Assert
         assert_eq!(finished, Some("captured"));
-        assert!(gate.is_owned_by(&ManifestPublicationOwner::WalPrune));
+        assert!(gate.is_owned_by(&ManifestPublicationOwner::Flush { flush_id: 9 }));
     }
 }

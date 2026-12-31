@@ -222,10 +222,32 @@ impl FileSystemLease {
         Arc::clone(&self.validity)
     }
 
-    fn acquire_in_scope(
+    pub(crate) fn store(&self) -> Arc<FsLeaderStore> {
+        self.leader_store.clone()
+    }
+
+    /// Bind the deployment label before the journal shares the fence.
+    pub(crate) fn configure_journal(
+        &mut self,
+        owner: [u8; 16],
+        deployment: Option<u64>,
+        assigned: Option<u64>,
+    ) -> Result<(), LeaseError> {
+        let store = Arc::get_mut(&mut self.leader_store)
+            .ok_or_else(|| LeaseError::Internal("journal lease already shared".into()))?;
+        store.set_deployment(deployment);
+        self.holder_id = store.journal_holder(owner);
+        self.assigned_epoch = assigned;
+        Ok(())
+    }
+
+    /// Validate the admitted storage generation under the same effect lock
+    /// as the takeover check, before writing a new leader record.
+    pub(crate) fn acquire_checked(
         self: Arc<Self>,
         minimum_epoch: u64,
         scope: Option<&cntryl_midge_core::common::DeadlineScope>,
+        validate_storage: impl FnOnce() -> Result<(), LeaseError>,
     ) -> Result<LeaseGuard, LeaseError> {
         if let Some(scope) = scope {
             scope
@@ -285,6 +307,9 @@ impl FileSystemLease {
                     "filesystem lease reservation changed or expired".into(),
                 ));
             }
+            // The assignment reserves a writer identity, not the files
+            // recovered by the candidate before it observed this record.
+            validate_storage()?;
             if let Some(scope) = scope {
                 scope
                     .begin_ambiguous_mutation("claim assigned filesystem writer lease")
@@ -298,7 +323,7 @@ impl FileSystemLease {
                     .min(self.ttl.saturating_sub(age)),
             )?
         } else {
-            self.acquire_record(minimum_epoch, scope)?
+            self.acquire_record(minimum_epoch, scope, validate_storage)?
         };
 
         let epoch = record.epoch;
@@ -328,13 +353,18 @@ impl FileSystemLease {
         &self,
         minimum_epoch: u64,
         scope: Option<&cntryl_midge_core::common::DeadlineScope>,
+        validate_storage: impl FnOnce() -> Result<(), LeaseError>,
     ) -> Result<LeaderRecord, LeaseError> {
+        let check = |existing: Option<&LeaderRecord>| {
+            self.validate_takeover_record(existing, true)?;
+            validate_storage()
+        };
         let Some(scope) = scope else {
             return self
                 .leader_store
                 .acquire_leadership_after_validation_and_publish(
                     &self.holder_id,
-                    |existing| self.validate_takeover_record(existing, true),
+                    check,
                     |_| Ok(()),
                     minimum_epoch,
                 )
@@ -350,7 +380,7 @@ impl FileSystemLease {
                     &self.holder_id,
                     minimum_epoch,
                     &mut acquisition,
-                    |existing| self.validate_takeover_record(existing, true),
+                    check,
                 );
             acquisition.finish(result)
         };
@@ -419,7 +449,7 @@ impl PrimaryLease for FileSystemLease {
         self: Arc<Self>,
         minimum_epoch: u64,
     ) -> Result<LeaseGuard, LeaseError> {
-        self.acquire_in_scope(minimum_epoch, None)
+        self.acquire_checked(minimum_epoch, None, || Ok(()))
     }
 
     fn try_acquire_with_minimum_epoch_within(
@@ -427,7 +457,7 @@ impl PrimaryLease for FileSystemLease {
         minimum_epoch: u64,
         scope: &cntryl_midge_core::common::DeadlineScope,
     ) -> Result<LeaseGuard, LeaseError> {
-        self.acquire_in_scope(minimum_epoch, Some(scope))
+        self.acquire_checked(minimum_epoch, Some(scope), || Ok(()))
     }
 
     fn renew(&self) -> Result<(), LeaseError> {
@@ -530,6 +560,31 @@ mod tests {
     use super::*;
     use cntryl_midge_core::common::time::calendar::rfc3339;
     use time::{SignedDuration, UtcDateTime};
+
+    #[test]
+    fn should_refuse_an_assigned_lease_when_the_storage_cut_has_changed() {
+        // Arrange
+        let fs = Arc::new(cntryl_midge_core::io::MockFs::new());
+        let mut lease = FileSystemLease::new_with_fs_for_test(fs, Duration::from_secs(30));
+        let holder = format!("midge-handoff-v1/2/{}", uuid::Uuid::new_v4());
+        let assigned = lease.store().acquire_leadership(&holder).unwrap();
+        lease
+            .configure_handoff(holder, Some(assigned.epoch))
+            .unwrap();
+        let lease = Arc::new(lease);
+
+        // Act
+        let result = lease.clone().acquire_checked(0, None, || {
+            Err(LeaseError::AcquisitionFailed("selection changed".into()))
+        });
+
+        // Assert
+        assert!(
+            matches!(result, Err(LeaseError::AcquisitionFailed(reason)) if reason == "selection changed")
+        );
+        assert_eq!(lease.epoch(), 0);
+        assert_eq!(lease.store().read_current().unwrap().unwrap(), assigned);
+    }
 
     #[derive(Clone)]
     struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);

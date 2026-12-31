@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::event_loop::flush::FlushCoordinator;
 use bytes::Bytes;
+use cntryl_midge_core::io::{Durability, File, FsResult, ReadFile};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -106,14 +107,34 @@ fn apply_and_flush_family(
     assert!(!event_loop.state.manifest.files.is_empty());
 }
 
-struct SstReadOpenCounter {
-    inner: cntryl_midge_core::io::RealFs,
-    event_loop_thread: std::thread::ThreadId,
-    event_loop_opens: AtomicUsize,
-    worker_opens: AtomicUsize,
+const LARGE_VALUE_BYTES: usize = 2 * cntryl_midge_table::sst::v12::TAIL_BYTES;
+
+fn flush_large_validation_value(
+    event_loop: &mut EventLoop,
+    mut request: ApplyTransactionRequest,
+    cf_id: u32,
+) {
+    // Leave the data page outside the tail that the selected SST reader pins.
+    event_loop.pipeline.compression = cntryl_midge_core::codec::CompressionPolicy::None;
+    let [TransactionOp::Put { value, .. }] = request.ops.as_mut_slice() else {
+        panic!("large value fixture requires one put");
+    };
+    *value = Bytes::from(vec![b'v'; LARGE_VALUE_BYTES]);
+    apply_and_flush_family(event_loop, request, cf_id);
 }
 
-impl cntryl_midge_core::io::ReadFs for SstReadOpenCounter {
+struct SstReadCounter {
+    inner: cntryl_midge_core::io::RealFs,
+    reads: Arc<SstReads>,
+}
+
+struct SstReads {
+    event_loop_thread: std::thread::ThreadId,
+    event_loop: AtomicUsize,
+    worker: AtomicUsize,
+}
+
+impl cntryl_midge_core::io::ReadFs for SstReadCounter {
     fn open_read(
         &self,
         path: &cntryl_midge_core::io::FsPath,
@@ -144,32 +165,72 @@ impl cntryl_midge_core::io::ReadFs for SstReadOpenCounter {
     }
 }
 
-impl SstReadOpenCounter {
-    fn record_read_open(
+impl SstReadCounter {
+    fn wrap_read<'a>(
         &self,
         path: &cntryl_midge_core::io::FsPath,
         options: cntryl_midge_core::io::OpenOptions,
-    ) {
+        file: Box<dyn File + 'a>,
+    ) -> Box<dyn File + 'a> {
         if options.mode == cntryl_midge_core::io::OpenMode::ReadOnly
             && std::path::Path::new(&path.0)
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
         {
-            let current = std::thread::current();
-            if current.id() == self.event_loop_thread {
-                self.event_loop_opens.fetch_add(1, Ordering::SeqCst);
-            } else if current
-                .name()
-                .is_some_and(|name| name.starts_with("midge-commit-validation-"))
-            {
-                self.worker_opens.fetch_add(1, Ordering::SeqCst);
-            }
-            cntryl_midge_core::failpoints::fail_point!("midge::validation_test::sst_open");
+            Box::new(CountedSstRead {
+                file,
+                reads: Arc::clone(&self.reads),
+            })
+        } else {
+            file
         }
     }
 }
 
-impl cntryl_midge_core::io::Fs for SstReadOpenCounter {
+struct CountedSstRead<'a> {
+    file: Box<dyn File + 'a>,
+    reads: Arc<SstReads>,
+}
+
+impl ReadFile for CountedSstRead<'_> {
+    fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
+        let thread = std::thread::current();
+        if thread.id() == self.reads.event_loop_thread {
+            self.reads.event_loop.fetch_add(1, Ordering::SeqCst);
+        } else if thread
+            .name()
+            .is_some_and(|name| name.starts_with("midge-commit-validation-"))
+        {
+            self.reads.worker.fetch_add(1, Ordering::SeqCst);
+            cntryl_midge_core::failpoints::fail_point!("midge::validation_test::sst_read");
+        }
+        self.file.read_at(offset, len)
+    }
+
+    fn len(&self) -> FsResult<u64> {
+        self.file.len()
+    }
+}
+
+impl File for CountedSstRead<'_> {
+    fn write_at(&mut self, offset: u64, data: Bytes) -> FsResult<()> {
+        self.file.write_at(offset, data)
+    }
+
+    fn truncate(&mut self, len: u64) -> FsResult<()> {
+        self.file.truncate(len)
+    }
+
+    fn append(&mut self, data: Bytes) -> FsResult<u64> {
+        self.file.append(data)
+    }
+
+    fn sync(&mut self, durability: Durability) -> FsResult<()> {
+        self.file.sync(durability)
+    }
+}
+
+impl cntryl_midge_core::io::Fs for SstReadCounter {
     fn persistent_handle_capability(
         &self,
     ) -> Option<&dyn cntryl_midge_core::io::PersistentHandleFs> {
@@ -188,8 +249,8 @@ impl cntryl_midge_core::io::Fs for SstReadOpenCounter {
         path: &cntryl_midge_core::io::FsPath,
         options: cntryl_midge_core::io::OpenOptions,
     ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::File + '_>> {
-        self.record_read_open(path, options);
-        self.inner.open(path, options)
+        let file = self.inner.open(path, options)?;
+        Ok(self.wrap_read(path, options, file))
     }
 
     fn remove_file(
@@ -230,41 +291,50 @@ impl cntryl_midge_core::io::Fs for SstReadOpenCounter {
     }
 }
 
-impl cntryl_midge_core::io::PersistentHandleFs for SstReadOpenCounter {
+impl cntryl_midge_core::io::PersistentHandleFs for SstReadCounter {
     fn open_persistent(
         &self,
         path: &cntryl_midge_core::io::FsPath,
         options: cntryl_midge_core::io::OpenOptions,
     ) -> cntryl_midge_core::io::FsResult<Box<dyn cntryl_midge_core::io::File>> {
-        self.record_read_open(path, options);
-        cntryl_midge_core::io::PersistentHandleFs::open_persistent(&self.inner, path, options)
+        let file = self.inner.open_persistent(path, options)?;
+        Ok(self.wrap_read(path, options, file))
     }
 }
 
 fn create_counted_event_loop(
-) -> cntryl_midge_core::common::MidgeResult<(tempfile::TempDir, EventLoop, Arc<SstReadOpenCounter>)>
-{
+) -> cntryl_midge_core::common::MidgeResult<(tempfile::TempDir, EventLoop, Arc<SstReads>)> {
     let directory = tempfile::tempdir()?;
-    let fs = Arc::new(SstReadOpenCounter {
+    let reads = Arc::new(SstReads {
+        event_loop_thread: std::thread::current().id(),
+        event_loop: AtomicUsize::new(0),
+        worker: AtomicUsize::new(0),
+    });
+    let fs = Arc::new(SstReadCounter {
         inner: cntryl_midge_core::io::RealFs::new(directory.path())
             .map_err(cntryl_midge_core::io::FsError::into_midge)?,
-        event_loop_thread: std::thread::current().id(),
-        event_loop_opens: AtomicUsize::new(0),
-        worker_opens: AtomicUsize::new(0),
+        reads: Arc::clone(&reads),
     });
-    let mut state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
-    state.fs = fs.clone();
+    let state = crate::runtime::RuntimeState::try_from(crate::runtime::state::LocalStartup {
+        db_path: directory.path(),
+        fs: fs.clone(),
+        owner: [1; 16],
+        memory: &ResourceBudget::new(64 * 1024 * 1024),
+        timeout: cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    })?;
+    let writer_epoch = state.writer_epoch;
     let event_loop = EventLoop::new(
         state,
         false,
         Arc::new(crate::runtime::ResponseRouter::new()),
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
+            writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
-    Ok((directory, event_loop, fs))
+    Ok((directory, event_loop, reads))
 }
 
 #[test]
@@ -379,8 +449,9 @@ fn compact_validation_tombstones(
     // The two overlapping sources require a rewrite instead of an identity move.
     let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1)
         .with_tombstone_gc_eligibility(true, false);
-    plan.input_files.clone_from(&sources);
-    plan.source_files = sources;
+    for source in sources {
+        plan.add_test_source(source);
+    }
     let messages = crossbeam::channel::never();
     let (worker_messages, notifications) = crossbeam::channel::unbounded();
     event_loop.pipeline.worker_msg_tx = Some(worker_messages);
@@ -404,10 +475,10 @@ fn compact_validation_tombstones(
 #[test]
 fn should_select_detached_validation_completion_without_event_loop_sst_reads() -> MidgeResult<()> {
     // Arrange
-    let (_directory, mut event_loop, sst_opens) = create_counted_event_loop()?;
-    apply_and_flush(&mut event_loop, request(94_600, b"seed", false));
-    sst_opens.event_loop_opens.store(0, Ordering::SeqCst);
-    let mut checked = request(94_601, b"new-key", true);
+    let (_directory, mut event_loop, sst_reads) = create_counted_event_loop()?;
+    flush_large_validation_value(&mut event_loop, request(94_600, b"seed", false), 0);
+    sst_reads.event_loop.store(0, Ordering::SeqCst);
+    let mut checked = request(94_601, b"seed", true);
     checked.start_sequence = Some(event_loop.state.applied_sequence);
     checked.durability_policy = Some(cntryl_midge_durability::wal::DurabilityPolicy::BestEffort);
     let router = Arc::clone(&event_loop.routing.router);
@@ -431,15 +502,17 @@ fn should_select_detached_validation_completion_without_event_loop_sst_reads() -
             })
             .expect("submit checked transaction to event loop");
         let result = response.recv_timeout(Duration::from_secs(10));
+        let loop_reads = sst_reads.event_loop.load(Ordering::SeqCst);
+        let worker_reads = sst_reads.worker.load(Ordering::SeqCst);
         msg_tx
             .send(RuntimeMsg::Shutdown)
             .expect("request event loop shutdown after validation completion");
-        result
+        (result, loop_reads, worker_reads)
     });
 
     // Act
     event_loop.run(&msg_rx, &worker_msg_rx);
-    let result = client_thread
+    let (result, loop_reads, worker_reads) = client_thread
         .join()
         .expect("validation client exits after receiving the response");
 
@@ -449,7 +522,11 @@ fn should_select_detached_validation_completion_without_event_loop_sst_reads() -
         Ok(RuntimeResponse::TransactionApplied { .. })
     ));
     assert_eq!(router.pending_len(), 0);
-    assert_eq!(sst_opens.event_loop_opens.load(Ordering::SeqCst), 0);
+    assert_eq!(loop_reads, 0);
+    assert!(
+        worker_reads > 0,
+        "the validation worker must read the SST page"
+    );
     Ok(())
 }
 
@@ -459,11 +536,11 @@ fn should_reuse_detached_proof_when_other_family_validates_during_held_sst_read(
     // Arrange: both families have a real SST that their checked writes must read.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
-    let (_directory, mut event_loop, _) = create_counted_event_loop()?;
+    let (_directory, mut event_loop, sst_reads) = create_counted_event_loop()?;
     let other = event_loop.state.create_cf("other".into())?;
-    apply_and_flush(&mut event_loop, request(94_610, b"seed", false));
-    apply_and_flush_family(&mut event_loop, family_request(94_611, other, false), other);
-    let held = HeldCallback::first("midge::validation_test::sst_open");
+    flush_large_validation_value(&mut event_loop, request(94_610, b"seed", false), 0);
+    flush_large_validation_value(&mut event_loop, family_request(94_611, other, false), other);
+    let held = HeldCallback::first("midge::validation_test::sst_read");
     let passes = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&passes);
     fail::cfg_callback("midge::validation::before_snapshot_reads", move || {
@@ -473,7 +550,7 @@ fn should_reuse_detached_proof_when_other_family_validates_during_held_sst_read(
     let first = start_family_validation(&mut event_loop, 94_612, 0);
     held.reached.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // Act: keep the first validation in the SST open while another family writes and validates.
+    // Act: hold the first SST page read while another family writes and validates.
     let messages = crossbeam::channel::never();
     let blind = event_loop
         .routing
@@ -511,6 +588,7 @@ fn should_reuse_detached_proof_when_other_family_validates_during_held_sst_read(
         RuntimeResponse::TransactionApplied { .. }
     ));
     assert_eq!(passes.load(Ordering::SeqCst), 2);
+    assert!(sst_reads.worker.load(Ordering::SeqCst) >= 2);
     Ok(())
 }
 
@@ -634,39 +712,38 @@ fn assert_intervening_flushed_write_is_seen(
 ) -> MidgeResult<()> {
     // Arrange
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let (_directory, mut event_loop, sst_opens) = create_counted_event_loop()?;
+    let (_directory, mut event_loop, sst_reads) = create_counted_event_loop()?;
     apply_and_flush(&mut event_loop, request(94_600, b"seed", false));
     checked.start_sequence = Some(event_loop.state.applied_sequence);
-    sst_opens.event_loop_opens.store(0, Ordering::SeqCst);
-    sst_opens.worker_opens.store(0, Ordering::SeqCst);
+    sst_reads.event_loop.store(0, Ordering::SeqCst);
     let diagnostics = Arc::clone(&event_loop.state.diagnostics);
-    let initial_opens = diagnostics.sst_metrics().reader_cache_misses();
+    let initial_block_reads = diagnostics.sst_metrics().data_blocks_read();
     let held = HeldCallback::first("midge::validation::before_snapshot_reads");
     let response = event_loop
         .routing
         .router
         .register(94_601, "conflict checked commit");
 
-    // Act: no SST opens on the loop while the read worker is held. A blind
+    // Act: no SST reads on the loop while the read worker is held. A blind
     // write and its flush progress, removing the intervening active memtable.
     WalCoordinator::apply_transaction(&mut event_loop, &crossbeam::channel::never(), checked, None);
     held.reached
         .recv_timeout(Duration::from_secs(10))
         .expect("read worker reached hold");
     assert_eq!(
-        sst_opens.event_loop_opens.load(Ordering::SeqCst),
+        sst_reads.event_loop.load(Ordering::SeqCst),
         0,
-        "conflict-checked dispatch must not open an SST on the event loop"
+        "conflict-checked dispatch must not read an SST on the event loop"
     );
     assert_eq!(
-        sst_opens.worker_opens.load(Ordering::SeqCst),
+        sst_reads.worker.load(Ordering::SeqCst),
         0,
         "the held validation worker has not started SST reads"
     );
-    apply_and_flush(&mut event_loop, request(94_602, b"conflict", false));
+    flush_large_validation_value(&mut event_loop, request(94_602, b"conflict", false), 0);
     assert_eq!(
-        diagnostics.sst_metrics().reader_cache_misses(),
-        initial_opens
+        diagnostics.sst_metrics().data_blocks_read(),
+        initial_block_reads
     );
     held.release.send(()).expect("release first read pass");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -686,17 +763,20 @@ fn assert_intervening_flushed_write_is_seen(
         "unexpected validation result: {result:?}"
     );
     assert!(held.calls.load(Ordering::SeqCst) >= 2);
-    assert!(diagnostics.sst_metrics().reader_cache_misses() > initial_opens);
+    assert!(diagnostics.sst_metrics().data_blocks_read() > initial_block_reads);
     assert!(
-        sst_opens.worker_opens.load(Ordering::SeqCst) > 0,
-        "the detached read worker should open the SST after release"
+        sst_reads.worker.load(Ordering::SeqCst) > 0,
+        "the detached validation worker must read a V12 block after release"
     );
     assert_eq!(event_loop.state.applied_sequence, 6);
     assert_eq!(event_loop.state.sequence, 6);
     let snapshot = event_loop.create_read_snapshot(0).expect("current family");
     assert_eq!(snapshot.get(b"unrelated", 6)?, None);
     assert_eq!(snapshot.get(b"seed", 6)?, Some(b"value".to_vec()));
-    assert_eq!(snapshot.get(b"conflict", 6)?, Some(b"value".to_vec()));
+    assert_eq!(
+        snapshot.get(b"conflict", 6)?,
+        Some(vec![b'v'; LARGE_VALUE_BYTES])
+    );
     Ok(())
 }
 

@@ -1,17 +1,12 @@
-//! Request budgets over each provider's native upload and catalog
-//! publication paths, against a small in-process object store.
+//! Request budgets over each provider's native upload paths, against a small in-process object store.
 
-use crate::runtime::hybrid_persistence::CloudPersistence;
 use base64::Engine as _;
 use cntryl_midge_core::common::OperationDeadline;
-use cntryl_midge_durability::wal::format::{segment::SegmentBuilder, ChainLink};
 use cntryl_midge_storage::cloud::native_http::{NativeHttpServer, Request, Response};
 use cntryl_midge_storage::cloud::CloudStorage;
 use cntryl_midge_storage::config::{S3CompatibleConfig, S3CredentialSource};
-use cntryl_midge_storage::HybridStorage;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 /// The wire protocol the in-process store speaks.
 #[derive(Clone, Copy, Debug)]
@@ -22,8 +17,6 @@ enum Dialect {
 }
 
 impl Dialect {
-    const ALL: [Self; 3] = [Self::S3, Self::Azure, Self::GcsXml];
-
     fn backend(self, endpoint: String) -> Arc<dyn cntryl_midge_storage::cloud::CloudBackend> {
         match self {
             Self::S3 => {
@@ -153,28 +146,149 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-#[derive(Default)]
-enum CatalogFault {
-    #[default]
-    None,
-    RejectMirror,
-    LosePrimaryResponse,
-}
-
 struct State {
     dialect: Dialect,
     objects: HashMap<String, (Vec<u8>, usize)>,
     requests: Vec<(String, String)>,
-    fault: CatalogFault,
+    version_id: Option<&'static str>,
+    /// Name each stored version, as a versioned bucket or container does.
+    versioned: bool,
     omit_receipts: bool,
     corrupt_upload: bool,
+    range_trace: Option<RangeTrace>,
+}
+
+#[derive(Default)]
+struct RangeTrace {
+    transfers: Vec<RangeTransfer>,
+    reject_next: bool,
+    replace_after: Option<(String, u64)>,
+}
+
+struct RangeTransfer {
+    path: String,
+    start: u64,
+    requested_bytes: u64,
+    bytes: u64,
+    failed: bool,
+}
+
+impl State {
+    fn list(&self, request: &Request) -> Option<Response> {
+        if request.method != "GET" {
+            return None;
+        }
+        let url = reqwest::Url::parse(&format!("http://fixture.invalid{}", request.path)).ok()?;
+        let container = match self.dialect {
+            Dialect::S3 | Dialect::GcsXml => "/bucket",
+            Dialect::Azure => "/account/container",
+        };
+        if url.path().trim_end_matches('/') != container {
+            return None;
+        }
+        let prefix = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "prefix").then_some(value))
+            .unwrap_or_default();
+        let container_path = format!("{container}/");
+        let mut keys: Vec<_> = self
+            .objects
+            .keys()
+            .filter_map(|path| path.strip_prefix(container_path.as_str()))
+            .filter(|key| key.starts_with(prefix.as_ref()))
+            .collect();
+        keys.sort_unstable();
+        let (open, item_open, item_close, close) = match self.dialect {
+            Dialect::S3 | Dialect::GcsXml => (
+                "<ListBucketResult>",
+                "<Contents><Key>",
+                "</Key></Contents>",
+                "<IsTruncated>false</IsTruncated></ListBucketResult>",
+            ),
+            Dialect::Azure => (
+                "<EnumerationResults><Blobs>",
+                "<Blob><Name>",
+                "</Name></Blob>",
+                "</Blobs><NextMarker></NextMarker></EnumerationResults>",
+            ),
+        };
+        let mut body = String::from(open);
+        for key in keys {
+            body.push_str(item_open);
+            body.push_str(key);
+            body.push_str(item_close);
+        }
+        body.push_str(close);
+        Some(Response::new(200, body.into_bytes()))
+    }
+
+    fn name_version(&self, mut response: Response, version: usize) -> Response {
+        let generated = self
+            .versioned
+            .then(|| format!("2026-06-01T17:01:{version:02}.0000000Z"));
+        let name = match self.dialect {
+            Dialect::S3 => "x-amz-version-id",
+            Dialect::Azure => "x-ms-version-id",
+            Dialect::GcsXml => return response,
+        };
+        if let Some(id) = self.version_id.map(str::to_owned).or(generated) {
+            response.headers.push((name.into(), id));
+        }
+        response
+    }
 }
 
 fn respond(state: &mut State, request: Request) -> Response {
     state
         .requests
         .push((request.method.clone(), request.path.clone()));
+    let range = header(&request, "range").filter(|_| request.method == "GET");
+    let (Some(trace), Some(range)) = (&mut state.range_trace, range) else {
+        return respond_to_object(state, request);
+    };
+    let (start, end) = range
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
+    let path = request.path.clone();
+    let reject = std::mem::take(&mut trace.reject_next);
+    let response = if reject {
+        state.dialect.precondition_failed()
+    } else {
+        respond_to_object(state, request)
+    };
+    let failed = response.status != 206;
+    let trace = state.range_trace.as_mut().unwrap();
+    if !failed
+        && trace
+            .replace_after
+            .as_ref()
+            .is_some_and(|(key, offset)| key == &path && *offset == start)
+    {
+        trace.replace_after = None;
+        state.objects.get_mut(&path).unwrap().1 += 1;
+    }
+    trace.transfers.push(RangeTransfer {
+        path,
+        start,
+        requested_bytes: end - start + 1,
+        bytes: if failed {
+            0
+        } else {
+            response.body.len() as u64
+        },
+        failed,
+    });
+    response
+}
+
+fn respond_to_object(state: &mut State, request: Request) -> Response {
     let dialect = state.dialect;
+    if let Some(response) = state.list(&request) {
+        return response;
+    }
     let existing = state.objects.get(&request.path);
     if dialect.precondition_fails(&request, existing.map(|(_, version)| *version)) {
         return dialect.precondition_failed();
@@ -185,6 +299,7 @@ fn respond(state: &mut State, request: Request) -> Response {
     let Some((bytes, version)) = existing else {
         return Response::new(404, Vec::new());
     };
+    let identify = |response| state.name_version(dialect.identify(response, *version), *version);
     if let Some(range) = header(&request, "range") {
         let (start, end) = range
             .strip_prefix("bytes=")
@@ -193,36 +308,24 @@ fn respond(state: &mut State, request: Request) -> Response {
             .unwrap();
         let start: usize = start.parse().unwrap();
         let end: usize = end.parse().unwrap();
-        let mut response =
-            dialect.identify(Response::new(206, bytes[start..=end].to_vec()), *version);
+        let mut response = identify(Response::new(206, bytes[start..=end].to_vec()));
         response.headers.push((
             "Content-Range".into(),
             format!("bytes {start}-{end}/{}", bytes.len()),
         ));
         return response;
     }
-    dialect.identify(Response::new(200, bytes.clone()), *version)
+    identify(Response::new(200, bytes.clone()))
 }
 
 fn put(state: &mut State, request: Request) -> Response {
     let dialect = state.dialect;
-    if matches!(state.fault, CatalogFault::RejectMirror)
-        && request
-            .path
-            .ends_with(cntryl_midge_durability::wal::cloud_catalog::MIRROR_OBJECT_KEY)
-    {
-        state.fault = CatalogFault::None;
-        return Response::new(403, Vec::new());
-    }
     let sent = dialect.sent_checksum(&request);
     let version = state
         .objects
         .get(&request.path)
         .map_or(1, |(_, version)| version + 1);
-    let corrupt = state.corrupt_upload
-        && std::path::Path::new(&request.path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wal"));
+    let corrupt = state.corrupt_upload && request.path.contains("/wal/");
     let body = if corrupt {
         b"corrupted".to_vec()
     } else {
@@ -233,7 +336,7 @@ fn put(state: &mut State, request: Request) -> Response {
         response.headers.push(dialect.receipt(sent, &body, corrupt));
     }
     state.objects.insert(request.path, (body, version));
-    response
+    state.name_version(response, version)
 }
 
 struct Fixture {
@@ -249,29 +352,18 @@ impl Fixture {
             dialect,
             objects: HashMap::new(),
             requests: Vec::new(),
-            fault: CatalogFault::None,
+            version_id: None,
+            versioned: false,
             omit_receipts: false,
             corrupt_upload: false,
+            range_trace: None,
         }));
         let served = Arc::clone(&state);
         Self {
             dialect,
             server: NativeHttpServer::start(move |_, request| {
                 let mut state = served.lock().unwrap();
-                let lose_reply = matches!(state.fault, CatalogFault::LosePrimaryResponse)
-                    && request.method == "PUT"
-                    && request
-                        .path
-                        .ends_with(cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY);
-                if lose_reply {
-                    state.fault = CatalogFault::None;
-                }
-                let response = respond(&mut state, request);
-                if lose_reply {
-                    None
-                } else {
-                    Some(response)
-                }
+                Some(respond(&mut state, request))
             }),
             state,
             directory: tempfile::tempdir().unwrap(),
@@ -282,378 +374,9 @@ impl Fixture {
         self.state.lock().unwrap().objects[&self.dialect.path(key)].clone()
     }
 
-    fn storage(&self) -> CloudPersistence {
-        self.storage_with_timeout(Duration::from_secs(5))
-    }
-
-    fn storage_with_timeout(&self, timeout: Duration) -> CloudPersistence {
-        CloudPersistence::new(Arc::new(
-            HybridStorage::with_policy_event_sender_and_limits(
-                Arc::new(CloudStorage::new(self.backend(), "db".into())),
-                cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-                None,
-                cntryl_midge_storage::hybrid::backend::HybridQueueLimits {
-                    callback_timeout: timeout,
-                    ..cntryl_midge_storage::hybrid::backend::HybridQueueLimits::default()
-                },
-            ),
-        ))
-    }
-
     fn backend(&self) -> Arc<dyn cntryl_midge_storage::cloud::CloudBackend> {
         self.dialect.backend(self.server.endpoint.clone())
     }
-
-    fn assert_recovered_rows(
-        &self,
-        catalog: &cntryl_midge_durability::wal::cloud_catalog::WalPublicationCatalog,
-        expected: u64,
-    ) {
-        let local: Arc<dyn cntryl_midge_core::io::Fs> =
-            Arc::new(cntryl_midge_core::io::MockFs::new());
-        let remote: Arc<dyn cntryl_midge_storage::StorageBackend> =
-            Arc::new(CloudStorage::new(self.backend(), "db".into()));
-        let recovered =
-            crate::runtime::cloud_startup::streaming_wal_plan::StreamingCloudWalRecovery::build(
-                &local,
-                None,
-                &remote,
-                catalog,
-                cntryl_midge_durability::RecoveryPolicy::Strict,
-                Duration::from_secs(5),
-                127,
-                cntryl_midge_durability::wal::recovery::streaming::StreamingReplayLimits {
-                    max_frame_bytes: 128 * 1024,
-                    max_pending_txn_bytes: 256 * 1024,
-                    max_memtable_encoded_bytes: 256 * 1024,
-                    target_memtable_encoded_bytes: 256 * 1024,
-                },
-            )
-            .unwrap();
-        let mut memtables = HashMap::from([(
-            0,
-            Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new()),
-        )]);
-        let stats = cntryl_midge_durability::wal::recovery::replay_wal_with_frontiers_within(
-            recovered.fs.as_ref(),
-            &recovered.segments,
-            &mut memtables,
-            cntryl_midge_durability::wal::recovery::ReplayPolicy::Strict,
-            &cntryl_midge_durability::metadata::frontiers::FlushFrontiers::default(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(stats.record_count, expected, "{:?}", self.dialect);
-        assert_eq!(stats.max_sequence, Some(expected), "{:?}", self.dialect);
-        assert_eq!(
-            memtables[&0].get_at_seq(b"key", expected).unwrap(),
-            Some(b"value".to_vec()),
-            "{:?}",
-            self.dialect
-        );
-    }
-
-    fn segment(
-        &self,
-        id: u64,
-        previous: ChainLink,
-    ) -> (cntryl_midge_core::io::FsLocation, ChainLink) {
-        let record = cntryl_midge_durability::wal::WalRecord::new(
-            cntryl_midge_durability::wal::WalOpKind::Put,
-            bytes::Bytes::from_static(b"key"),
-            Some(bytes::Bytes::from_static(b"value")),
-            id,
-        );
-        let (bytes, link) = SegmentBuilder::new(id, 7, previous).record(&record).seal();
-        let path = self.directory.path().join(format!("{id}.wal"));
-        std::fs::write(&path, bytes).unwrap();
-        (cntryl_midge_core::io::FsLocation::host_file(&path), link)
-    }
-
-    fn try_publish(
-        &self,
-        storage: &CloudPersistence,
-        id: u64,
-        previous: ChainLink,
-    ) -> cntryl_midge_core::common::MidgeResult<ChainLink> {
-        let (source, link) = self.segment(id, previous);
-        storage.enqueue_wal_segment(&source, id, id).unwrap();
-        let uploaded = await_upload(storage, id);
-        assert!(
-            matches!(
-                uploaded,
-                cntryl_midge_storage::StorageEvent::CloudAck { .. }
-            ),
-            "{:?}: {uploaded:?}",
-            self.dialect
-        );
-        storage.publish_remote_wal_segment(id, id, &source, 7, &OperationDeadline::unbounded())?;
-        Ok(link)
-    }
-
-    fn publish(&self, storage: &CloudPersistence, id: u64, previous: ChainLink) -> ChainLink {
-        self.try_publish(storage, id, previous)
-            .unwrap_or_else(|error| panic!("{:?}: {error:?}", self.dialect))
-    }
 }
 
-fn await_upload(storage: &CloudPersistence, id: u64) -> cntryl_midge_storage::StorageEvent {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        for event in storage.process_uploads() {
-            if matches!(&event,
-                cntryl_midge_storage::StorageEvent::CloudAck { segment_id, .. }
-                | cntryl_midge_storage::StorageEvent::CloudFail { segment_id, .. } if *segment_id == id)
-            {
-                return event;
-            }
-        }
-        assert!(Instant::now() < until, "upload did not complete");
-        std::thread::yield_now();
-    }
-}
-
-#[test]
-fn should_publish_wal_with_three_requests_when_authority_is_warm_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        let storage = fixture.storage();
-        storage.fence_cloud_wal_catalog(7).unwrap();
-        let previous = fixture.publish(&storage, 1, ChainLink::GENESIS);
-        fixture.state.lock().unwrap().requests.clear();
-
-        // Act
-        fixture.publish(&storage, 2, previous);
-        let requests = fixture.state.lock().unwrap().requests.clone();
-
-        // Assert
-        assert_eq!(
-            requests.len(),
-            3,
-            "{dialect:?}: one WAL PUT and two catalog PUTs: {requests:?}"
-        );
-        assert!(requests.iter().all(|(method, _)| method == "PUT"));
-        drop(storage);
-        let reopened = fixture.storage();
-        let catalog = reopened.fence_cloud_wal_catalog(8).unwrap();
-        reopened.verify_remote_wal_segment(1, 1).unwrap();
-        reopened.verify_remote_wal_segment(2, 2).unwrap();
-        fixture.assert_recovered_rows(&catalog, 2);
-    }
-}
-
-#[test]
-fn should_reject_cached_publication_when_successor_fences_catalog_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        let predecessor = fixture.storage();
-        predecessor.fence_cloud_wal_catalog(7).unwrap();
-        let previous = fixture.publish(&predecessor, 1, ChainLink::GENESIS);
-        let successor = fixture.storage();
-        successor.fence_cloud_wal_catalog(8).unwrap();
-        let before = fixture.object(cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY);
-
-        // Act
-        let result = fixture.try_publish(&predecessor, 2, previous);
-
-        // Assert
-        assert!(
-            matches!(
-                result,
-                Err(cntryl_midge_core::common::MidgeError::Fenced(_))
-            ),
-            "{dialect:?}: {result:?}"
-        );
-        assert_eq!(
-            fixture.object(cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY),
-            before
-        );
-        successor.verify_remote_wal_segment(1, 1).unwrap();
-        assert!(successor.verify_remote_wal_segment(2, 2).is_err());
-    }
-}
-
-#[test]
-fn should_repair_mirror_on_reopen_when_receipted_primary_commits_alone_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        let storage = fixture.storage();
-        storage.fence_cloud_wal_catalog(7).unwrap();
-        let previous = fixture.publish(&storage, 1, ChainLink::GENESIS);
-        fixture.state.lock().unwrap().fault = CatalogFault::RejectMirror;
-
-        // Act
-        let result = fixture.try_publish(&storage, 2, previous);
-        assert!(result.is_err(), "{dialect:?}");
-        drop(storage);
-        let reopened = fixture.storage();
-        let catalog = reopened.fence_cloud_wal_catalog(8).unwrap();
-
-        // Assert
-        reopened.verify_remote_wal_segment(1, 1).unwrap();
-        reopened.verify_remote_wal_segment(2, 2).unwrap();
-        fixture.assert_recovered_rows(&catalog, 2);
-        let primary = fixture
-            .object(cntryl_midge_durability::wal::cloud_catalog::OBJECT_KEY)
-            .0;
-        let mirror = fixture
-            .object(cntryl_midge_durability::wal::cloud_catalog::MIRROR_OBJECT_KEY)
-            .0;
-        assert_eq!(primary, mirror, "{dialect:?}");
-    }
-}
-
-#[test]
-fn should_verify_remote_bytes_when_provider_omits_checksum_receipts_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        fixture.state.lock().unwrap().omit_receipts = true;
-        let storage = fixture.storage();
-        storage.fence_cloud_wal_catalog(7).unwrap();
-        fixture.state.lock().unwrap().requests.clear();
-
-        // Act
-        fixture.publish(&storage, 1, ChainLink::GENESIS);
-
-        // Assert
-        let requests = fixture.state.lock().unwrap().requests.clone();
-        assert!(
-            requests.iter().any(|(method, key)| method == "GET"
-                && std::path::Path::new(key)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wal"))),
-            "{dialect:?}: {requests:?}"
-        );
-        drop(storage);
-        let reopened = fixture.storage();
-        reopened.fence_cloud_wal_catalog(8).unwrap();
-        reopened.verify_remote_wal_segment(1, 1).unwrap();
-    }
-}
-
-#[test]
-fn should_refuse_cloud_ack_when_upload_checksum_and_bytes_disagree_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        let storage = fixture.storage();
-        storage.fence_cloud_wal_catalog(7).unwrap();
-        fixture.state.lock().unwrap().corrupt_upload = true;
-        let (source, _) = fixture.segment(1, ChainLink::GENESIS);
-
-        // Act
-        storage.enqueue_wal_segment(&source, 1, 1).unwrap();
-        let result = await_upload(&storage, 1);
-
-        // Assert
-        assert!(
-            matches!(
-                result,
-                cntryl_midge_storage::StorageEvent::CloudFail {
-                    failure_kind: cntryl_midge_storage::CloudUploadFailureKind::Corruption,
-                    ..
-                }
-            ),
-            "{dialect:?}: {result:?}"
-        );
-        assert!(storage.verify_remote_wal_segment(1, 1).is_err());
-    }
-}
-
-#[test]
-fn should_reload_authority_on_retry_when_primary_write_response_is_lost_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        let storage = fixture.storage_with_timeout(Duration::from_secs(1));
-        storage.fence_cloud_wal_catalog(7).unwrap();
-        let previous = fixture.publish(&storage, 1, ChainLink::GENESIS);
-        fixture.state.lock().unwrap().fault = CatalogFault::LosePrimaryResponse;
-
-        // Act
-        let uncertain = fixture.try_publish(&storage, 2, previous);
-        let retried = fixture.try_publish(&storage, 2, previous);
-
-        // Assert
-        assert!(
-            uncertain.is_err(),
-            "{dialect:?}: lost receipt must not acknowledge a commit"
-        );
-        assert!(
-            retried.is_ok(),
-            "{dialect:?}: reload must reconcile the committed primary: {retried:?}"
-        );
-        drop(storage);
-        let reopened = fixture.storage();
-        let catalog = reopened.fence_cloud_wal_catalog(8).unwrap();
-        fixture.assert_recovered_rows(&catalog, 2);
-    }
-}
-
-#[test]
-fn should_release_upload_workspace_when_control_receipt_is_retained_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange
-        let fixture = Fixture::new(dialect);
-        let storage = fixture.storage();
-        let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(1024);
-        let bytes = b"admitted control bytes";
-
-        // Act
-        let object = storage
-            .write_control_object(
-                "control",
-                None,
-                bytes,
-                &budget,
-                &OperationDeadline::from_budget(Duration::from_secs(5)),
-            )
-            .unwrap();
-
-        // Assert
-        assert!(object.has_write_receipt(), "{dialect:?}");
-        assert_eq!(budget.used(), bytes.len());
-        assert_eq!(object.bytes(), bytes);
-        drop(object);
-        assert_eq!(budget.used(), 0);
-    }
-}
-
-#[test]
-fn should_publish_sst_within_shared_body_upload_allowance_on_every_provider() {
-    for dialect in Dialect::ALL {
-        // Arrange: the file read, the request's shared body, one allowance,
-        // and the publication's fixed 256 KiB readback workspace.
-        let fixture = Fixture::new(dialect);
-        let storage = fixture.storage();
-        let bytes = vec![7_u8; 1024 * 1024];
-        std::fs::write(fixture.directory.path().join("source"), &bytes).unwrap();
-        let fs = cntryl_midge_core::io::RealFs::new(fixture.directory.path()).unwrap();
-        let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(
-            bytes.len() * (1 + cntryl_midge_storage::SHARED_BODY_WRITE_PAYLOAD_COPIES) + 256 * 1024,
-        );
-
-        // Act
-        let result = storage.publish_immutable_file(
-            cntryl_midge_storage::hybrid::backend::ImmutableFileSource {
-                key: "sst/000001.sst",
-                fs: &fs,
-                path: &cntryl_midge_core::io::FsPath::new("source"),
-                size: bytes.len() as u64,
-                checksum: crc32c::crc32c(&bytes),
-            },
-            &budget,
-        );
-
-        // Assert
-        assert!(result.is_ok(), "{dialect:?}: {:?}", result.err());
-        assert_eq!(fixture.object("sst/000001.sst").0, bytes, "{dialect:?}");
-        assert_eq!(budget.used(), 0, "{dialect:?}");
-    }
-}
-
-mod catalog_memory;
+mod selected_tables;

@@ -98,9 +98,9 @@ shape for FORMAT 9 or the selected FORMAT 10 streams. A cloud-chain publication
 admits its exact changed payload before allocating the delta, frame and request
 copy. The result is shape-dependent rather than a fixed wire-byte multiple.
 Flush capture uses the independent flush allowance; other maintenance uses the
-compaction pool, capped at 256 MiB. [Performance
-tuning](../operations/performance-tuning.md#metadata-size-in-cloud-storage)
-describes the ownership and warning before refusal.
+compaction pool, capped at 256 MiB. The
+[v0.11.10 performance tuning guide](https://github.com/cntryl/midge/blob/v0.11.10/docs/operations/performance-tuning.md#metadata-size-in-cloud-storage)
+describes the workspace ownership and warning before refusal.
 
 If admission or durable publication fails, keep the current head and
 all referenced objects. Report the failure without acknowledging the append.

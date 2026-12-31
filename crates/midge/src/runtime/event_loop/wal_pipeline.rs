@@ -14,8 +14,11 @@ use crossbeam::channel::Select;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod family;
+mod reservation;
+
 pub(super) const MAX_INFLIGHT_GROUP_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DEFERRED_CALLERS: usize = 128;
+pub(super) const MAX_DEFERRED_CALLERS: usize = 128;
 
 struct PendingGroup {
     batch: CoalescedTransactionBatch,
@@ -54,6 +57,8 @@ struct DeferredMutation {
 
 pub(super) struct WalCommitPipeline {
     pending: Option<PendingGroup>,
+    grant: Option<reservation::PendingGrant>,
+    family: Option<Box<family::PendingFamily>>,
     deferred: VecDeque<DeferredMutation>,
     memory: ResourceBudget,
     queued_memory: ResourceBudget,
@@ -75,6 +80,8 @@ impl WalCommitPipeline {
     pub(super) fn with_budgets(memory: ResourceBudget, queued_memory: ResourceBudget) -> Self {
         Self {
             pending: None,
+            grant: None,
+            family: None,
             deferred: VecDeque::new(),
             memory,
             queued_memory,
@@ -84,15 +91,33 @@ impl WalCommitPipeline {
     }
 
     pub(super) fn has_pending_group(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.grant.is_some() || self.family.is_some()
+    }
+
+    pub(super) fn awaiting_family_drain(&self) -> bool {
+        self.family
+            .as_ref()
+            .is_some_and(|family| family.receipt.is_none())
     }
 
     pub(super) fn register_receipt<'a>(&'a self, select: &mut Select<'a>) -> Option<usize> {
+        if let Some(family) = &self.family {
+            return family.receipt.as_ref().map(|receipt| select.recv(receipt));
+        }
+        if let Some(grant) = &self.grant {
+            return Some(select.recv(&grant.receipt));
+        }
         let io = self.pending.as_ref()?.io.as_ref()?;
         Some(io.register_receipt(select))
     }
 
     pub(super) fn receipt_wait_timeout(&self) -> Option<Duration> {
+        if let Some(family) = &self.family {
+            return family
+                .receipt
+                .is_none()
+                .then(|| family.deadline.remaining());
+        }
         let group = self.pending.as_ref()?;
         // After fencing, the group still owns its writer until terminal completion.
         (!group.failed).then(|| {
@@ -196,7 +221,7 @@ impl EventLoop {
         !self.pipeline.wal_commits.deferred.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "failpoints"))]
     pub(crate) fn deferred_wal_request_ids(&self) -> Vec<u64> {
         self.pipeline
             .wal_commits
@@ -219,6 +244,21 @@ impl EventLoop {
             return None;
         }
         self.take_deferred_wal_message()
+    }
+
+    /// Other requests may wait for the publication turn maintenance would take.
+    fn next_deferred_is_a_write(&self) -> bool {
+        self.pipeline
+            .wal_commits
+            .deferred
+            .front()
+            .is_some_and(|next| {
+                matches!(
+                    next.message,
+                    RuntimeMsg::ApplyTransaction { .. }
+                        | RuntimeMsg::ApplySpilledTransaction { .. }
+                )
+            })
     }
 
     fn take_deferred_wal_message(&mut self) -> Option<RuntimeMsg> {
@@ -280,16 +320,6 @@ impl EventLoop {
                     "strict WAL prefix failed before this write was admitted".into(),
                 ),
             );
-            return;
-        }
-        if matches!(message, RuntimeMsg::RetryGc)
-            && self
-                .pipeline
-                .wal_commits
-                .deferred
-                .iter()
-                .any(|pending| matches!(pending.message, RuntimeMsg::RetryGc))
-        {
             return;
         }
         if matches!(message, RuntimeMsg::Shutdown)
@@ -431,12 +461,7 @@ impl EventLoop {
                 if self.pipeline.inline_flush_worker {
                     // Deterministic fixtures execute the same receipt protocol
                     // inline, rather than bypassing its transitions.
-                    while self.wal_group_in_flight() {
-                        self.progress_wal_pipeline();
-                        if self.wal_group_in_flight() {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                    }
+                    self.finish_inline_wal_group();
                 }
             }
             Err(error) => {
@@ -444,6 +469,18 @@ impl EventLoop {
             }
         }
         handled
+    }
+
+    /// Drive an inline fixture in the scheduler's order. A group can start a
+    /// seal, and only `progress_cloud_seal` completes one.
+    fn finish_inline_wal_group(&mut self) {
+        while self.wal_group_in_flight() {
+            self.progress_cloud_seal();
+            self.progress_wal_pipeline();
+            if self.wal_group_in_flight() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     pub(super) fn start_spilled_strict_pipeline(
@@ -539,12 +576,7 @@ impl EventLoop {
             reservation,
         });
         if self.pipeline.inline_flush_worker {
-            while self.wal_group_in_flight() {
-                self.progress_wal_pipeline();
-                if self.wal_group_in_flight() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+            self.finish_inline_wal_group();
         }
     }
 
@@ -613,6 +645,8 @@ impl EventLoop {
     }
 
     pub(super) fn progress_wal_pipeline(&mut self) {
+        self.progress_cache_grant();
+        self.progress_cloud_family();
         self.progress_memtable_apply_group();
         if self.pipeline.memtable_apply.is_pending() {
             return;
@@ -833,6 +867,15 @@ impl EventLoop {
             return;
         }
         self.pipeline.wal_commits.release_admitting();
+        if self.next_deferred_is_a_write() && self.has_actionable_work() {
+            // Under steady load the next group starts as soon as this write
+            // is restored. Due maintenance needs the WAL idle, so it goes
+            // first. It gets one bounded pass, then the write has its turn.
+            self.idle_wal_progress(None);
+            if self.wal_group_in_flight() || self.routing.pending_msg.is_some() {
+                return;
+            }
+        }
         self.routing.pending_msg = self.take_deferred_wal_message();
     }
 }

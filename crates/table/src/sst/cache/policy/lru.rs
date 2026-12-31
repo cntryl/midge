@@ -178,6 +178,14 @@ impl LruState {
 }
 
 impl LruPolicy {
+    /// Conservative capacity for a high-water mark of at least four slots.
+    /// Account for empty index buckets, reusable slots, and a full free list.
+    pub(crate) fn backing_bytes(slots: usize) -> usize {
+        let index = 5 * (size_of::<(CacheKey, usize)>() + 1);
+        let arena = 2 * (size_of::<Option<Slot>>() + size_of::<usize>());
+        slots.saturating_mul(index + arena)
+    }
+
     /// Create a new LRU policy
     #[must_use]
     pub fn new() -> Self {

@@ -21,24 +21,24 @@ open the database again if you still need it.
 
 ## The WAL is lost
 
-A strict open of a local database, and `midge verify`, fail with `the WAL of
-the database at '...' is lost` when the database was used before but its `wal/`
-directory, or the ledger in it, is gone. Typical causes are an incomplete copy
-and a volume that is not mounted. Rows that were acknowledged but not yet
-flushed to an SST are only in the WAL, and nothing left in the database can
-tell whether there were any.
+An open of a local database, and `midge verify`, fail with `Corruption` and
+`missing selected object WAL-...` when a WAL file that the database needs is
+gone. The same error names a missing manifest, history or root file. Typical
+causes are an incomplete copy and a cleanup job that removed files. Rows that
+were acknowledged but not yet flushed to an SST are only in the WAL.
 
 1. Close the database everywhere and keep a copy of its directory.
-2. Put the original `wal/` directory back, mount its volume, or restore a
-   backup. Then open the database as usual.
-3. If the WAL cannot be found, or if you removed it on purpose, open the
-   database once with `RecoveryPolicy::Salvage`. It keeps every flushed row,
-   starts a new WAL and reports `SalvageMode`. Rows that were only in the lost
-   WAL are gone. Shut it down and go back to `RecoveryPolicy::Strict`.
+2. Put the missing file back from the original directory, or restore a backup.
+   Then open the database as usual.
+3. If the WAL cannot be found, keep the database closed and run the read-only
+   `midge salvage --json <db-path>` command on a stable copy. It exports only
+   data supported by the selected metadata and WAL evidence; it does not make
+   the original database writable. See the [salvage instructions](verification.md#read-only-format-12-salvage).
 
-Do not create an empty `wal/` directory to get past the error. If nothing was
-ever flushed, the database then looks like a new one and opens empty without a
-warning. A cloud cache is not affected, because the store names the WAL.
+Do not create an empty file or edit `ROOT` to get past the error. Every file is
+checked against the length and digest in the root. A lost cloud cache is
+different: the bucket holds all confirmed data, so a new cache directory opens
+without the writes that were only acknowledged locally.
 
 ## Commit errors or stalls
 

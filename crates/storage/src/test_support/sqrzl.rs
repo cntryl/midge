@@ -68,11 +68,17 @@ pub fn ensure_sqrzl_s3_bucket(bucket: &str) -> Result<(), String> {
 
 pub fn ensure_sqrzl_s3_bucket_at(bucket: &str, endpoint: &str) -> Result<(), String> {
     let path = format!("/{bucket}");
-    if endpoint == SQRZL_ENDPOINT {
-        signed_s3_request("PUT", &path, b"").map(|_| ())
-    } else {
-        signed_s3_request_at("PUT", &path, b"", endpoint).map(|_| ())
-    }
+    signed_s3_request_at("PUT", &path, "", b"", endpoint)?;
+    // SST V12 selects a table by its immutable object version.
+    signed_s3_request_at(
+        "PUT",
+        &path,
+        "versioning=",
+        b"<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+          <Status>Enabled</Status></VersioningConfiguration>",
+        endpoint,
+    )
+    .map(|_| ())
 }
 
 #[must_use]
@@ -86,12 +92,13 @@ pub fn hmac_sha256(key: &[u8], data: &str) -> Vec<u8> {
 }
 
 pub fn signed_s3_request(method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
-    signed_s3_request_at(method, path, body, SQRZL_ENDPOINT)
+    signed_s3_request_at(method, path, "", body, SQRZL_ENDPOINT)
 }
 
 fn signed_s3_request_at(
     method: &str,
     path: &str,
+    query: &str,
     body: &[u8],
     endpoint: &str,
 ) -> Result<Vec<u8>, String> {
@@ -119,7 +126,7 @@ fn signed_s3_request_at(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request =
-        format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let scope = format!("{date}/{region}/s3/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{}\n{}",
@@ -142,7 +149,11 @@ fn signed_s3_request_at(
     let response = client
         .request(
             reqwest::Method::from_bytes(method.as_bytes()).map_err(|error| error.to_string())?,
-            format!("http://{host}{path}"),
+            if query.is_empty() {
+                format!("http://{host}{path}")
+            } else {
+                format!("http://{host}{path}?{query}")
+            },
         )
         .header("host", host)
         .header("x-amz-content-sha256", payload_hash)
@@ -253,12 +264,15 @@ pub fn signed_gcs_request(
 }
 
 pub fn ensure_sqrzl_azure_container(container: &str) -> Result<(), String> {
+    // SST V12 selects a table by its immutable object version. Azure enables
+    // versioning for a whole account, which Sqrzl models for each container.
+    let versioned = ("x-sqrzl-azure-versioning-enabled", "true");
     match signed_azure_request(
         "PUT",
         &format!("/{SQRZL_ACCESS_KEY}/{container}"),
         "restype=container",
         b"",
-        vec![],
+        vec![versioned],
     ) {
         Ok(_) => Ok(()),
         // Sqrzl reports an existing namespace as a generic 500. The strict

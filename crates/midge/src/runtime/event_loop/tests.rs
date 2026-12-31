@@ -1,9 +1,6 @@
-use super::compaction::CompactionCoordinator;
 use super::*;
-use crate::runtime::hybrid_persistence::CloudPersistence;
 use crate::runtime::TestRuntimeMsg;
 use crate::runtime::{state::RuntimeState, ResponseRouter};
-use cntryl_midge_core::types::EntryType;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -37,20 +34,6 @@ pub(super) fn wait_for_owned_compaction_ticket(el: &EventLoop, deadline: Instant
             "owned compaction ticket did not settle"
         );
         std::thread::sleep(remaining.min(Duration::from_millis(1)));
-    }
-}
-
-/// Wait until the publication worker has the phase that was just submitted.
-///
-/// A delete worker can have the metadata lock at that moment. The event loop
-/// then tries the capture again on a later turn, which a fixture that steps the
-/// publication by hand does not run.
-pub(super) fn admit_deferred_publication(el: &mut EventLoop) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while CompactionCoordinator::has_pending_capture(el) {
-        assert!(Instant::now() < deadline, "the capture was never admitted");
-        std::thread::sleep(Duration::from_millis(1));
-        CompactionCoordinator::retry_pending_publication(el);
     }
 }
 
@@ -186,44 +169,11 @@ fn should_settle_parked_strict_group_before_shutdown_wal_barrier(
         Ok(RuntimeResponse::Ok { request_id: 94_051 })
     ));
     drop(event_loop);
-    let recovered = RuntimeState::try_new(
-        db_path,
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Strict,
-    )?;
+    let recovered = RuntimeState::try_new(db_path, false)?;
     let family = recovered.get_cf(0).expect("recovered default family");
     assert_eq!(
         family.memtable.get(b"shutdown-prefix")?,
         Some(b"durable-before-shutdown".to_vec())
-    );
-    Ok(())
-}
-
-#[test]
-fn should_preserve_resource_limit_when_compaction_launch_is_refused(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange
-    let mut event_loop = create_test_cloud_event_loop(
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    )?;
-    event_loop
-        .actors
-        .cloud_coordinator
-        .hybrid_storage
-        .as_ref()
-        .expect("cloud storage")
-        .enable_ephemeral_sst_cache(7);
-
-    // Act
-    let result = event_loop.launch_compaction(crate::compaction::CompactionPlan::new(0, 0, 1));
-
-    // Assert
-    assert!(
-        matches!(
-            &result,
-            Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
-        ),
-        "unexpected compaction launch result: {result:?}"
     );
     Ok(())
 }
@@ -288,22 +238,22 @@ fn should_drain_flush_completion_after_non_mutating_request(
         response.recv_timeout(std::time::Duration::from_secs(1)),
         Ok(RuntimeResponse::Ok { request_id: 92 })
     ));
-    assert_eq!(event_loop.state.flush_metrics.build_count, 1);
+    assert_eq!(
+        event_loop
+            .state
+            .runtime_metrics_snapshot()
+            .flush_build_count,
+        1
+    );
     Ok(())
 }
 
 #[test]
-fn should_retry_transient_flush_failure_during_shutdown_checkpoint(
+fn should_retry_transient_flush_failure_during_cloud_shutdown_checkpoint(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
-    let mut event_loop = create_test_local_event_loop()?;
-    event_loop.state.sequence = 1;
-    event_loop
-        .state
-        .get_cf(0)
-        .expect("default column family")
-        .memtable
-        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
+    let mut event_loop = create_test_cloud_event_loop()?;
+    apply_test_logged_put(&mut event_loop, 0, b"key", b"value")?;
     let flush_id = event_loop
         .freeze_active_memtable(0)?
         .expect("freeze non-empty memtable");
@@ -341,27 +291,6 @@ fn unique_test_db_path(prefix: &str) -> std::path::PathBuf {
     ))
 }
 
-/// Replace the WAL history recovery opened for `state` with one recording
-/// `sealed`, then `open`, for segment files a test wrote by hand under
-/// `db_path`. A member the test did not write is created empty.
-pub(in crate::runtime::event_loop) fn record_wal_history(
-    state: &mut RuntimeState,
-    db_path: &std::path::Path,
-    sealed: &[u64],
-    open: u64,
-) {
-    // Release the ledger recovery opened before the fixture replaces it.
-    state.wal.history = crate::runtime::wal_history::WalHistory::in_memory(0);
-    let wal: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(
-        cntryl_midge_core::io::RealFs::new(db_path.join(cntryl_midge_durability::wal::WAL_DIR))
-            .expect("open the WAL directory"),
-    );
-    crate::runtime::wal_history::fixture::replace(&wal, sealed, open)
-        .expect("record the WAL history");
-    state.wal.history =
-        crate::runtime::wal_history::WalHistory::open(wal, open, 0).expect("open the WAL ledger");
-}
-
 // Helper to create a minimal runtime state for testing
 pub(in crate::runtime::event_loop) fn create_test_state() -> RuntimeState {
     RuntimeState::new("/tmp/test_event_loop".into(), true) // Memory mode
@@ -372,127 +301,16 @@ pub(in crate::runtime::event_loop) fn create_test_event_loop(
 ) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
     let state = create_test_state();
     let router = Arc::new(ResponseRouter::new());
+    let writer_epoch = state.writer_epoch;
     EventLoop::new(
         state,
         false,
         router,
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
+            writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
         },
-        crate::runtime::event_loop::FlushWorkerMode::Inline,
-    )
-}
-
-pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop(
-    storage_policy: cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy,
-) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
-    create_test_cloud_event_loop_with_reserved_names(storage_policy, None)
-}
-
-pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_reserved_names(
-    storage_policy: cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy,
-    next_sst: Option<u64>,
-) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
-    create_test_cloud_event_loop_with_store_factory(storage_policy, next_sst, |cloud| cloud)
-}
-
-pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop_with_store_factory(
-    storage_policy: cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy,
-    next_sst: Option<u64>,
-    store_factory: impl FnOnce(
-        Arc<cntryl_midge_storage::filesystem::FileSystem>,
-    ) -> Arc<dyn cntryl_midge_storage::inventory::ObjectStore>,
-) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
-    let db_path = unique_test_db_path("midge_event_loop_cloud");
-    std::fs::create_dir_all(&db_path).expect("create temp cloud event loop dir");
-    if let Some(next) = next_sst {
-        let fs = cntryl_midge_core::io::real::test_root(&db_path);
-        cntryl_midge_durability::metadata::ensure_or_create_format_marker(&fs, &db_path)?;
-        let mut manifest = cntryl_midge_durability::metadata::Manifest::default();
-        manifest.next_sst_seqs.insert(0, next);
-        cntryl_midge_durability::metadata::ManifestPersistence::save_with_fs(&fs, &manifest)
-            .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    }
-
-    // The history starts under the event loop's lease, so its first segment
-    // stays open.
-    let state = RuntimeState::new_in_epoch(&db_path, false, 1);
-    let router = Arc::new(ResponseRouter::new());
-    let cloud = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(db_path.join("cloud_store"))
-            .expect("create cloud backend"),
-    );
-    let shared_metadata_store = store_factory(Arc::clone(&cloud));
-    let shared_metadata = Arc::new(
-        cntryl_midge_storage::cloud::CloudStorage::from_object_store(
-            shared_metadata_store,
-            // Only ends a request that hangs. A slow machine does not reach it.
-            Duration::from_mins(2),
-        ),
-    );
-    let inventory: Arc<dyn cntryl_midge_storage::inventory::ObjectInventory> = cloud.clone();
-    let hybrid_storage = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-        cloud,
-        storage_policy,
-    ));
-    hybrid_storage.configure_object_inventories(Arc::clone(&inventory), inventory)?;
-    let store: Arc<dyn cntryl_midge_durability::lease::LeaderStore> = Arc::new(
-        cntryl_midge_durability::lease::fs_leader_store::FsLeaderStore::new(
-            cntryl_midge_core::io::real::test_root(db_path.join("cloud_store")),
-            cntryl_midge_durability::lease::LeaseClock::default(),
-        ),
-    );
-    store.acquire_leadership("test-writer")?;
-    cntryl_midge_durability::metadata::ensure_or_create_format_marker(&state.fs, &db_path)?;
-    cntryl_midge_durability::metadata::ManifestPersistence::save_with_fs(
-        &state.fs,
-        &state.manifest,
-    )
-    .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-    // No test measures its setup, so a slow machine must not fail it.
-    let deadline = cntryl_midge_core::common::OperationDeadline::unbounded();
-    crate::runtime::ddl::fence_remote_registry_on_startup(
-        &hybrid_storage,
-        &crate::runtime::ddl::DdlLeaseAuthority {
-            store: Arc::clone(&store),
-            holder_id: "test-writer".into(),
-            writer_epoch: 1,
-        },
-        &deadline,
-    )?;
-    crate::runtime::hybrid_persistence::mirror_control_metadata_within(
-        crate::runtime::hybrid_persistence::CloudMetadataMirrorContext {
-            cloud: &shared_metadata,
-            fs: state.fs.as_ref(),
-            publication_lock: &crate::runtime::MetadataPublicationLock::default(),
-            lock_wait_budget: Duration::from_secs(5),
-            deadline: &deadline,
-            authority: crate::runtime::hybrid_persistence::CloudMetadataMirrorAuthority {
-                store: store.as_ref(),
-                holder_id: "test-writer",
-                writer_epoch: 1,
-            },
-        },
-        |_| Ok(()),
-    )?;
-    CloudPersistence::new(Arc::clone(&hybrid_storage)).fence_cloud_wal_catalog(1)?;
-    let config = crate::runtime::RuntimeConfig {
-        wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
-        hybrid_storage: Some(Arc::clone(&hybrid_storage)),
-        cloud_metadata_storage: Some(shared_metadata),
-        provider_ddl_fencing: true,
-        leader_store: Some(store),
-        leader_holder_id: Some("test-writer".into()),
-        writer_epoch: 1,
-        retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
-        ..crate::runtime::RuntimeConfig::default()
-    };
-    EventLoop::new(
-        state,
-        false,
-        router,
-        config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
 }
@@ -504,11 +322,13 @@ pub(in crate::runtime::event_loop) fn create_test_local_event_loop(
 
     let state = RuntimeState::new(db_path, false);
     let router = Arc::new(ResponseRouter::new());
+    let writer_epoch = state.writer_epoch;
     EventLoop::new(
         state,
         false,
         router,
-        crate::runtime::RuntimeConfig {
+        &crate::runtime::RuntimeConfig {
+            writer_epoch,
             retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
             ..crate::runtime::RuntimeConfig::default()
         },
@@ -516,15 +336,33 @@ pub(in crate::runtime::event_loop) fn create_test_local_event_loop(
     )
 }
 
+/// A `CloudAsync` loop that owns a FORMAT 12 database in a simulated store.
+pub(in crate::runtime::event_loop) fn create_test_cloud_event_loop(
+) -> cntryl_midge_core::common::MidgeResult<EventLoop> {
+    let state = crate::runtime::tests::create_test_cloud_state(&unique_test_db_path(
+        "midge_event_loop_cloud",
+    ))?;
+    let config = crate::runtime::RuntimeConfig {
+        writer_epoch: state.writer_epoch,
+        wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
+        retry_policy: crate::runtime::RuntimeRetryPolicy::fast_for_testing(),
+        ..crate::runtime::RuntimeConfig::default()
+    };
+    EventLoop::new(
+        state,
+        false,
+        Arc::new(ResponseRouter::new()),
+        &config,
+        crate::runtime::event_loop::FlushWorkerMode::Inline,
+    )
+}
+
 #[test]
-fn should_use_injected_retry_policy_for_each_cloud_schedule(
+fn should_use_injected_retry_policy_when_a_cloud_seal_is_retried(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
     let policy = crate::runtime::RuntimeRetryPolicy {
         cloud_seal: Duration::from_millis(11),
-        cloud_wal: Duration::from_millis(13),
-        cloud_delete: Duration::from_millis(17),
-        manifest_reclamation: Duration::from_millis(19),
     };
     let config = crate::runtime::RuntimeConfig {
         retry_policy: policy,
@@ -536,7 +374,7 @@ fn should_use_injected_retry_policy_for_each_cloud_schedule(
         create_test_state(),
         false,
         Arc::new(ResponseRouter::new()),
-        config,
+        &config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
 
@@ -545,86 +383,6 @@ fn should_use_injected_retry_policy_for_each_cloud_schedule(
         event_loop.pipeline.durability.cloud_seal_retry_delay(),
         policy.cloud_seal
     );
-    assert_eq!(
-        event_loop.actors.cloud_coordinator.cloud_wal_retry_delay(),
-        policy.cloud_wal
-    );
-    assert_eq!(
-        event_loop.actors.gc_actor.retry_delays(),
-        (
-            policy.cloud_delete,
-            policy.manifest_reclamation,
-            policy.cloud_delete
-        )
-    );
-    Ok(())
-}
-
-#[test]
-fn should_require_cloud_filename_allocation_when_compacting_in_salvage_mode(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    use cntryl_midge_durability::lease::PrimaryLease as _;
-
-    // Arrange
-    let directory = tempfile::tempdir()?;
-    let state = RuntimeState::try_new(
-        directory.path(),
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Salvage,
-    )?;
-    let cloud = Arc::new(cntryl_midge_storage::cloud::CloudStorage::new(
-        Arc::new(cntryl_midge_storage::cloud::MockCloudBackend::new()),
-        String::new(),
-    ));
-    let lease = Arc::new(
-        cntryl_midge_durability::lease::CloudStorageLease::new_provider_backed(
-            cntryl_midge_durability::lease::CloudLeaseConfig {
-                bucket: "test".to_string(),
-                prefix: String::new(),
-            },
-            directory.path().to_path_buf(),
-            Arc::clone(&cloud),
-        ),
-    );
-    let _lease_guard = Arc::clone(&lease)
-        .try_acquire()
-        .expect("acquire cloud metadata lease");
-    let hybrid = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-        cloud.clone(),
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    ));
-    let config = crate::runtime::RuntimeConfig {
-        hybrid_storage: Some(hybrid),
-        cloud_metadata_storage: Some(Arc::clone(&cloud)),
-        writer_epoch: lease.epoch(),
-        leader_store: lease.get_leader_store(),
-        leader_holder_id: Some(lease.holder_id()),
-        ..crate::runtime::RuntimeConfig::default()
-    };
-    let mut event_loop = EventLoop::new(
-        state,
-        false,
-        Arc::new(ResponseRouter::new()),
-        config,
-        crate::runtime::event_loop::FlushWorkerMode::Inline,
-    )?;
-    let publication_lock = event_loop.publication.metadata_publication_lock.clone();
-    event_loop.routing.runtime_response_timeout = std::time::Duration::from_millis(10);
-    let _publication = publication_lock
-        .try_lock()
-        .expect("hold metadata publication");
-
-    // Act
-    let result = event_loop
-        .assign_compaction_output_sequence(crate::compaction::CompactionPlan::new(0, 0, 1));
-
-    // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::Busy(_)
-            | cntryl_midge_core::common::MidgeError::Timeout(_))
-    ));
-    assert!(event_loop.state.manifest.files.is_empty());
     Ok(())
 }
 
@@ -662,9 +420,9 @@ fn should_fail_every_held_request_when_shutdown_drain_restores_deferred_work() {
         .publication
         .verification_barrier
         .deferred_messages
-        .push_back(RuntimeMsg::ManifestPersist {
+        .push_back(RuntimeMsg::ManifestCreateColumnFamily {
             request_id: 8103,
-            origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
+            name: "held".into(),
         });
     event_loop.publication.flush_barrier_waiters.insert(
         0,
@@ -729,128 +487,10 @@ fn should_fail_every_held_request_when_shutdown_drain_restores_deferred_work() {
 }
 
 #[test]
-fn should_hold_cloud_frontier_at_local_recovery_gap_until_resumed_upload_is_acknowledged(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    use cntryl_midge_durability::wal::cloud_catalog::{WalPublicationCatalog, OBJECT_KEY};
-
-    // Arrange
-    let db_path = unique_test_db_path("midge_recovered_cloud_wal_gap");
-    let wal_dir = db_path.join("wal");
-    let initialized = RuntimeState::new(db_path.clone(), false);
-    drop(initialized);
-    let (remote_bytes, remote_link, remote_entry) = sealed_cloud_recovery_segment_for_test(
-        1,
-        1,
-        cntryl_midge_durability::wal::format::ChainLink::GENESIS,
-        &[1],
-    );
-    let (local_bytes, _, local_entry) =
-        sealed_cloud_recovery_segment_for_test(2, 1, remote_link, &[2, 3]);
-    let local_segment = wal_dir.join(cntryl_midge_durability::wal::segment_file_name(2));
-    std::fs::write(&local_segment, &local_bytes).expect("write recovered local WAL segment");
-    let wal: Arc<dyn cntryl_midge_core::io::Fs> =
-        Arc::new(cntryl_midge_core::io::RealFs::new(&wal_dir).expect("open the WAL directory"));
-    crate::runtime::wal_history::fixture::replace(&wal, &[2], 3).expect("record the WAL history");
-
-    let mut state = RuntimeState::new(db_path.clone(), false);
-    state.sequence = 3;
-    state.wal.frontiers.set_local_durable_for_test(3);
-    state.reset_cloud_durable_sequence_for_recovery(0);
-    let cloud_root = db_path.join("cloud_store");
-    let cloud = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(&cloud_root)
-            .expect("create cloud backend"),
-    );
-    let hybrid_storage = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-        cloud,
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    ));
-    let cloud_persistence = CloudPersistence::new(Arc::clone(&hybrid_storage));
-    cloud_persistence.fence_cloud_wal_catalog(1)?;
-    write_recovered_cloud_segment_for_test(&cloud_root, &remote_entry, &remote_bytes);
-    cloud_persistence
-        .publish_wal_segments(
-            std::slice::from_ref(&remote_entry),
-            1,
-            &cntryl_midge_core::common::OperationDeadline::unbounded(),
-        )
-        .map_err(cntryl_midge_core::common::MidgeError::from)?;
-    // A successor resumes the upload under its own fence, but the segment
-    // identity comes from the previous writer's sealed bytes.
-    cloud_persistence.fence_cloud_wal_catalog(2)?;
-    let config = crate::runtime::RuntimeConfig {
-        wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
-        hybrid_storage: Some(Arc::clone(&hybrid_storage)),
-        recovered_cloud_wal_entries: [(1, remote_entry)].into_iter().collect(),
-        recovered_cloud_wal_segments: [(1, 1)].into_iter().collect(),
-        recovered_local_wal_segments: [(2, 3)].into_iter().collect(),
-        writer_epoch: 2,
-        ..crate::runtime::RuntimeConfig::default()
-    };
-    let router = Arc::new(ResponseRouter::new());
-
-    // Act
-    let mut event_loop = EventLoop::new(
-        state,
-        false,
-        router,
-        config,
-        crate::runtime::event_loop::FlushWorkerMode::Inline,
-    )?;
-
-    // Assert
-    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 1);
-    assert_eq!(
-        event_loop
-            .actors
-            .cloud_coordinator
-            .cloud_wal
-            .backlog()
-            .get(2),
-        Some(3)
-    );
-    event_loop.drain_cloud_wal_upload_backlog();
-    assert_eq!(hybrid_storage.pending_upload_count(), 1);
-    assert_eq!(
-        event_loop
-            .pipeline
-            .durability
-            .inflight_segment_for_sequence(2),
-        Some(2)
-    );
-
-    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while event_loop.state.wal.frontiers.cloud_durable() < 3 {
-        assert!(Instant::now() < deadline, "resumed upload did not publish");
-        event_loop.tick_hybrid_storage();
-        event_loop.drain_hybrid_storage_events();
-        std::thread::yield_now();
-    }
-    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 3);
-    assert_eq!(
-        std::fs::read(cloud_root.join(local_entry.object_key()))?,
-        local_bytes
-    );
-    assert!(!cloud_root
-        .join(cntryl_midge_durability::wal::segment_object_key(2, 2))
-        .exists());
-    let catalog = WalPublicationCatalog::decode(&std::fs::read(cloud_root.join(OBJECT_KEY))?)
-        .map_err(|error| cntryl_midge_core::common::MidgeError::Corruption(error.to_string()))?;
-    assert_eq!(catalog.fencing_epoch(), 2);
-    assert_eq!(catalog.entries().last(), Some(&local_entry));
-    Ok(())
-}
-
-#[test]
 fn should_leave_later_write_queued_when_destructively_dropping_column_family() {
     // Arrange
     let mut event_loop = create_test_local_event_loop().expect("create event loop");
-    let cf_id = event_loop
-        .actors
-        .manifest_actor
-        .create_column_family(&mut event_loop.state, "ordered-drop")
-        .expect("create column family");
+    let cf_id = create_event_loop_test_column_family(&mut event_loop, "ordered-drop");
     let drop_request_id = 903;
     let write_request_id = 904;
     let drop_response = event_loop
@@ -918,11 +558,7 @@ fn should_leave_later_write_queued_when_destructively_dropping_column_family() {
 fn should_cancel_column_family_waiters_after_drop_commits() {
     // Arrange
     let mut event_loop = create_test_local_event_loop().expect("create event loop");
-    let cf_id = event_loop
-        .actors
-        .manifest_actor
-        .create_column_family(&mut event_loop.state, "drop-waiters")
-        .expect("create column family");
+    let cf_id = create_event_loop_test_column_family(&mut event_loop, "drop-waiters");
     let flush_request_id = 905;
     let stall_request_id = 906;
     let drop_request_id = 907;
@@ -994,7 +630,7 @@ fn should_cancel_column_family_waiters_after_drop_commits() {
 }
 
 #[test]
-fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initializing_event_loop(
+fn should_apply_runtime_config_l0_trigger_when_initializing_event_loop(
 ) -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
     let db_path = unique_test_db_path("midge_event_loop_config");
@@ -1002,9 +638,8 @@ fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initial
     let state = RuntimeState::new(db_path, false);
     let router = Arc::new(ResponseRouter::new());
     let config = crate::runtime::RuntimeConfig {
-        block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType::ClockPro,
-        block_cache_size: 512 * 1024,
         l0_compaction_trigger: 7,
+        writer_epoch: state.writer_epoch,
         ..crate::runtime::RuntimeConfig::default()
     };
 
@@ -1013,7 +648,7 @@ fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initial
         state,
         false,
         router,
-        config,
+        &config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )?;
 
@@ -1022,30 +657,7 @@ fn should_apply_runtime_config_block_cache_policy_to_read_resources_when_initial
         event_loop.actors.compaction_actor.l0_file_count_threshold(),
         7
     );
-    let read_resources = event_loop
-        .authority
-        .read_resources
-        .as_ref()
-        .expect("local runtime should construct read resources");
-    assert_eq!(
-        read_resources.block_cache().policy_type(),
-        cntryl_midge_table::sst::cache::CachePolicyType::ClockPro
-    );
     Ok(())
-}
-
-fn valid_sst_bytes_for_event_loop_test(key: &[u8], value: &[u8], seq: u64) -> Vec<u8> {
-    use cntryl_midge_table::sst::SstFactory;
-
-    let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        4096,
-    );
-    let mut writer = factory.create().expect("create test SST writer");
-    writer
-        .add_with_meta(key, Some(value), seq, EntryType::Put, None)
-        .expect("add test SST entry");
-    writer.finish_bytes().expect("finish test SST bytes")
 }
 
 fn test_manifest_l0_file_meta(
@@ -1067,30 +679,6 @@ fn test_manifest_l0_file_meta(
     }
 }
 
-pub(super) fn write_runtime_l0_sst_for_test(
-    event_loop: &EventLoop,
-    name: &str,
-    largest_seq: u64,
-) -> cntryl_midge_durability::metadata::intent::FileMeta {
-    let key = format!("key-{largest_seq:04}");
-    let bytes = valid_sst_bytes_for_event_loop_test(key.as_bytes(), b"value", largest_seq);
-    std::fs::create_dir_all(event_loop.state.host_sst_dir()).expect("create test sst dir");
-    std::fs::write(event_loop.state.host_sst_dir().join(name), &bytes).expect("write test SST");
-    cntryl_midge_durability::metadata::intent::FileMeta {
-        name: name.to_string(),
-        level: 0,
-        size_bytes: bytes.len() as u64,
-        content_crc32c: Some(crc32c::crc32c(&bytes)),
-        cf_id: 0,
-        smallest_key: Some(key.clone().into_bytes()),
-        largest_key: Some(key.into_bytes()),
-        smallest_seq: Some(largest_seq),
-        largest_seq: Some(largest_seq),
-        key_bounds_complete: true,
-        earliest_expiration_millis: None,
-    }
-}
-
 // =========== EventLoop Creation Tests ===========
 
 #[test]
@@ -1099,80 +687,30 @@ fn should_create_event_loop_given_supported_storage_modes() {
     let memory_state = RuntimeState::new("/tmp/test_memory".into(), true);
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let fs_state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let fs_config = crate::runtime::RuntimeConfig {
+        writer_epoch: fs_state.writer_epoch,
+        ..crate::runtime::RuntimeConfig::default()
+    };
 
     // Act
     let memory_result = EventLoop::new(
         memory_state,
         false,
         Arc::new(ResponseRouter::new()),
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     );
     let fs_result = EventLoop::new(
         fs_state,
         false,
         Arc::new(ResponseRouter::new()),
-        crate::runtime::RuntimeConfig::default(),
+        &fs_config,
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     );
 
     // Assert - both storage modes must construct successfully
     assert!(memory_result.is_ok());
     assert!(fs_result.is_ok());
-}
-
-#[test]
-fn should_not_treat_blocked_auto_flush_candidate_as_standalone_actionable_work() {
-    // Arrange
-    let mut event_loop = create_test_cloud_event_loop(
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::new(1_000_000),
-    )
-    .expect("create cloud event loop");
-    let hybrid = event_loop
-        .actors
-        .cloud_coordinator
-        .hybrid_storage
-        .as_ref()
-        .expect("hybrid storage");
-    let reservation = hybrid
-        .reserve_for_flush_with_token(960_000)
-        .expect("test flush reservation");
-    hybrid.flush_completed_with_token(reservation, 960_000);
-
-    event_loop.state.limits.memtable_flush_threshold = 1024;
-    event_loop.state.limits.memtable_size_limit = 1024 * 1024;
-    event_loop.state.sequence = 1;
-    {
-        let cf = event_loop.state.get_cf(0).expect("default cf");
-        cf.memtable
-            .put_with_seq(b"key".to_vec(), vec![0xA5; 2048], 1, None)
-            .expect("seed memtable");
-    }
-    event_loop.state.total_memtable_bytes = event_loop
-        .state
-        .get_cf(0)
-        .expect("default cf")
-        .memtable
-        .size_bytes();
-
-    // Act
-    // Assert
-    assert_eq!(event_loop.drain_auto_flush_memtables(), 1);
-    assert_eq!(
-        event_loop
-            .state
-            .get_cf(0)
-            .expect("default cf")
-            .immutable_flushes
-            .len(),
-        1,
-        "the frozen memtable must remain queued for a bounded retry"
-    );
-
-    assert!(
-        !event_loop.has_actionable_work(),
-        "a retained flush with a future retry deadline must not spin the event loop"
-    );
 }
 
 #[test]
@@ -1183,17 +721,35 @@ fn should_schedule_compaction_after_l0_flush_when_threshold_reached(
     let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
     event_loop.pipeline.worker_msg_tx = Some(worker_tx);
     event_loop.state.set_compaction_enabled(true);
-    event_loop
-        .state
-        .manifest
-        .test_mut()
-        .files
-        .extend((1..=3).map(|seq| test_manifest_l0_file_meta(&format!("pre-{seq}.sst"), seq)));
-
-    let flushed = write_runtime_l0_sst_for_test(&event_loop, "threshold-crossing.sst", 4);
-    event_loop.publish_flushed_sst(0, "threshold-crossing.sst", 4, Some(flushed), None)?;
+    for sequence in 1_u8..=3 {
+        publish_test_table(&mut event_loop, 0, 0, &[(b"key", &[sequence])]);
+    }
+    let earlier: Vec<_> = (event_loop.state.manifest.files.iter())
+        .map(|file| file.name.clone())
+        .collect();
+    apply_test_logged_put(&mut event_loop, 0, b"key", b"flushed")?;
 
     // Act
+    let request_id = 8_100;
+    let response = event_loop
+        .routing
+        .router
+        .register(request_id, "FlushMemtable");
+    super::flush::FlushCoordinator::flush_memtable(&mut event_loop, request_id, 0);
+    let reply = response
+        .recv_timeout(Duration::from_secs(30))
+        .expect("flush reply");
+    assert!(matches!(reply, RuntimeResponse::Ok { .. }), "{reply:?}");
+    let flushed = event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .find(|file| !earlier.contains(&file.name))
+        .expect("the flush publishes a table")
+        .name
+        .clone();
+
     // Assert
     assert_eq!(
         event_loop
@@ -1213,8 +769,7 @@ fn should_schedule_compaction_after_l0_flush_when_threshold_reached(
             .state
             .compaction
             .compacting_ssts
-            .iter()
-            .any(|name| name == "threshold-crossing.sst"),
+            .contains(&flushed),
         "newly flushed SST should be part of the scheduled L0 compaction"
     );
 
@@ -1228,15 +783,8 @@ fn should_schedule_compaction_from_existing_l0_files_during_startup_maintenance(
     let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
     event_loop.pipeline.worker_msg_tx = Some(worker_tx);
     event_loop.state.set_compaction_enabled(true);
-    for sequence in 1..=4 {
-        let name = format!("recovered-{sequence}.sst");
-        let _ = write_runtime_l0_sst_for_test(&event_loop, &name, sequence);
-        event_loop
-            .state
-            .manifest
-            .test_mut()
-            .files
-            .push(test_manifest_l0_file_meta(&name, sequence));
+    for sequence in 1_u8..=4 {
+        publish_test_table(&mut event_loop, 0, 0, &[(b"key", &[sequence])]);
     }
 
     // Act
@@ -1268,15 +816,8 @@ fn should_schedule_recovery_compaction_above_hard_l0_ceiling_when_background_dis
         .compaction_actor
         .set_l0_file_count_threshold(2);
     assert_eq!(event_loop.state.l0_hard_ceiling(), 3);
-    for sequence in 1..=4 {
-        let name = format!("over-ceiling-{sequence}.sst");
-        let _ = write_runtime_l0_sst_for_test(&event_loop, &name, sequence);
-        event_loop
-            .state
-            .manifest
-            .test_mut()
-            .files
-            .push(test_manifest_l0_file_meta(&name, sequence));
+    for sequence in 1_u8..=4 {
+        publish_test_table(&mut event_loop, 0, 0, &[(b"key", &[sequence])]);
     }
 
     // Act
@@ -1308,17 +849,9 @@ fn should_schedule_live_compaction_at_hard_l0_ceiling_when_background_disabled()
             .actors
             .compaction_actor
             .set_l0_file_count_threshold(2);
-        for sequence in 1..=3 {
-            let name = format!("live-ceiling-{sequence}.sst");
-            let _ = write_runtime_l0_sst_for_test(&event_loop, &name, sequence);
-            event_loop
-                .state
-                .manifest
-                .test_mut()
-                .files
-                .push(test_manifest_l0_file_meta(&name, sequence));
+        for sequence in 1_u8..=3 {
+            publish_test_table(&mut event_loop, 0, 0, &[(b"key", &[sequence])]);
         }
-        persist_pressure_input_layout(&event_loop);
         assert!(event_loop.state.l0_write_slot_unavailable(0));
         event_loop
             .pipeline
@@ -1384,17 +917,9 @@ fn should_continue_pressure_compaction_when_one_publication_leaves_l0_at_hard_ce
             .actors
             .compaction_actor
             .set_l0_file_count_threshold(2);
-        for sequence in 1..=5 {
-            let name = format!("pressure-followup-{sequence}.sst");
-            let _ = write_runtime_l0_sst_for_test(&event_loop, &name, sequence);
-            event_loop
-                .state
-                .manifest
-                .test_mut()
-                .files
-                .push(test_manifest_l0_file_meta(&name, sequence));
+        for sequence in 1_u8..=5 {
+            publish_test_table(&mut event_loop, 0, 0, &[(b"key", &[sequence])]);
         }
-        persist_pressure_input_layout(&event_loop);
         assert!(event_loop.state.l0_write_slot_unavailable(0));
         assert!(event_loop.state.pending_compaction_waits.is_empty());
         event_loop
@@ -1452,32 +977,6 @@ fn should_continue_pressure_compaction_when_one_publication_leaves_l0_at_hard_ce
     });
 }
 
-fn persist_pressure_input_layout(event_loop: &EventLoop) {
-    event_loop
-        .state
-        .manifest_store
-        .save_snapshot_for(
-            cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
-            &event_loop.state.manifest,
-        )
-        .expect("persist the recovered pressure input layout");
-    let persisted =
-        cntryl_midge_durability::metadata::ManifestPersistence::load_with_fs_and_policy(
-            &event_loop.state.fs,
-            crate::RecoveryPolicy::Strict,
-        )
-        .expect("read the durable pressure input layout");
-    assert_eq!(persisted.files.len(), event_loop.state.manifest.files.len());
-    for (file, expected) in persisted.files.iter().zip(&event_loop.state.manifest.files) {
-        assert!(file.same_identity(expected));
-        assert!(event_loop
-            .state
-            .fs
-            .exists(&cntryl_midge_table::sst::fs::sst_key(&file.name))
-            .expect("check the persisted pressure input"));
-    }
-}
-
 fn publish_one_pressure_compaction(
     event_loop: &mut EventLoop,
     worker: &crossbeam::channel::Receiver<RuntimeMsg>,
@@ -1530,7 +1029,9 @@ fn should_preserve_compaction_gates_when_recovering_live_l0_pressure() {
             "ddl" => event_loop.authority.fencing.ddl_authority_ambiguous = true,
             "publication" => {
                 event_loop.publication.publication_gate.try_acquire(
-                    crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune,
+                    crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush {
+                        flush_id: 9,
+                    },
                 );
             }
             _ => event_loop.authority.compaction_fence.degrade(),
@@ -1566,17 +1067,35 @@ fn should_not_schedule_auto_compaction_when_compaction_disabled(
     let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
     event_loop.pipeline.worker_msg_tx = Some(worker_tx);
     event_loop.state.set_compaction_enabled(false);
-    event_loop
-        .state
-        .manifest
-        .test_mut()
-        .files
-        .extend((1..=3).map(|seq| test_manifest_l0_file_meta(&format!("pre-{seq}.sst"), seq)));
-
-    let flushed = write_runtime_l0_sst_for_test(&event_loop, "disabled-threshold-crossing.sst", 4);
-    event_loop.publish_flushed_sst(0, "disabled-threshold-crossing.sst", 4, Some(flushed), None)?;
+    for sequence in 1_u8..=3 {
+        publish_test_table(&mut event_loop, 0, 0, &[(b"key", &[sequence])]);
+    }
+    let earlier: Vec<_> = (event_loop.state.manifest.files.iter())
+        .map(|file| file.name.clone())
+        .collect();
+    apply_test_logged_put(&mut event_loop, 0, b"key", b"flushed")?;
 
     // Act
+    let request_id = 8_100;
+    let response = event_loop
+        .routing
+        .router
+        .register(request_id, "FlushMemtable");
+    super::flush::FlushCoordinator::flush_memtable(&mut event_loop, request_id, 0);
+    let reply = response
+        .recv_timeout(Duration::from_secs(30))
+        .expect("flush reply");
+    assert!(matches!(reply, RuntimeResponse::Ok { .. }), "{reply:?}");
+    let flushed = event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .find(|file| !earlier.contains(&file.name))
+        .expect("the flush publishes a table")
+        .name
+        .clone();
+
     // Assert
     assert_eq!(
         event_loop
@@ -1590,6 +1109,7 @@ fn should_not_schedule_auto_compaction_when_compaction_disabled(
         event_loop.state.compaction.compacting_ssts.is_empty(),
         "disabled compaction should not lock SSTs after flush publication"
     );
+    assert!(has_file(&event_loop, &flushed));
 
     Ok(())
 }
@@ -1845,13 +1365,11 @@ fn should_defer_layout_completion_until_verification_barrier_releases() {
 
     // Act
     let blocked_mutation =
-        event_loop.gate_message_for_storage_verification(RuntimeMsg::ManifestPersist {
+        event_loop.gate_message_for_storage_verification(RuntimeMsg::ManifestCreateColumnFamily {
             request_id: mutation_request_id,
-            origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
+            name: "held".into(),
         });
     let deferred_completion = event_loop.gate_message_for_storage_verification(completion);
-    let deferred_gc = event_loop.gate_message_for_storage_verification(RuntimeMsg::RetryGc);
-    let duplicate_gc = event_loop.gate_message_for_storage_verification(RuntimeMsg::RetryGc);
 
     let release_request_id = 103;
     let release_rx = event_loop
@@ -1872,8 +1390,6 @@ fn should_defer_layout_completion_until_verification_barrier_releases() {
         }
     ));
     assert!(deferred_completion.is_none());
-    assert!(deferred_gc.is_none());
-    assert!(duplicate_gc.is_none());
     assert!(matches!(
         release_rx
             .recv_timeout(Duration::from_secs(1))
@@ -1887,23 +1403,11 @@ fn should_defer_layout_completion_until_verification_barrier_releases() {
             ..
         })
     ));
-    assert!(matches!(
-        event_loop
-            .publication
-            .verification_barrier
-            .deferred_messages
-            .front(),
-        Some(RuntimeMsg::RetryGc)
-    ));
-    assert_eq!(
-        event_loop
-            .publication
-            .verification_barrier
-            .deferred_messages
-            .len(),
-        1,
-        "duplicate maintenance retries must be coalesced while verification is active"
-    );
+    assert!(event_loop
+        .publication
+        .verification_barrier
+        .deferred_messages
+        .is_empty());
 }
 
 #[test]
@@ -1963,7 +1467,10 @@ fn should_not_hold_a_barrier_when_its_caller_stopped_waiting_first() {
         begin(&mut event_loop, 106);
         assert!(matches!(
             next.try_recv(),
-            Ok(RuntimeResponse::StorageVerificationBarrier { token: 106, .. })
+            Ok(RuntimeResponse::LocalStorageBarrier {
+                request_id: 106,
+                ..
+            })
         ));
         assert_eq!(event_loop.publication.verification_barrier.token, Some(106));
     }
@@ -1988,10 +1495,9 @@ fn should_not_hold_a_barrier_when_nobody_receives_the_answer() {
 fn should_reject_storage_verification_while_flush_publication_is_active() {
     // Arrange
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    assert!(event_loop
-        .publication
-        .publication_gate
-        .try_acquire(crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune));
+    assert!(event_loop.publication.publication_gate.try_acquire(
+        crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id: 9 }
+    ));
     event_loop
         .pipeline
         .background_compaction_schedule
@@ -2016,32 +1522,6 @@ fn should_reject_storage_verification_while_flush_publication_is_active() {
         }
     ));
     assert!(event_loop.publication.verification_barrier.token.is_none());
-}
-
-#[test]
-fn should_block_for_messages_when_manifest_retry_is_due_during_verification() {
-    // Arrange: maintenance has reached its retry time while online storage
-    // verification deliberately freezes publication progress.
-    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    event_loop
-        .actors
-        .gc_actor
-        .queue_manifest_reclamation(["retained-during-verification.sst".to_string()]);
-    event_loop
-        .actors
-        .gc_actor
-        .defer_manifest_reclamation_retry();
-    std::thread::sleep(Duration::from_millis(15));
-    assert!(event_loop.actors.gc_actor.manifest_reclamation_retry_due());
-    assert!(event_loop.publication.verification_barrier.activate(105));
-
-    // Act
-    let idle_timeout = event_loop.idle_progress_timeout();
-
-    // Assert: the run loop uses blocking receive for `None`. Returning a due
-    // zero-duration maintenance timeout here would spin until verification
-    // released the barrier.
-    assert_eq!(idle_timeout, None);
 }
 
 #[test]
@@ -2090,34 +1570,15 @@ fn should_drain_all_current_flush_candidates_in_single_auto_flush_pass() {
     event_loop.state.limits.memtable_flush_threshold = 1024;
     event_loop.state.limits.memtable_size_limit = 1024 * 1024;
 
-    let second_cf_id = event_loop
-        .state
-        .create_cf("second".to_string())
-        .expect("create second cf");
-    event_loop.state.sequence = 2;
-
-    {
-        let cf = event_loop.state.get_cf(0).expect("default cf");
-        cf.memtable
-            .put_with_seq(b"default-key".to_vec(), vec![0xA5; 2048], 1, None)
-            .expect("seed default cf");
-    }
-    {
-        let cf = event_loop.state.get_cf(second_cf_id).expect("second cf");
-        cf.memtable
-            .put_with_seq(b"second-key".to_vec(), vec![0x5A; 2048], 2, None)
-            .expect("seed second cf");
-    }
-    event_loop.state.total_memtable_bytes = event_loop
-        .state
-        .column_families
-        .values()
-        .map(|cf| cf.memtable.size_bytes())
-        .sum();
-
-    let flushed = event_loop.drain_auto_flush_memtables();
+    let second_cf_id = create_event_loop_test_column_family(&mut event_loop, "second");
+    apply_test_logged_put(&mut event_loop, 0, b"default-key", &[0xA5; 2048])
+        .expect("seed default cf");
+    apply_test_logged_put(&mut event_loop, second_cf_id, b"second-key", &[0x5A; 2048])
+        .expect("seed second cf");
 
     // Act
+    let flushed = event_loop.drain_auto_flush_memtables();
+
     // Assert
     assert_eq!(
         flushed, 2,
@@ -2148,10 +1609,7 @@ fn should_publish_all_flushable_cfs_given_local_write_burst_without_further_writ
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");
     event_loop.state.limits.memtable_flush_threshold = 2048;
     event_loop.state.limits.memtable_size_limit = 1024 * 1024;
-    let second_cf_id = event_loop
-        .state
-        .create_cf("burst-second".to_string())
-        .expect("create second cf");
+    let second_cf_id = create_event_loop_test_column_family(&mut event_loop, "burst-second");
 
     let (msg_tx, msg_rx) = crossbeam::channel::unbounded();
     let payload = bytes::Bytes::from(vec![0xA5; 1536]);
@@ -2210,189 +1668,6 @@ fn should_publish_all_flushable_cfs_given_local_write_burst_without_further_writ
         .any(|file| file.cf_id == second_cf_id));
 }
 
-#[test]
-fn should_assign_compaction_output_sequence_when_plan_has_zero() {
-    // Arrange
-    let mut event_loop = create_test_event_loop().expect("create event loop");
-    event_loop.state.sequence = 41;
-    let plan = crate::compaction::CompactionPlan::new(3, 0, 1);
-
-    let assigned = event_loop
-        .assign_compaction_output_sequence(plan)
-        .expect("assign output sequence");
-
-    // Act
-    // Assert
-    assert_eq!(assigned.output_seq, 1);
-    assert_eq!(
-        event_loop.state.sequence, 41,
-        "SST name allocation must not consume a transaction sequence"
-    );
-}
-
-#[test]
-fn should_preserve_existing_compaction_output_sequence() {
-    // Arrange
-    let mut event_loop = create_test_event_loop().expect("create event loop");
-    event_loop.state.sequence = 41;
-    let plan = crate::compaction::CompactionPlan::new(3, 0, 1).with_output_seq(99);
-
-    let assigned = event_loop
-        .assign_compaction_output_sequence(plan)
-        .expect("preserve output sequence");
-
-    // Act
-    // Assert
-    assert_eq!(assigned.output_seq, 99);
-    assert_eq!(
-        event_loop.state.sequence, 41,
-        "preassigned compaction output sequences must not consume another sequence"
-    );
-}
-
-#[test]
-fn should_advance_compaction_output_sequence_past_recovered_manifest_name() {
-    // Arrange
-    let mut event_loop = create_test_event_loop().expect("create event loop");
-    event_loop.state.sequence = 408;
-    event_loop
-        .state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: cntryl_midge_core::cloud_layout::compaction_file_name(0, 1, 409, 0),
-            level: 1,
-            cf_id: 0,
-            ..Default::default()
-        });
-    event_loop.state.restore_sequence_floor_from_manifest();
-    assert_eq!(
-        event_loop.state.manifest.flush_frontiers().get(0).unwrap(),
-        cntryl_midge_durability::metadata::FamilyFrontier::Live {
-            through_sequence: 0
-        },
-    );
-    let plan = crate::compaction::CompactionPlan::new(0, 0, 1);
-
-    // Act
-    let assigned = event_loop
-        .assign_compaction_output_sequence(plan)
-        .expect("assign collision-free output sequence");
-
-    // Assert
-    assert_eq!(assigned.output_seq, 410);
-    assert_eq!(event_loop.state.sequence, 408);
-}
-
-mod compaction_scheduling {
-    use super::*;
-
-    fn manifest_file_from_runtime(
-        file: cntryl_midge_durability::metadata::intent::FileMeta,
-    ) -> cntryl_midge_durability::metadata::FileMeta {
-        cntryl_midge_durability::metadata::FileMeta {
-            name: file.name,
-            level: file.level,
-            size_bytes: file.size_bytes,
-            content_crc32c: file.content_crc32c,
-            cf_id: file.cf_id,
-            smallest_key: file.smallest_key,
-            largest_key: file.largest_key,
-            smallest_seq: file.smallest_seq,
-            largest_seq: file.largest_seq,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn should_assign_launch_metadata_at_launch_boundary() {
-        // Arrange
-        let mut event_loop = create_test_event_loop().expect("create event loop");
-        event_loop.state.sequence = 41;
-        // Act
-        // Assert
-        assert!(event_loop.state.register_snapshot(100, 37, Vec::new()));
-        let plan = crate::compaction::CompactionPlan::new(3, 0, 1).with_snapshot_horizon(Some(99));
-
-        let prepared = event_loop
-            .prepare_compaction_plan_for_launch(plan)
-            .expect("prepare compaction plan");
-
-        assert_eq!(prepared.output_seq, 1);
-        assert_eq!(prepared.snapshot_horizon, Some(37));
-        assert_eq!(
-            event_loop.state.sequence, 41,
-            "compaction launch uses the independently reserved SST name cursor"
-        );
-    }
-
-    #[test]
-    fn should_preserve_preassigned_identity_at_launch_boundary() {
-        // Arrange
-        let mut event_loop = create_test_event_loop().expect("create event loop");
-        event_loop.state.sequence = 41;
-        let plan = crate::compaction::CompactionPlan::new(3, 0, 1).with_output_seq(99);
-
-        let prepared = event_loop
-            .prepare_compaction_plan_for_launch(plan)
-            .expect("prepare compaction plan");
-
-        // Act
-        // Assert
-        assert_eq!(prepared.output_seq, 99);
-        assert_eq!(
-            event_loop.state.sequence, 41,
-            "compaction launch must not consume a sequence for preassigned plans"
-        );
-    }
-
-    #[test]
-    fn should_assign_output_sequence_when_background_compaction_runs() {
-        // Arrange
-        let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-        let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
-        event_loop.pipeline.worker_msg_tx = Some(worker_tx);
-        event_loop.state.set_compaction_enabled(true);
-        event_loop.state.sequence = 100;
-        for seq in 1..=4 {
-            let name = cntryl_midge_core::cloud_layout::file_name(0, 0, seq);
-            let file = write_runtime_l0_sst_for_test(&event_loop, &name, seq);
-            event_loop
-                .state
-                .manifest
-                .test_mut()
-                .files
-                .push(manifest_file_from_runtime(file));
-        }
-
-        event_loop
-            .schedule_one_background_compaction_if_needed("sequence test")
-            .expect("schedule background compaction");
-
-        let msg = worker_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("background compaction should complete");
-        match msg {
-            RuntimeMsg::CompactionComplete { output_ssts, .. } => {
-                // Act
-                // Assert
-                assert!(
-                    !output_ssts.is_empty(),
-                    "background compaction should produce an output SST"
-                );
-                assert!(
-                    output_ssts
-                        .iter()
-                        .all(|name| !name.ends_with("00000000000000000000.sst")),
-                    "background compaction must not use sequence zero: {output_ssts:?}"
-                );
-            }
-            other => panic!("unexpected worker message: {other:?}"),
-        }
-    }
-}
-
 // =========== Trace Flag Tests ===========
 
 #[test]
@@ -2408,7 +1683,7 @@ fn should_respect_trace_enabled_flag() {
         state1,
         false,
         router1,
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
     .expect("Should create");
@@ -2416,7 +1691,7 @@ fn should_respect_trace_enabled_flag() {
         state2,
         true,
         router2,
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
     .expect("Should create");
@@ -2457,14 +1732,6 @@ fn should_initialize_actors_with_expected_starting_state() {
         4,
         "CompactionActor must start with the default L0 file-count threshold"
     );
-    assert!(
-        event_loop.actors.gc_actor.last_gc_run().is_none(),
-        "GcActor must start with no recorded GC run"
-    );
-    assert!(
-        event_loop.actors.cloud_coordinator.hybrid_storage.is_none(),
-        "hybrid storage is optional and unset by default"
-    );
 }
 
 #[test]
@@ -2478,7 +1745,7 @@ fn should_maintain_router_reference() {
         state,
         false,
         Arc::clone(&router),
-        crate::runtime::RuntimeConfig::default(),
+        &crate::runtime::RuntimeConfig::default(),
         crate::runtime::event_loop::FlushWorkerMode::Inline,
     )
     .expect("Should create");
@@ -2496,9 +1763,7 @@ fn should_sleep_until_cloud_seal_deadline_without_spinning_given_subthreshold_wa
 
 fn verify_subthreshold_cloud_seal_wait() -> cntryl_midge_core::common::MidgeResult<()> {
     // Arrange
-    let mut event_loop = create_test_cloud_event_loop(
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    )?;
+    let mut event_loop = create_test_cloud_event_loop()?;
     let max_flush_delay = Duration::from_millis(250);
     let policy = crate::runtime::CloudRuntimePolicy {
         wal_seal: crate::runtime::CloudWalSealPolicy {
@@ -2536,284 +1801,128 @@ fn verify_subthreshold_cloud_seal_wait() -> cntryl_midge_core::common::MidgeResu
     Ok(())
 }
 
-fn cloud_recovery_wal_bytes(sequence: u64) -> Vec<u8> {
-    let record = cntryl_midge_durability::wal::WalRecord::new(
-        cntryl_midge_durability::wal::WalOpKind::Put,
-        bytes::Bytes::from(format!("key-{sequence}")),
-        Some(bytes::Bytes::from_static(b"value")),
-        sequence,
-    );
-    let payload = cntryl_midge_durability::wal::encoding::encode(&record)
-        .expect("encode recovery WAL record");
-    let mut framed = Vec::new();
-    cntryl_midge_durability::wal::frame::append_frame(&mut framed, &payload)
-        .expect("frame recovery WAL record");
-    framed
-}
-
-fn sealed_cloud_recovery_segment_for_test(
-    segment_id: u64,
-    writer_epoch: u64,
-    prev: cntryl_midge_durability::wal::format::ChainLink,
-    sequences: &[u64],
-) -> (
-    Vec<u8>,
-    cntryl_midge_durability::wal::format::ChainLink,
-    cntryl_midge_durability::wal::cloud_catalog::CatalogEntry,
-) {
-    let mut builder = cntryl_midge_durability::wal::format::segment::SegmentBuilder::new(
-        segment_id,
-        writer_epoch,
-        prev,
-    );
-    for sequence in sequences {
-        builder = builder.record(&cntryl_midge_durability::wal::WalRecord::new(
-            cntryl_midge_durability::wal::WalOpKind::Put,
-            bytes::Bytes::from(format!("key-{sequence}")),
-            Some(bytes::Bytes::from_static(b"value")),
-            *sequence,
-        ));
-    }
-    let (bytes, link) = builder.seal();
-    let entry =
-        cntryl_midge_durability::wal::cloud_catalog::CatalogEntry::from_sealed_bytes(&bytes)
-            .expect("test WAL segment is sealed and catalogable");
-    (bytes, link, entry)
-}
-
-fn write_recovered_cloud_segment_for_test(
-    cloud_root: &std::path::Path,
-    entry: &cntryl_midge_durability::wal::cloud_catalog::CatalogEntry,
-    bytes: &[u8],
-) {
-    let object = cloud_root.join(entry.object_key());
-    std::fs::create_dir_all(object.parent().expect("WAL object parent"))
-        .expect("create remote WAL directory");
-    std::fs::write(object, bytes).expect("write remote WAL object");
-}
-
-#[test]
-fn should_incrementally_drain_recovered_wal_given_bounded_upload_queue_at_open(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: this fixture has no intentional global failpoint configuration.
-    // Act: retain its fault-free read scope through setup, deadline and cleanup.
-    // Assert: the helper keeps the exact queue/backlog/durable-frontier checks.
-    cntryl_midge_core::failpoints::with_read_gate(verify_bounded_recovered_wal_upload_queue)
-}
-
-fn verify_bounded_recovered_wal_upload_queue() -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange
-    let db_path = unique_test_db_path("midge_recovered_wal_backlog");
-    let mut state = RuntimeState::new(db_path.clone(), false);
-    let wal_dir = db_path.join("wal");
-    std::fs::create_dir_all(&wal_dir).expect("create recovered WAL directory");
-    let first_bytes = cloud_recovery_wal_bytes(1);
-    let second_bytes = cloud_recovery_wal_bytes(2);
-    let active_bytes = cloud_recovery_wal_bytes(3);
-    std::fs::write(
-        wal_dir.join(cntryl_midge_durability::wal::segment_file_name(1)),
-        &first_bytes,
-    )
-    .expect("write first recovered WAL");
-    std::fs::write(
-        wal_dir.join(cntryl_midge_durability::wal::segment_file_name(2)),
-        &second_bytes,
-    )
-    .expect("write second recovered WAL");
-    std::fs::write(
-        wal_dir.join(cntryl_midge_durability::wal::segment_file_name(3)),
-        &active_bytes,
-    )
-    .expect("write recovered active WAL");
-    record_wal_history(&mut state, &db_path, &[1, 2], 3);
-
-    state.sequence = 3;
-    let cloud = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(db_path.join("cloud-store"))
-            .expect("create cloud storage"),
-    );
-    // Each sealed segment adds its header and footer to the record.
-    let max_segment_bytes = first_bytes
-        .len()
-        .max(second_bytes.len())
-        .max(active_bytes.len()) as u64
-        + 256;
-    let storage = Arc::new(
-        cntryl_midge_storage::HybridStorage::with_test_upload_limits(
-            cloud,
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-            1,
-            max_segment_bytes,
-        ),
-    );
-    CloudPersistence::new(Arc::clone(&storage)).fence_cloud_wal_catalog(1)?;
-    let config = crate::runtime::RuntimeConfig {
-        wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
-        hybrid_storage: Some(Arc::clone(&storage)),
-        // The recovered open segment 3 is sealed when the event loop opens
-        // and owed to the cloud with segments 1 and 2.
-        recovered_local_wal_segments: std::collections::BTreeMap::from([(1, 1), (2, 2)]),
-        writer_epoch: 1,
-        ..crate::runtime::RuntimeConfig::default()
-    };
-
-    // Act
-    let router = Arc::new(ResponseRouter::new());
-    let mut event_loop = EventLoop::new(
-        state,
-        false,
-        router,
-        config,
-        crate::runtime::event_loop::FlushWorkerMode::Inline,
-    )?;
-    let backlog_after_open = event_loop
-        .actors
-        .cloud_coordinator
-        .cloud_wal
-        .backlog()
-        .len();
-    let queued_after_open = storage.pending_upload_count();
-    // Only ends a test that hangs. A slow machine does not reach it.
-    let deadline = Instant::now() + Duration::from_mins(2);
-    while Instant::now() < deadline
-        && (!event_loop
-            .actors
-            .cloud_coordinator
-            .cloud_wal
-            .backlog()
-            .is_empty()
-            || storage.pending_upload_count() > 0)
-    {
-        event_loop.tick_hybrid_storage();
-        event_loop.drain_cloud_wal_upload_backlog();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
-    // Assert
-    assert_eq!(
-        queued_after_open, 1,
-        "startup should fill only one queue slot"
-    );
-    assert_eq!(
-        backlog_after_open, 2,
-        "remaining sealed and active WAL obligations must stay recoverable"
-    );
-    assert!(event_loop
-        .actors
-        .cloud_coordinator
-        .cloud_wal
-        .backlog()
-        .is_empty());
-    assert_eq!(storage.pending_upload_count(), 0);
-    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 3);
-    Ok(())
-}
-
-#[test]
-fn should_remove_validated_local_copy_when_remote_recovery_segment_is_initially_durable(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange
-    let db_path = unique_test_db_path("midge_remote_wal_local_cleanup");
-    let mut state = RuntimeState::new(db_path.clone(), false);
-    let (remote_bytes, _, remote_entry) = sealed_cloud_recovery_segment_for_test(
-        1,
-        1,
-        cntryl_midge_durability::wal::format::ChainLink::GENESIS,
-        &[1],
-    );
-    let wal_dir = db_path.join("wal");
-    std::fs::create_dir_all(&wal_dir).expect("create WAL directory");
-    let local_path = wal_dir.join(cntryl_midge_durability::wal::segment_file_name(1));
-    std::fs::write(&local_path, &remote_bytes).expect("write validated local copy");
-    record_wal_history(&mut state, &db_path, &[1], 2);
-    state.sequence = 1;
-    let cloud_root = db_path.join("cloud-store");
-    let cloud = Arc::new(
-        cntryl_midge_storage::filesystem::FileSystem::new(&cloud_root)
-            .expect("create cloud storage"),
-    );
-    let hybrid_storage = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-        cloud,
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    ));
-    let cloud_persistence = CloudPersistence::new(Arc::clone(&hybrid_storage));
-    cloud_persistence.fence_cloud_wal_catalog(1)?;
-    write_recovered_cloud_segment_for_test(&cloud_root, &remote_entry, &remote_bytes);
-    cloud_persistence
-        .publish_wal_segments(
-            std::slice::from_ref(&remote_entry),
-            1,
-            &cntryl_midge_core::common::OperationDeadline::unbounded(),
-        )
-        .map_err(cntryl_midge_core::common::MidgeError::from)?;
-    let config = crate::runtime::RuntimeConfig {
-        wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
-        hybrid_storage: Some(hybrid_storage),
-        recovered_cloud_wal_entries: [(1, remote_entry)].into_iter().collect(),
-        recovered_cloud_wal_segments: std::collections::BTreeMap::from([(1, 1)]),
-        writer_epoch: 1,
-        ..crate::runtime::RuntimeConfig::default()
-    };
-
-    // Act
-    let event_loop = EventLoop::new(
-        state,
-        false,
-        Arc::new(ResponseRouter::new()),
-        config,
-        crate::runtime::event_loop::FlushWorkerMode::Inline,
-    )?;
-
-    // Assert
-    assert!(!local_path.exists());
-    assert_eq!(event_loop.state.wal.frontiers.cloud_durable(), 1);
-    Ok(())
-}
-
 fn create_event_loop_test_column_family(event_loop: &mut EventLoop, name: &str) -> u32 {
-    event_loop
-        .actors
-        .manifest_actor
-        .create_column_family(&mut event_loop.state, name)
-        .expect("create test column family")
-}
-
-fn add_event_loop_test_sst_metadata(
-    event_loop: &mut EventLoop,
-    name: String,
-    level: u32,
-    cf_id: u32,
-    bytes: &[u8],
-    key_bounds: (&[u8], &[u8]),
-    sequence: u64,
-) {
+    let edit = crate::runtime::ddl::create_edit(&event_loop.state, name).expect("create edit");
+    execute_test_ddl(event_loop, &edit);
     event_loop
         .state
         .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name,
-            level,
-            size_bytes: u64::try_from(bytes.len()).expect("test SST length"),
-            content_crc32c: Some(crc32c::crc32c(bytes)),
-            cf_id,
-            smallest_key: Some(key_bounds.0.to_vec()),
-            largest_key: Some(key_bounds.1.to_vec()),
-            smallest_seq: Some(sequence),
-            largest_seq: Some(sequence),
-            ..Default::default()
-        });
+        .get_column_family_by_name(name)
+        .expect("created family")
+        .id
 }
 
-fn prepare_event_loop_test_compaction(
+fn execute_test_ddl(
     event_loop: &mut EventLoop,
-    input_ssts: &[String],
+    edit: &cntryl_midge_durability::metadata::ManifestEdit,
+) {
+    let deadline =
+        cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(30));
+    crate::runtime::ddl::execute_within(&mut event_loop.state, edit, &deadline)
+        .expect("execute family change");
+}
+
+/// Seed a memtable with a logged write without advancing the event loop.
+pub(super) fn apply_test_logged_put(
+    event_loop: &mut EventLoop,
+    cf_id: u32,
+    key: &[u8],
+    value: &[u8],
 ) -> cntryl_midge_core::common::MidgeResult<()> {
+    event_loop.actors.wal_actor.append_transaction(
+        &mut event_loop.state,
+        crate::runtime::actors::wal::TransactionAppendParams {
+            request_id: 0,
+            ops: vec![crate::runtime::TransactionOp::Put {
+                cf_id,
+                key: bytes::Bytes::copy_from_slice(key),
+                value: bytes::Bytes::copy_from_slice(value),
+                ttl_seconds: None,
+                insert_only: false,
+            }],
+            assertions: Vec::new(),
+            durability_policy: Some(cntryl_midge_durability::wal::DurabilityPolicy::Strict),
+            start_sequence: None,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    )?;
+    Ok(())
+}
+
+/// Publish one immutable table with these rows through the local catalog.
+pub(super) fn publish_test_table(
+    event_loop: &mut EventLoop,
+    cf_id: u32,
+    level: u32,
+    rows: &[(&[u8], &[u8])],
+) -> String {
+    use cntryl_midge_core::codec::CompressionPolicy;
+    use cntryl_midge_durability::selection::local::{CatalogEdit, CatalogOutcome, TableFactory};
+
+    let timeout = Duration::from_secs(30);
+    let state = &mut event_loop.state;
+    let catalog = state.wal.local_catalog().expect("local catalog");
+    let cut = catalog.selected(timeout).expect("selected catalog");
+    let through = state.sequence + 1;
+    let source = Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new());
+    for (key, value) in rows {
+        source
+            .put_with_seq(key.to_vec(), value.to_vec(), through, None)
+            .expect("table row");
+    }
+    let budget = state.local_view_budget().expect("view budget");
+    let table = TableFactory::from_selection(&cut, cf_id, 64 * 1024, CompressionPolicy::None)
+        .and_then(|factory| factory.flush(&source, through, &budget))
+        .expect("build table")
+        .id();
+    let publish = |edit| {
+        let id = *uuid::Uuid::new_v4().as_bytes();
+        let current = catalog.selected(timeout).expect("current catalog");
+        let outcome = catalog
+            .publish(current.root(), id, edit, timeout)
+            .expect("publish table");
+        assert_eq!(outcome, CatalogOutcome::Published);
+        id
+    };
+    let intent = publish(CatalogEdit::PrepareFlush {
+        table,
+        source,
+        through,
+    });
+    publish(CatalogEdit::CommitIntent(intent));
+    for target in 1..=level {
+        publish(CatalogEdit::Promote {
+            inputs: vec![table.table],
+            family: cf_id,
+            level: target,
+        });
+    }
+    let installed = Arc::new(catalog.selected(timeout).expect("published catalog"));
+    state.sequence = through;
+    state.applied_sequence = through;
+    state
+        .install_local_views(installed, &budget)
+        .expect("install published table");
+    table.name()
+}
+
+fn has_file(event_loop: &EventLoop, name: &str) -> bool {
     event_loop
-        .actors
-        .compaction_actor
-        .prepare_for_completion_test(&mut event_loop.state, input_ssts)
+        .state
+        .manifest
+        .files
+        .iter()
+        .any(|file| file.name == name)
+}
+
+/// Run the loop until its background compactions have settled.
+fn settle_compactions(event_loop: &mut EventLoop) {
+    let deadline = Instant::now() + Duration::from_mins(2);
+    while event_loop.state.active_compactions.load(Ordering::Acquire) > 0 {
+        assert!(Instant::now() < deadline, "the compaction did not settle");
+        event_loop.reap_compaction_compute_results();
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn register_event_loop_test_response(
@@ -2852,97 +1961,6 @@ fn assert_one_deferred_publication_message(event_loop: &EventLoop) {
 }
 
 #[test]
-fn should_defer_column_family_drop_until_compaction_publication_finishes() {
-    // Arrange
-    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    let sst_dir = event_loop.state.host_sst_dir();
-    let cf_id = create_event_loop_test_column_family(&mut event_loop, "compacting");
-    let input_name = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
-    let output_name = cntryl_midge_core::cloud_layout::file_name(cf_id, 1, 2);
-    let input_bytes = valid_sst_bytes_for_event_loop_test(b"key", b"old", 1);
-    let output_bytes = valid_sst_bytes_for_event_loop_test(b"key", b"new", 2);
-    std::fs::write(sst_dir.join(&input_name), &input_bytes).expect("write compaction input");
-    add_event_loop_test_sst_metadata(
-        &mut event_loop,
-        input_name.clone(),
-        0,
-        cf_id,
-        &input_bytes,
-        (b"key", b"key"),
-        1,
-    );
-    prepare_event_loop_test_compaction(&mut event_loop, std::slice::from_ref(&input_name))
-        .expect("prepare active compaction fixture");
-    let request_id = 8_155;
-    let response_rx = register_event_loop_test_response(&event_loop, request_id, "TestRequest");
-    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
-
-    // Act: the DDL arrives while the worker still owns its input set.
-    let outcome = event_loop.handle_runtime_msg(
-        RuntimeMsg::ManifestDropColumnFamily {
-            request_id,
-            cf_id,
-            discard_unflushed: true,
-        },
-        &msg_rx,
-    );
-
-    // Assert: publication must win the authority race before drop snapshots files.
-    assert_eq!(outcome, HandleOutcome::Continue);
-    assert!(response_rx.try_recv().is_err());
-    assert_one_deferred_publication_message(&event_loop);
-    assert!(event_loop.state.get_cf(cf_id).is_some());
-
-    // Arrange: simulate the serialized compaction authority switch.
-    std::fs::write(sst_dir.join(&output_name), &output_bytes).expect("write compaction output");
-    event_loop
-        .state
-        .manifest
-        .test_mut()
-        .files
-        .retain(|file| file.name != input_name);
-    add_event_loop_test_sst_metadata(
-        &mut event_loop,
-        output_name.clone(),
-        1,
-        cf_id,
-        &output_bytes,
-        (b"key", b"key"),
-        2,
-    );
-    event_loop.actors.compaction_actor.handle_complete(
-        &mut event_loop.state,
-        std::slice::from_ref(&input_name),
-        std::slice::from_ref(&output_name),
-    );
-
-    // Act: once publication is complete, process the deferred drop.
-    event_loop.restore_publication_deferred_message();
-    let deferred = event_loop
-        .routing
-        .pending_msg
-        .take()
-        .expect("restored deferred drop");
-    event_loop.handle_runtime_msg(deferred, &msg_rx);
-
-    // Assert
-    assert!(matches!(
-        response_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("drop response"),
-        RuntimeResponse::Ok { request_id: 8_155 }
-    ));
-    assert!(event_loop.state.get_cf(cf_id).is_none());
-    assert!(event_loop
-        .state
-        .manifest
-        .files
-        .iter()
-        .all(|file| file.cf_id != cf_id));
-    assert!(!sst_dir.join(output_name).exists());
-}
-
-#[test]
 fn should_restore_deferred_column_family_drop_before_emergent_compaction_followup() {
     // Arrange, Act, Assert
     verify_deferred_drop_order(false);
@@ -2970,20 +1988,8 @@ fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
         ["first", "second"].map(|name| create_event_loop_test_column_family(&mut event_loop, name));
     let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
     for cf_id in busy {
-        for sequence in 1..=2 {
-            let name = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, sequence);
-            let bytes = valid_sst_bytes_for_event_loop_test(b"key", b"input", sequence);
-            std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
-                .expect("write input SST");
-            add_event_loop_test_sst_metadata(
-                &mut event_loop,
-                name,
-                0,
-                cf_id,
-                &bytes,
-                (b"key", b"key"),
-                sequence,
-            );
+        for sequence in 1_u8..=2 {
+            publish_test_table(&mut event_loop, cf_id, 0, &[(b"key", &[sequence])]);
         }
     }
     let l0_files = |event_loop: &EventLoop| {
@@ -3041,19 +2047,15 @@ fn should_finish_compact_all_debt_before_success_when_a_family_drop_waits() {
 }
 
 #[test]
-fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() {
+fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush(
+) -> cntryl_midge_core::common::MidgeResult<()> {
     use super::compaction::CompactionCoordinator;
 
     // Arrange: the drop needs a flush that is still being built, and
     // compact_all left its turn to the drop.
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");
     let victim = create_event_loop_test_column_family(&mut event_loop, "victim");
-    event_loop.state.sequence = 1;
-    let family = event_loop.state.get_cf(victim).expect("family");
-    family
-        .memtable
-        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)
-        .expect("row");
+    apply_test_logged_put(&mut event_loop, victim, b"key", b"value")?;
     let flush_id = event_loop
         .freeze_active_memtable(victim)
         .expect("freeze")
@@ -3076,6 +2078,9 @@ fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() 
         .pipeline
         .background_compaction_schedule
         .defer_for(Duration::from_hours(1));
+    expire_wal_batch_window(&mut event_loop);
+    assert!(event_loop.batched_sync_due());
+    assert!(!event_loop.actors.wal_actor.has_pending_data());
 
     // Act
     let ready_behind_the_flush =
@@ -3091,6 +2096,56 @@ fn should_let_the_loop_sleep_when_compact_all_waits_for_a_drop_behind_a_flush() 
     assert!(!busy_behind_the_flush, "the loop turns without any work");
     assert!(ready_after_the_drop);
     assert!(compact.is_empty(), "compact_all is still owed its work");
+    Ok(())
+}
+
+fn expire_wal_batch_window(event_loop: &mut EventLoop) {
+    use cntryl_midge_durability::wal::DurabilityPolicy;
+
+    let mut batch = event_loop.actors.wal_actor.batch_config();
+    batch.max_delay_ms = 0;
+    event_loop
+        .actors
+        .wal_actor
+        .set_durability(DurabilityPolicy::Batched, batch);
+}
+
+#[test]
+fn should_sync_batched_wal_when_buffered_data_has_an_expired_window(
+) -> cntryl_midge_core::common::MidgeResult<()> {
+    // Arrange
+    let mut event_loop = create_test_local_event_loop()?;
+    event_loop
+        .pipeline
+        .background_compaction_schedule
+        .defer_for(Duration::from_hours(1));
+    expire_wal_batch_window(&mut event_loop);
+    let requests = crossbeam::channel::never();
+    assert!(event_loop.run_actionable_pass(&requests, 64).is_none());
+    let (sequence, deferred) = event_loop.actors.wal_actor.append_single_op(
+        &mut event_loop.state,
+        crate::runtime::actors::wal::AppendParams {
+            request_id: 1,
+            cf_id: 0,
+            key: bytes::Bytes::from_static(b"key"),
+            value: Some(bytes::Bytes::from_static(b"value")),
+            ttl_seconds: None,
+            insert_only: false,
+        },
+    )?;
+    assert!(deferred);
+    assert!(event_loop.actors.wal_actor.has_pending_data());
+    assert!(event_loop.state.wal.frontiers.local_durable() < sequence);
+
+    // Act
+    let outcome = event_loop.run_actionable_pass(&requests, 64);
+
+    // Assert
+    assert_eq!(outcome, Some(HandleOutcome::Continue));
+    assert_eq!(event_loop.state.wal.frontiers.local_durable(), sequence);
+    assert!(!event_loop.actors.wal_actor.has_pending_data());
+    assert!(event_loop.run_actionable_pass(&requests, 64).is_none());
+    Ok(())
 }
 
 /// Retry time that does not pass.
@@ -3120,28 +2175,19 @@ fn should_compact_another_family_next_when_a_local_repair_fails() {
     let damaged = create_event_loop_test_column_family(&mut event_loop, "damaged");
     let healthy = create_event_loop_test_column_family(&mut event_loop, "healthy");
     for (cf_id, level) in [(damaged, 1), (healthy, 0)] {
-        for sequence in 1..=3 {
-            let name = cntryl_midge_core::cloud_layout::file_name(cf_id, level, sequence);
-            let mut bytes = valid_sst_bytes_for_event_loop_test(b"key", b"input", sequence);
-            if cf_id == damaged {
-                bytes = b"damaged".to_vec();
-            }
-            std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
-                .expect("write input SST");
-            add_event_loop_test_sst_metadata(
-                &mut event_loop,
-                name,
-                level,
-                cf_id,
-                &bytes,
-                (b"key", b"key"),
-                sequence,
-            );
+        for sequence in 1_u8..=3 {
+            publish_test_table(&mut event_loop, cf_id, level, &[(b"key", &[sequence])]);
         }
     }
-    // Only files with complete bounds can show an overlap to repair.
-    for file in &mut event_loop.state.manifest.test_mut().files {
-        file.key_bounds_complete = true;
+    for file in event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .filter(|file| file.cf_id == damaged)
+    {
+        std::fs::write(event_loop.state.db_path.join(&file.name), b"damaged")
+            .expect("damage the selected table");
     }
     let turn = |event_loop: &mut EventLoop| {
         event_loop.run_background_compaction_maintenance_if_due();
@@ -3189,35 +2235,14 @@ fn should_compact_another_family_next_when_a_local_repair_fails() {
 }
 
 fn launch_compaction_with_followup_debt(event_loop: &mut EventLoop, cf_id: u32) {
-    let current_input = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
-    for (name, key, sequence) in
-        std::iter::once((current_input.clone(), b'a', 1_u64)).chain((2_u8..=5).map(|index| {
-            (
-                cntryl_midge_core::cloud_layout::file_name(cf_id, 0, u64::from(index)),
-                b'a'.saturating_add(index),
-                u64::from(index),
-            )
-        }))
-    {
-        let bytes = valid_sst_bytes_for_event_loop_test(&[key], b"input", sequence);
-        std::fs::write(event_loop.state.host_sst_dir().join(&name), &bytes)
-            .expect("write input SST");
-        add_event_loop_test_sst_metadata(
-            event_loop,
-            name,
-            0,
-            cf_id,
-            &bytes,
-            (&[key], &[key]),
-            sequence,
-        );
+    let current_inputs = [
+        publish_test_table(event_loop, cf_id, 0, &[(b"a", b"old")]),
+        publish_test_table(event_loop, cf_id, 0, &[(b"a", b"new")]),
+    ];
+    for key in [b"c", b"d", b"e", b"f"] {
+        publish_test_table(event_loop, cf_id, 0, &[(key, b"input")]);
     }
-    let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
-    plan.source_files.push(current_input.clone());
-    plan.input_files.push(current_input);
-    event_loop
-        .launch_compaction(plan)
-        .expect("launch compaction");
+    launch_l0_merge(event_loop, cf_id, &current_inputs, &[]);
 }
 
 fn verify_deferred_drop_order(early_notification: bool) {
@@ -3319,267 +2344,119 @@ fn verify_deferred_drop_order(early_notification: bool) {
         RuntimeResponse::Ok { .. }
     ));
     assert!(event_loop.state.get_cf(cf_id).is_none());
+    let files = &event_loop.state.manifest.files;
+    assert!(files.iter().all(|file| file.cf_id != cf_id));
+}
+
+/// Launch one L0 merge whose completion message is only a wakeup.
+fn launch_l0_merge(event_loop: &mut EventLoop, cf_id: u32, sources: &[String], targets: &[String]) {
+    let mut plan = crate::compaction::CompactionPlan::new(cf_id, 0, 1);
+    plan.target_files = targets.to_vec();
+    for source in sources {
+        plan.add_test_source(source);
+    }
+    event_loop.launch_compaction(plan).expect("launch merge");
+}
+
+fn table_files(event_loop: &EventLoop) -> std::collections::BTreeSet<std::ffi::OsString> {
+    std::fs::read_dir(&event_loop.state.db_path)
+        .expect("database directory")
+        .map(|entry| entry.expect("directory entry").file_name())
+        .filter(|name| std::path::Path::new(name).extension() == Some("sst".as_ref()))
+        .collect()
 }
 
 #[test]
-fn should_reject_late_compaction_output_after_column_family_is_dropped() {
+fn should_reject_late_compaction_output_when_its_column_family_is_dropped() {
     // Arrange
     let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    let cf_id = event_loop
-        .actors
-        .manifest_actor
-        .create_column_family(&mut event_loop.state, "already-dropped")
-        .expect("create column family");
-    event_loop
-        .actors
-        .manifest_actor
-        .drop_column_family(&mut event_loop.state, cf_id)
-        .expect("drop column family");
-
-    let input_name = cntryl_midge_core::cloud_layout::file_name(cf_id, 0, 1);
-    let output_name = cntryl_midge_core::cloud_layout::file_name(cf_id, 1, 2);
-    let output_bytes = valid_sst_bytes_for_event_loop_test(b"key", b"value", 2);
-    std::fs::write(
-        event_loop.state.host_sst_dir().join(&output_name),
-        output_bytes,
-    )
-    .expect("write late compaction output");
-    event_loop
-        .actors
-        .compaction_actor
-        .prepare_for_completion_test(&mut event_loop.state, std::slice::from_ref(&input_name))
-        .expect("prepare active compaction fixture");
-    let request_id = 8_156;
-    let waiter_request_id = 8_161;
-    let response_rx = event_loop
-        .routing
-        .router
-        .register(waiter_request_id, "CompactAll");
-    event_loop.state.pending_compaction_waits.insert(
-        waiter_request_id,
-        event_loop
-            .routing
-            .router
-            .request_deadline(
-                waiter_request_id,
-                event_loop.routing.runtime_response_timeout,
-            )
-            .expect("manual compaction caller deadline"),
+    let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    let cf_id = create_event_loop_test_column_family(&mut event_loop, "already-dropped");
+    let inputs = [
+        publish_test_table(&mut event_loop, cf_id, 0, &[(b"key", b"old")]),
+        publish_test_table(&mut event_loop, cf_id, 0, &[(b"key", b"new")]),
+    ];
+    let before = table_files(&event_loop);
+    launch_l0_merge(&mut event_loop, cf_id, &inputs, &[]);
+    let completion = receive_owned_compaction_completion(
+        &event_loop,
+        &worker_rx,
+        Instant::now() + Duration::from_secs(30),
     );
-    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
+    assert!(matches!(
+        completion,
+        RuntimeMsg::CompactionComplete {
+            succeeded: true,
+            ..
+        }
+    ));
+    assert!(table_files(&event_loop)
+        .difference(&before)
+        .next()
+        .is_some());
+    let response = register_event_loop_compaction_waiter(&mut event_loop, 8_161);
+    let edit = crate::runtime::ddl::drop_edit(&event_loop.state, cf_id, true).expect("drop edit");
+    execute_test_ddl(&mut event_loop, &edit);
 
     // Act
-    event_loop.handle_runtime_msg(
-        RuntimeMsg::CompactionComplete {
-            request_id,
-            input_ssts: vec![input_name],
-            output_ssts: vec![output_name.clone()],
-            cf_id,
-            target_level: 1,
-            succeeded: true,
-        },
-        &msg_rx,
-    );
+    settle_compactions(&mut event_loop);
 
     // Assert
     assert!(matches!(
-        response_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
+        response
+            .recv_timeout(Duration::from_secs(1))
             .expect("late completion response"),
         RuntimeResponse::Error { .. }
     ));
-    assert!(!event_loop.state.host_sst_dir().join(&output_name).exists());
-    assert!(event_loop
-        .state
-        .manifest
-        .files
-        .iter()
-        .all(|file| file.name != output_name));
+    assert!(event_loop.state.manifest.files.is_empty());
+    assert!(table_files(&event_loop).is_subset(&before));
 }
 
 #[test]
-fn should_reject_out_of_order_compaction_output_set_before_publication(
-) -> cntryl_midge_core::common::MidgeResult<()> {
+fn should_reject_compaction_when_target_span_changes_before_publication() {
     // Arrange
-    let mut event_loop = create_test_local_event_loop()?;
-    let input_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
-    let input_bytes = valid_sst_bytes_for_event_loop_test(b"input", b"value", 1);
-    std::fs::write(
-        event_loop.state.host_sst_dir().join(&input_name),
-        &input_bytes,
-    )?;
-    event_loop
-        .state
-        .manifest
-        .test_mut()
-        .files
-        .push(cntryl_midge_durability::metadata::FileMeta {
-            name: input_name.clone(),
-            level: 0,
-            size_bytes: u64::try_from(input_bytes.len()).expect("input length fits u64"),
-            content_crc32c: Some(crc32c::crc32c(&input_bytes)),
-            cf_id: 0,
-            smallest_key: Some(b"input".to_vec()),
-            largest_key: Some(b"input".to_vec()),
-            smallest_seq: Some(1),
-            largest_seq: Some(1),
-            ..Default::default()
-        });
-    let first_name = cntryl_midge_core::cloud_layout::compaction_file_name(0, 1, 2, 0);
-    let second_name = cntryl_midge_core::cloud_layout::compaction_file_name(0, 1, 2, 1);
-    let first_bytes = valid_sst_bytes_for_event_loop_test(b"a", b"first", 2);
-    let second_bytes = valid_sst_bytes_for_event_loop_test(b"z", b"second", 2);
-    std::fs::write(
-        event_loop.state.host_sst_dir().join(&first_name),
-        first_bytes,
-    )?;
-    std::fs::write(
-        event_loop.state.host_sst_dir().join(&second_name),
-        second_bytes,
-    )?;
-    event_loop
-        .actors
-        .compaction_actor
-        .prepare_for_completion_test(&mut event_loop.state, std::slice::from_ref(&input_name))?;
-    let request_id = 8_159;
-    let waiter_request_id = 8_162;
-    let response_rx = event_loop
-        .routing
-        .router
-        .register(waiter_request_id, "CompactAll");
-    event_loop.state.pending_compaction_waits.insert(
-        waiter_request_id,
-        event_loop
-            .routing
-            .router
-            .request_deadline(
-                waiter_request_id,
-                event_loop.routing.runtime_response_timeout,
-            )
-            .expect("manual compaction caller deadline"),
+    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
+    let (worker_tx, _worker_rx) = crossbeam::channel::unbounded();
+    event_loop.pipeline.worker_msg_tx = Some(worker_tx);
+    let target = publish_test_table(&mut event_loop, 0, 1, &[(b"a", b"old"), (b"m", b"old")]);
+    let source = publish_test_table(&mut event_loop, 0, 0, &[(b"a", b"new"), (b"z", b"new")]);
+    launch_l0_merge(
+        &mut event_loop,
+        0,
+        std::slice::from_ref(&source),
+        std::slice::from_ref(&target),
     );
-    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
+    let concurrent = publish_test_table(&mut event_loop, 0, 1, &[(b"n", b"x"), (b"y", b"x")]);
+    let waiters = [8_163, 8_164]
+        .map(|request| register_event_loop_compaction_waiter(&mut event_loop, request));
 
     // Act
-    event_loop.handle_runtime_msg(
-        RuntimeMsg::CompactionComplete {
-            request_id,
-            input_ssts: vec![input_name.clone()],
-            output_ssts: vec![second_name.clone(), first_name.clone()],
-            cf_id: 0,
-            target_level: 1,
-            succeeded: true,
-        },
-        &msg_rx,
-    );
+    settle_compactions(&mut event_loop);
 
     // Assert
-    match response_rx
-        .recv_timeout(std::time::Duration::from_secs(1))
-        .expect("invalid completion response")
-    {
-        RuntimeResponse::Error { error, .. } => assert!(
-            error.to_string().contains("sorted and uniquely named"),
-            "unexpected validation error: {error}"
-        ),
-        other => panic!("expected rejected output set, got {other:?}"),
-    }
-    assert!(event_loop.state.manifest_has_file(&input_name));
-    assert!(!event_loop.state.manifest_has_file(&first_name));
-    assert!(!event_loop.state.manifest_has_file(&second_name));
-    assert!(event_loop.state.intent_log.is_empty());
-    for _ in 0..100 {
-        if !event_loop.state.host_sst_dir().join(&first_name).exists()
-            && !event_loop.state.host_sst_dir().join(&second_name).exists()
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(!event_loop.state.host_sst_dir().join(first_name).exists());
-    assert!(!event_loop.state.host_sst_dir().join(second_name).exists());
-    Ok(())
-}
-
-#[test]
-fn should_reject_compaction_when_target_span_changes_before_publication(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange
-    let mut event_loop = create_test_local_event_loop()?;
-    let sst_dir = event_loop.state.host_sst_dir();
-    let source_name = cntryl_midge_core::cloud_layout::file_name(0, 0, 1);
-    let selected_target = cntryl_midge_core::cloud_layout::file_name(0, 1, 2);
-    let concurrent_target = cntryl_midge_core::cloud_layout::file_name(0, 1, 3);
-    for (name, level, key, smallest, largest, sequence) in [
-        (&source_name, 0, b'm', b'a', b'z', 1_u64),
-        (&selected_target, 1, b'b', b'a', b'm', 2_u64),
-        (&concurrent_target, 1, b'y', b'n', b'z', 3_u64),
-    ] {
-        let bytes = valid_sst_bytes_for_event_loop_test(&[key], b"value", sequence);
-        std::fs::write(sst_dir.join(name), &bytes)?;
-        add_event_loop_test_sst_metadata(
-            &mut event_loop,
-            name.clone(),
-            level,
-            0,
-            &bytes,
-            (&[smallest], &[largest]),
-            sequence,
+    for waiter in waiters {
+        let response = waiter
+            .recv_timeout(Duration::from_secs(1))
+            .expect("changed-span completion response");
+        assert!(
+            matches!(
+                &response,
+                RuntimeResponse::Error {
+                    error: cntryl_midge_core::common::MidgeError::Fenced(message),
+                    ..
+                } if message.contains("target-level span changed")
+            ),
+            "{response:?}"
         );
     }
-    let output_name = cntryl_midge_core::cloud_layout::compaction_file_name(0, 1, 4, 0);
-    let output_bytes = valid_sst_bytes_for_event_loop_test(b"m", b"replacement", 4);
-    std::fs::write(sst_dir.join(&output_name), output_bytes)?;
-    let captured_inputs = vec![source_name.clone(), selected_target.clone()];
-    prepare_event_loop_test_compaction(&mut event_loop, &captured_inputs)?;
-    let request_id = 8_160;
-    let second_waiter_request_id = 8_164;
-    let response_rx =
-        register_event_loop_compaction_waiter(&mut event_loop, second_waiter_request_id);
-    let compact_all_request_id = 8_163;
-    let compact_all_rx =
-        register_event_loop_compaction_waiter(&mut event_loop, compact_all_request_id);
-    let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
-
-    // Act
-    event_loop.handle_runtime_msg(
-        RuntimeMsg::CompactionComplete {
-            request_id,
-            input_ssts: captured_inputs,
-            output_ssts: vec![output_name.clone()],
-            cf_id: 0,
-            target_level: 1,
-            succeeded: true,
-        },
-        &msg_rx,
-    );
-
-    // Assert
-    match response_rx
-        .recv_timeout(std::time::Duration::from_secs(1))
-        .expect("changed-span completion response")
-    {
-        RuntimeResponse::Error { error, .. } => assert!(
-            error.to_string().contains("target-level span changed"),
-            "unexpected validation error: {error}"
-        ),
-        other => panic!("expected rejected output set, got {other:?}"),
-    }
-    assert!(matches!(
-        compact_all_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("compact_all publication failure response"),
-        RuntimeResponse::Error {
-            error: cntryl_midge_core::common::MidgeError::Fenced(message),
-            ..
-        } if message.contains("target-level span changed")
-    ));
-    assert!(event_loop.state.manifest_has_file(&source_name));
-    assert!(event_loop.state.manifest_has_file(&selected_target));
-    assert!(event_loop.state.manifest_has_file(&concurrent_target));
-    assert!(!event_loop.state.manifest_has_file(&output_name));
-    assert!(event_loop.state.intent_log.is_empty());
-    Ok(())
+    let mut live: Vec<_> = (event_loop.state.manifest.files.iter())
+        .map(|file| file.name.clone())
+        .collect();
+    live.sort();
+    let mut expected = vec![source, target, concurrent];
+    expected.sort();
+    assert_eq!(live, expected);
 }
 
 #[test]
@@ -3652,7 +2529,7 @@ fn should_return_exact_compaction_failure_to_compact_all_waiter(
             ..
         } if message == "compaction pool exhausted"
     ));
-    assert!(event_loop.state.manifest_has_file(&input_name));
+    assert!(has_file(&event_loop, &input_name));
     assert_eq!(
         event_loop
             .state
@@ -3660,73 +2537,6 @@ fn should_return_exact_compaction_failure_to_compact_all_waiter(
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
-    Ok(())
-}
-
-#[test]
-fn should_reject_cloud_partition_read_before_exceeding_compaction_pool(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange
-    let temp_dir = tempfile::tempdir()?;
-    let path = temp_dir.path().join("oversized-partition.sst");
-    std::fs::write(&path, vec![0u8; 128])?;
-    let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(64);
-
-    let hybrid = cntryl_midge_storage::HybridStorage::with_policy(
-        Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
-            temp_dir.path().join("cloud"),
-        )?),
-        cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-    );
-
-    let source = cntryl_midge_core::io::RealFs::new(temp_dir.path())
-        .map_err(cntryl_midge_core::io::FsError::into_midge)?;
-
-    // Act
-    let result = hybrid.publish_immutable_file(
-        cntryl_midge_storage::hybrid::backend::ImmutableFileSource {
-            key: "sst/oversized-partition.sst",
-            fs: &source,
-            path: &cntryl_midge_core::io::FsPath::new("oversized-partition.sst"),
-            size: 128,
-            checksum: 0,
-        },
-        &budget,
-    );
-
-    // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
-    ));
-    assert!(path.is_file());
-    Ok(())
-}
-
-#[test]
-fn should_reject_sst_checksum_buffer_before_exceeding_compaction_pool(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange
-    let temp_dir = tempfile::tempdir()?;
-    let path = temp_dir.path().join("checksum-input.sst");
-    std::fs::write(&path, [1u8; 128])?;
-    let fs = cntryl_midge_core::io::real::test_root(temp_dir.path());
-    let budget = cntryl_midge_core::common::resource_budget::ResourceBudget::new(64);
-
-    // Act
-    let result =
-        crate::runtime::actors::compaction::publication::checksummed_file_crc_for_publication_test(
-            &fs,
-            std::path::Path::new("checksum-input.sst"),
-            &budget,
-        );
-
-    // Assert
-    assert!(matches!(
-        result,
-        Err(cntryl_midge_core::common::MidgeError::ResourceLimit(_))
-    ));
-    assert!(path.is_file());
     Ok(())
 }
 
@@ -3800,10 +2610,9 @@ fn should_restore_compaction_completion_deferred_behind_waiting_cf_drop() {
     ] {
         event_loop.publication.publication_gate.defer(message);
     }
-    event_loop
-        .publication
-        .publication_gate
-        .release(&crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune);
+    event_loop.publication.publication_gate.release(
+        &crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id: 9 },
+    );
 
     // Act
     event_loop.restore_publication_deferred_message();
@@ -3845,11 +2654,12 @@ fn should_wait_in_select_when_queued_flush_cannot_start(
         .memtable
         .put_with_seq(b"key".to_vec(), b"value".to_vec(), 1, None)?;
     event_loop.freeze_active_memtable(0)?;
-    assert!(event_loop.state.has_due_immutable_flush());
-    event_loop
-        .publication
-        .publication_gate
-        .try_acquire(crate::runtime::event_loop::coordination::ManifestPublicationOwner::WalPrune);
+    assert!(event_loop
+        .state
+        .has_due_immutable_flush_matching(|_, _| true));
+    event_loop.publication.publication_gate.try_acquire(
+        crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id: 9 },
+    );
 
     // Act
     let actionable = event_loop.has_actionable_work();
@@ -3908,59 +2718,6 @@ fn should_fsync_batched_wal_while_verification_barrier_is_held(
     );
     assert!(event_loop.publication.verification_barrier.is_active());
     Ok(())
-}
-
-#[test]
-fn should_not_prune_reader_cache_when_publishing_after_plain_write() {
-    // Arrange
-    let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-    event_loop.set_snapshot_cache(Arc::new(
-        crate::runtime::snapshot_cache::SnapshotCache::new(),
-    ));
-    let read_resources = event_loop
-        .authority
-        .read_resources
-        .clone()
-        .expect("local runtime should construct read resources");
-    let baseline = read_resources.prune_call_count();
-    let (msg_tx, msg_rx) = crossbeam::channel::unbounded();
-
-    // Act
-    for i in 0..1000_u64 {
-        let msg = RuntimeMsg::ApplyTransaction {
-            charge: None,
-            request_id: i,
-            ops: vec![crate::runtime::TransactionOp::Put {
-                cf_id: 0,
-                key: bytes::Bytes::from(format!("key-{i}")),
-                value: bytes::Bytes::from_static(b"v"),
-                ttl_seconds: None,
-                insert_only: false,
-            }],
-            assertions: Vec::new(),
-            durability_policy: Some(cntryl_midge_durability::wal::DurabilityPolicy::Batched),
-            start_sequence: None,
-            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
-            response_tx: None,
-            caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
-        };
-        event_loop.process_wake_msg(msg, &msg_rx, 16);
-    }
-    let after_writes = read_resources.prune_call_count();
-    event_loop
-        .state
-        .manifest
-        .add_file(cntryl_midge_durability::metadata::FileMeta {
-            name: "cache-invalidation.sst".to_owned(),
-            ..cntryl_midge_durability::metadata::FileMeta::default()
-        });
-    event_loop.publish_snapshot();
-    let after_manifest_change = read_resources.prune_call_count();
-    drop(msg_tx);
-
-    // Assert
-    assert_eq!(after_writes, baseline, "plain writes must not prune");
-    assert_eq!(after_manifest_change, baseline + 1);
 }
 
 #[test]
@@ -4077,11 +2834,6 @@ fn should_publish_applied_sequence_given_failed_group_when_snapshot_published(
 fn should_pass_configured_grandparent_overlap_to_compaction_actor_when_creating_it() {
     for configured in [0_u64, 12_345] {
         // Arrange
-        let factory: Arc<dyn cntryl_midge_table::sst::SstFactory> =
-            Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(
-                Arc::new(cntryl_midge_core::io::MockFs::new()),
-                4096,
-            ));
         let config = crate::runtime::RuntimeConfig {
             compaction_levels: crate::config::CompactionLevelConfig {
                 max_grandparent_overlap_bytes: configured,
@@ -4091,9 +2843,13 @@ fn should_pass_configured_grandparent_overlap_to_compaction_actor_when_creating_
         };
 
         // Act
-        let actor =
-            EventLoop::create_compaction_actor(factory, &config, Arc::new(AtomicU64::new(0)), None)
-                .expect("compaction actor");
+        let actor = EventLoop::create_compaction_actor(
+            &config,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            usize::MAX,
+        )
+        .expect("compaction actor");
 
         // Assert
         assert_eq!(actor.max_grandparent_overlap_bytes(), configured);

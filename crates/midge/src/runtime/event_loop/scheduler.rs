@@ -1,6 +1,6 @@
 use super::compaction::CompactionCoordinator;
 use super::dispatch::RuntimeDispatcher;
-use super::{EventLoop, HandleOutcome, HYBRID_STORAGE_POLL_INTERVAL};
+use super::{EventLoop, HandleOutcome};
 use crate::runtime::RuntimeMsg;
 use crossbeam::channel::{Receiver, Select, TryRecvError};
 use std::time::Duration;
@@ -37,29 +37,11 @@ impl EventLoop {
         if self.publication.verification_barrier.token.is_some() {
             // Verification freezes layout maintenance, but group-commit fsync
             // does not change the layout being verified.
-            return self.has_actionable_verification_work();
+            return self.has_actionable_batched_sync();
         }
 
-        if self.has_ready_reserved_compaction() || self.committed_ddl_mirror_is_ready() {
-            return true;
-        }
-        if self.flush_mirror_retry_timeout() == Some(Duration::ZERO)
-            || self.waiting_mirror_timeout() == Some(Duration::ZERO)
-        {
-            return true;
-        }
         if CompactionCoordinator::publication_retry_timeout(self) == Some(Duration::ZERO)
             || CompactionCoordinator::manual_compaction_ready_to_resume(self)
-        {
-            return true;
-        }
-
-        if self
-            .actors
-            .cloud_coordinator
-            .cloud_wal_prune_worker
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
         {
             return true;
         }
@@ -73,14 +55,7 @@ impl EventLoop {
         {
             return true;
         }
-        let mirror = &self.actors.cloud_coordinator.metadata_mirror;
-        if mirror.has_ready_result() || mirror.has_ready_prefetch() {
-            return true;
-        }
-        if !self
-            .publication
-            .publication_gate
-            .blocks_validation_completion()
+        if !self.publication.publication_gate.is_active()
             && self.pipeline.validation.has_ready_result()
         {
             return true;
@@ -96,13 +71,9 @@ impl EventLoop {
             return true;
         }
 
-        if self.batched_sync_due() || self.has_flushed_cloud_wait() {
+        if self.has_actionable_batched_sync() || self.has_flushed_cloud_wait() {
             return true;
         }
-        if self.floor_deadline_timeout() == Some(Duration::ZERO) {
-            return true;
-        }
-
         if self.pipeline.durability.cloud_seal_retry_due()
             && self.state.wal.pending_writes > 0
             && self.background_cloud_seal_can_start()
@@ -110,14 +81,7 @@ impl EventLoop {
             return true;
         }
 
-        if self.actors.cloud_coordinator.cloud_wal.backlog().ready() {
-            return true;
-        }
-
         if self.background_maintenance_timeout() == Duration::ZERO {
-            return true;
-        }
-        if self.metadata_retention_timeout() == Some(Duration::ZERO) {
             return true;
         }
 
@@ -129,27 +93,15 @@ impl EventLoop {
             return true;
         }
 
-        if let Some(rx) = &self.actors.cloud_coordinator.hybrid_storage_events {
-            if !rx.is_empty() {
-                return true;
-            }
-        }
-
         false
     }
 
-    fn has_actionable_verification_work(&self) -> bool {
-        let due_sync = self.batched_sync_due()
+    fn has_actionable_batched_sync(&self) -> bool {
+        // An expired timer alone leaves the loop idle. Buffered WAL or a
+        // durability waiter requires a sync once the batch window expires.
+        self.batched_sync_due()
             && (self.actors.wal_actor.has_pending_data()
-                || self.pipeline.durability.has_pending_waiters());
-        due_sync
-            || self.floor_deadline_timeout() == Some(Duration::ZERO)
-            || self
-                .actors
-                .cloud_coordinator
-                .hybrid_storage_events
-                .as_ref()
-                .is_some_and(|rx| !rx.is_empty())
+                || self.pipeline.durability.has_pending_waiters())
     }
 
     pub(super) fn idle_progress_timeout(&self) -> Option<Duration> {
@@ -182,7 +134,6 @@ impl EventLoop {
             // batched WAL sync deadline still applies.
             return [
                 self.batched_sync_deadline_timeout(),
-                self.floor_deadline_timeout(),
                 authority_poll,
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
@@ -193,25 +144,8 @@ impl EventLoop {
 
         [
             self.batched_sync_deadline_timeout(),
-            self.floor_deadline_timeout(),
             self.retry_deadlines().min(),
-            self.flush_mirror_retry_timeout(),
-            self.waiting_mirror_timeout(),
-            self.actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .and_then(|storage| storage.next_upload_turn(HYBRID_STORAGE_POLL_INTERVAL)),
-            // Terminal storage events can arrive before the prune thread
-            // exits. Keep observing the handle after its last event so the
-            // publication gate and queued manual requests cannot lose a wake.
-            self.actors
-                .cloud_coordinator
-                .cloud_wal_prune_worker
-                .as_ref()
-                .map(|_| HYBRID_STORAGE_POLL_INTERVAL),
             authority_poll,
-            self.metadata_retention_timeout(),
             CompactionCoordinator::manual_compaction_wait_timeout(self),
         ]
         .into_iter()
@@ -229,15 +163,6 @@ impl EventLoop {
                         .cloud_seal_deadline_timeout(self.state.wal.pending_writes)
                 })
                 .flatten(),
-            self.actors.gc_actor.retry_deadline_timeout(),
-            self.actors
-                .cloud_coordinator
-                .cloud_wal
-                .backlog()
-                .retry_timeout(),
-            self.cloud_local_retirement_retry_timeout(),
-            self.cloud_catalog_retirement_retry_timeout(),
-            self.ddl_recovery_timeout(),
             self.flush_retry_timeout(false),
             CompactionCoordinator::publication_retry_timeout(self),
             Some(self.background_maintenance_timeout()),
@@ -257,14 +182,13 @@ impl EventLoop {
     pub(super) fn progress_pass(&mut self, msg_rx: &Receiver<RuntimeMsg>) {
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         if self.publication.verification_barrier.token.is_some() {
+            self.progress_selected_publication();
             self.wake_write_stall_waiters();
             self.wake_flush_waiters_for_terminal_fencing();
             // Mutations stay deferred behind the barrier, so sync only what
             // is already in the WAL; do not drain queued writes into it.
             // Cloud acknowledgements still complete their waiters.
-            self.record_due_sync_floor();
             self.sync_batched_wal_without_draining();
-            self.drain_hybrid_storage_events();
             return;
         }
         self.background_progress(Some(msg_rx));
@@ -278,18 +202,29 @@ impl EventLoop {
     pub(super) fn background_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         self.progress_cloud_seal();
         self.progress_wal_pipeline();
+        self.progress_selected_publication();
         if self.wal_group_in_flight() {
             return;
         }
-        self.retry_cloud_local_wal_retirement();
-        self.record_due_sync_floor();
+        self.idle_wal_progress(drain_writes_from);
+    }
+
+    /// The steps that need every admitted WAL group to be settled.
+    pub(super) fn idle_wal_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         CompactionCoordinator::expire_manual_compaction_waiters(self);
         self.wake_write_stall_waiters();
+        // Let a caller's completed local build claim a free publication
+        // turn before polling another compute ticket. Never wait for a build.
+        if !self.publication.flush_barrier_waiters.is_empty()
+            && self.state.wal.cloud_owner().is_none()
+            && !self.publication.publication_gate.is_active()
+        {
+            self.drain_flush_worker_results();
+        }
         self.reap_compaction_compute_results();
         self.wake_flush_waiters_for_terminal_fencing();
         CompactionCoordinator::drain_publish_results(self);
         self.drain_flush_worker_results();
-        self.retry_flush_mirrors_if_due();
         if let Some(msg_rx) = drain_writes_from {
             self.drain_validation_results(msg_rx);
         } else {
@@ -301,102 +236,29 @@ impl EventLoop {
         }
         self.resume_flushed_cloud_waits();
         self.maybe_flush_cloud_async_wal();
-        self.drain_cloud_wal_upload_backlog();
-        self.tick_hybrid_storage();
-        self.drain_hybrid_storage_events();
-        self.settle_ambiguous_ddl_if_due();
-        self.progress_committed_ddl_mirror();
-        self.resume_reserved_compaction_if_ready();
-        self.drain_cloud_wal_upload_backlog();
-        let hybrid_storage = self.actors.cloud_coordinator.hybrid_storage.clone();
-        self.actors
-            .gc_actor
-            .retry_failed_cloud_deletes_if_due(&mut self.state, hybrid_storage);
-        self.retry_manifest_reclamation_if_due();
         self.drain_auto_flush_memtables();
         CompactionCoordinator::resume_manual_compaction_if_ready(self);
         self.run_background_compaction_maintenance_if_due();
-        self.schedule_metadata_retention_if_due();
-        self.prefetch_flush_sst_names_if_due();
     }
 
-    /// Whether the loop owns the WAL still enough to write a floor edit: no
-    /// strict group in flight and the transition protocol `Ready`.
-    fn sync_floor_writable(&self) -> bool {
-        !self.wal_group_in_flight() && self.pipeline.wal_transition.ensure_ready().is_ok()
+    /// Whether work that no caller waits for must stay out of the way of a
+    /// control request, a publication, or a drop that waits for one.
+    pub(super) fn optional_metadata_work_blocked(&self) -> bool {
+        self.routing.pending_msg.is_some()
+            || self.publication.publication_gate.is_active()
+            || self.publication.verification_barrier.is_active()
+            || !self
+                .publication
+                .publication_gate
+                .deferred_messages_is_empty()
     }
 
-    /// The floor's delay deadline, only while `record_due_sync_floor` would
-    /// actually write. Counting it otherwise would spin the idle loop.
-    pub(super) fn floor_deadline_timeout(&self) -> Option<Duration> {
-        self.sync_floor_writable()
-            .then(|| self.actors.wal_actor.floor_deadline_timeout())
-            .flatten()
-    }
-
-    /// Record the amortized sync floor once its delay bound has passed.
-    ///
-    /// Safe only while the loop owns the WAL still (constraint C3): a strict
-    /// group in flight holds the thread-bound writer root, and a sync or seal
-    /// ticket means a transition is mid-flight. Either way the group's own
-    /// completion or the transition's exact sync settles the floor, so the
-    /// timer abstains and the next idle pass retries.
-    pub(super) fn record_due_sync_floor(&mut self) {
-        if !self.sync_floor_writable() {
-            return;
-        }
-        if let Err(error) = self
-            .actors
-            .wal_actor
-            .record_deferred_floor(&mut self.state, false)
-        {
-            tracing::error!(%error, "failed to record the amortized WAL sync floor");
-            self.fence_wal_transition(&error, None);
-        }
-    }
-
-    /// Make a deferred floor exact before a barrier that reads the ledger.
-    /// With no deferred floor, including whenever the option is off, nothing
-    /// happens.
-    pub(super) fn record_deferred_sync_floor(
-        &mut self,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        if !self.actors.wal_actor.has_unrecorded_floor() {
-            return Ok(());
-        }
-        if self.wal_group_in_flight() {
-            return Err(cntryl_midge_core::common::MidgeError::WriteStall(
-                "WAL floor barrier is deferred while WAL work is in flight".into(),
-            ));
-        }
-        self.pipeline.wal_transition.ensure_ready()?;
-        let recorded = self
-            .actors
-            .wal_actor
-            .record_deferred_floor(&mut self.state, true);
-        if let Err(error) = &recorded {
-            self.fence_wal_transition(error, None);
-        }
-        recorded
-    }
-
-    pub(super) fn retry_manifest_reclamation_if_due(&mut self) {
-        if !self.actors.gc_actor.manifest_reclamation_retry_due() {
-            return;
-        }
-
-        // Do not interleave with a flush/prune publication snapshot. Deferring
-        // re-arms the idle wakeup instead of turning a busy publication gate
-        // into a spin loop.
-        if self.publication.publication_gate.is_active() {
-            self.actors.gc_actor.defer_manifest_reclamation_retry();
-            return;
-        }
-
-        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(
-            self.routing.runtime_response_timeout,
-        );
-        let _ = self.retry_gc_within(&deadline);
+    pub(super) fn compaction_compute_owned(&self) -> bool {
+        self.state
+            .active_compactions
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || !self.state.compaction.compacting_ssts.is_empty()
     }
 
     pub(super) fn record_wake_batch(&mut self, batch: usize) {
@@ -420,8 +282,6 @@ impl EventLoop {
             CompactionCoordinator::drain_publish_results(self);
             self.drain_flush_worker_results();
             self.maybe_flush_cloud_async_wal();
-            self.tick_hybrid_storage();
-            self.drain_hybrid_storage_events();
             self.run_background_compaction_maintenance_if_due();
         }
         let outcome = self.handle_runtime_msg(msg, msg_rx);
@@ -557,14 +417,6 @@ impl EventLoop {
             Err(TryRecvError::Disconnected) => return Some(HandleOutcome::Break),
             Err(TryRecvError::Empty) => {}
         }
-        if !self.wal_group_in_flight() {
-            if let Some(storage_rx) = &self.actors.cloud_coordinator.hybrid_storage_events {
-                if let Ok(event) = storage_rx.try_recv() {
-                    self.handle_storage_event(event);
-                    return Some(HandleOutcome::Continue);
-                }
-            }
-        }
         self.progress_pass(msg_rx);
         std::thread::sleep(Duration::from_micros(50));
         Some(HandleOutcome::Continue)
@@ -578,15 +430,12 @@ impl EventLoop {
         let timeout = self.idle_progress_timeout();
         let validation_rx = self.validation_completion_receiver();
         let wal_in_flight = self.wal_group_in_flight();
-        let storage_rx = (!wal_in_flight)
-            .then(|| self.actors.cloud_coordinator.hybrid_storage_events.clone())
-            .flatten();
         let mut select = Select::new();
         let request = select.recv(msg_rx);
         let worker = select.recv(worker_msg_rx);
         let validation = validation_rx.as_ref().map(|rx| select.recv(rx));
-        let storage = storage_rx.as_ref().map(|rx| select.recv(rx));
         let wal = self.pipeline.wal_commits.register_receipt(&mut select);
+        self.register_selected_receipt(&mut select);
         self.pipeline
             .memtable_apply
             .register_completion(&mut select);
@@ -613,16 +462,6 @@ impl EventLoop {
             if let Some(completion) = validation_rx.and_then(|rx| rx.try_recv().ok()) {
                 self.handle_validation_completion(completion, msg_rx);
             }
-        } else if Some(index) == storage {
-            if let Some(rx) = storage_rx {
-                match rx.try_recv() {
-                    Ok(event) => self.handle_storage_event(event),
-                    Err(TryRecvError::Disconnected) => {
-                        self.actors.cloud_coordinator.disconnect_storage_events();
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-            }
         } else if Some(index) != wal {
             self.progress_pass(msg_rx);
         }
@@ -633,13 +472,9 @@ impl EventLoop {
         if self.actors.flush_actor.is_inflight() {
             select.recv(&self.pipeline.flush_worker_result_rx);
         }
-        if self.actors.compaction_publish_actor.is_inflight() {
+        if self.actors.compaction_publisher.is_inflight() {
             select.recv(&self.publication.compaction_publish_result_rx);
         }
-        self.actors
-            .cloud_coordinator
-            .metadata_mirror
-            .register_completion(select);
         if !self.publication.publication_gate.is_active()
             && !self.publication.compaction_publication.is_active()
         {
@@ -684,8 +519,6 @@ impl EventLoop {
                 continue;
             }
 
-            // Storage events are selected under the barrier too: their handler
-            // takes only work that cannot change the verified layout.
             let msg = match self.wait_for_runtime_event(msg_rx, worker_msg_rx) {
                 EventLoopWait::Message(msg) => msg,
                 EventLoopWait::Continue => continue,

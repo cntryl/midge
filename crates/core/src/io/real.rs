@@ -503,6 +503,41 @@ impl RealFile {
 }
 
 impl crate::io::ReadFile for RealFile {
+    #[cfg(unix)]
+    fn file_identity(&self) -> FsResult<Option<super::FileIdentity>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|e| io_error("file identity", &e))?;
+        Ok(Some(super::FileIdentity::Native {
+            volume: metadata.dev(),
+            file: metadata.ino(),
+        }))
+    }
+
+    #[cfg(windows)]
+    fn file_identity(&self) -> FsResult<Option<super::FileIdentity>> {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+        use winapi::um::fileapi::GetFileInformationByHandle;
+
+        let mut info = MaybeUninit::uninit();
+        // SAFETY: The handle stays open, and the output is valid writable storage.
+        if unsafe {
+            GetFileInformationByHandle(self.file.as_raw_handle().cast(), info.as_mut_ptr())
+        } == 0
+        {
+            return Err(io_error("file identity", &io::Error::last_os_error()));
+        }
+        // SAFETY: Windows initialized the output when the call succeeded.
+        let info = unsafe { info.assume_init() };
+        Ok(Some(super::FileIdentity::Native {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        }))
+    }
+
     fn read_at(&self, offset: u64, len: u64) -> FsResult<bytes::Bytes> {
         let len = Self::len_usize_u64(len)?;
         let mut buf = vec![0u8; len];

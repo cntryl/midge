@@ -5,14 +5,19 @@ use crate::config::Config;
 use crate::workload::{Durability, Op, DEFAULT, KEYS};
 use cntryl_midge::__internal::io::{Fs, FsPath};
 use cntryl_midge::__internal::simulation::{
-    Commit, CrashDevice, Decision, Fate, Fault, FaultEffect, FaultError, FaultOp, Histories, Key,
-    Recovery, SimulatedClock, SimulatedObjectStore, StoreImage, Violation, FAILURE_MESSAGE,
+    Commit, CrashDevice, Decision, Fate, Fault, FaultEffect, FaultError, FaultId, FaultOp,
+    Histories, Key, Recovery, Schedule, SimulatedClock, SimulatedObjectStore, StoreImage,
+    Violation, FAILURE_MESSAGE,
 };
 use cntryl_midge::{Clock, Engine, MidgeError, OpenOptions, Query, TransactionMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(feature = "failpoints")]
+#[path = "publication_replay.rs"]
+mod publication_replay;
 
 /// How many times a faulting store's campaign restarts a process whose open
 /// the store's faults refused, as an operator would.
@@ -23,6 +28,11 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// made durable, so a power loss can bring the lock back and block every
 /// later open.
 pub(crate) const LEASE_LOCK: &str = ".midge_leader.lock";
+
+fn is_local_wal(name: &str) -> bool {
+    name.strip_prefix("WAL-")
+        .is_some_and(|id| id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
 
 /// What a campaign found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +64,9 @@ pub(crate) struct Image {
     values: u64,
     /// The operations after this point, after the recovery itself.
     pub(crate) remaining: Vec<Op>,
+    #[cfg(feature = "failpoints")]
+    #[serde(default)]
+    publication: Option<publication_replay::Schedule>,
     /// How the engine stopped before this point, so a replay recovers and
     /// judges the same way.
     pub(crate) stop: Stop,
@@ -131,6 +144,8 @@ pub(crate) struct Campaign {
     images: Vec<Image>,
     /// Resurrected lease mutation locks removed after power loss.
     stale_lease_locks: usize,
+    #[cfg(feature = "failpoints")]
+    publication: Option<publication_replay::Schedule>,
     config: Config,
 }
 
@@ -143,9 +158,11 @@ impl Campaign {
             names: BTreeMap::new(),
             values: 0,
             remaining: Vec::new(),
+            #[cfg(feature = "failpoints")]
+            publication: None,
             stop: Stop::Clean,
             lease_clock_millis: 0,
-            store: StoreImage::default(),
+            store: SimulatedObjectStore::versioned(Schedule::Eager).image(),
             seed,
             config,
         })
@@ -174,6 +191,8 @@ impl Campaign {
             values: image.values,
             images: Vec::new(),
             stale_lease_locks: 0,
+            #[cfg(feature = "failpoints")]
+            publication: image.publication,
             config: image.config,
         }
     }
@@ -190,6 +209,12 @@ impl Campaign {
             .filesystem_for_testing(root);
         #[cfg(feature = "failpoints")]
         let builder = builder.fast_cloud_retries_for_testing();
+        #[cfg(feature = "failpoints")]
+        let builder = if self.publication.is_some() {
+            builder.compaction_concurrency(2)
+        } else {
+            builder
+        };
         builder.build().expect("open options")
     }
     fn engine(&self) -> &Engine {
@@ -207,13 +232,9 @@ impl Campaign {
     }
 
     fn reused_segment(&self) -> Option<String> {
-        if !self.config.segment_reuse {
-            return None;
-        }
-        self.names().into_iter().find_map(|(name, count)| {
-            let id = name.strip_prefix("wal/")?.strip_suffix(".wal")?;
-            (count > 1 && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(name)
-        })
+        self.names()
+            .into_iter()
+            .find_map(|(name, count)| (count > 1 && is_local_wal(&name)).then_some(name))
     }
 
     /// Record a recovery point for replay.
@@ -225,6 +246,8 @@ impl Campaign {
             names: self.names(),
             values: self.values,
             remaining: remaining.to_vec(),
+            #[cfg(feature = "failpoints")]
+            publication: self.publication,
             stop,
             lease_clock_millis: self.clock.now_millis(),
             store: self.store.image(),
@@ -350,7 +373,7 @@ impl Campaign {
     }
 
     pub(crate) fn failed_segment_uploads(&self, segment: u64) -> usize {
-        let suffix = format!("/{segment:020}.wal");
+        let suffix = format!("wal/{segment:020}-*");
         self.store
             .trace()
             .iter()
@@ -482,8 +505,12 @@ impl Campaign {
     }
 
     /// Fail a later device call; see [`Fault`].
-    pub(crate) fn inject(&self, fault: Fault) {
-        let _ = self.device.inject(fault);
+    pub(crate) fn inject(&self, fault: Fault) -> FaultId {
+        self.device.inject(fault)
+    }
+
+    pub(crate) fn fired(&self, fault: FaultId) -> bool {
+        self.device.fired(fault)
     }
 
     /// The process dies: it reaches neither its device nor the store again.
@@ -589,13 +616,24 @@ impl Campaign {
                 let _ = self.store.land_late_effects();
             }
             Op::Settle => self.settle()?,
-            Op::FailWalRemoval { nth } => self.inject(Fault {
-                op: FaultOp::RemoveFile,
-                path: "wal".into(),
-                nth: *nth,
-                effect: FaultEffect::Before,
-                error: FaultError::Io,
-            }),
+            Op::FailWalRemoval { nth } => {
+                if let Some(path) = self
+                    .device
+                    .files()
+                    .into_keys()
+                    .filter(|name| is_local_wal(name))
+                    .rev()
+                    .nth(usize::try_from(nth.saturating_sub(1)).unwrap_or(usize::MAX))
+                {
+                    let _ = self.inject(Fault {
+                        op: FaultOp::RemoveFile,
+                        path,
+                        nth: 1,
+                        effect: FaultEffect::Before,
+                        error: FaultError::Io,
+                    });
+                }
+            }
         }
         self.reused_segment()
             .map_or(Ok(()), |reuse| Err(FindingKind::SegmentReuse(reuse)))
@@ -631,6 +669,10 @@ impl Campaign {
 
     /// Replay an image from its recovery point; return what it finds.
     pub(crate) fn replay(image: &Image) -> Result<(), FindingKind> {
+        #[cfg(feature = "failpoints")]
+        if let Some(schedule) = image.publication {
+            return Self::replay_publication(image, schedule).map(|_| ());
+        }
         let mut campaign = Self::from_image(image);
         campaign.drive(&image.remaining, image.stop)
     }

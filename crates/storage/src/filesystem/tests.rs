@@ -7,6 +7,40 @@ mod operation_tests {
     use std::sync::{mpsc, Arc, Barrier};
     use tempfile::TempDir;
 
+    #[test]
+    fn should_pin_a_distinct_generation_when_a_simulated_object_is_replaced() -> MidgeResult<()> {
+        use crate::cloud::{BlockingCloud, CloudStorage};
+
+        // Arrange
+        let directory = TempDir::new()?;
+        let key = "table.sst";
+        std::fs::write(directory.path().join(key), b"old")?;
+        let cloud = CloudStorage::from_object_store(
+            Arc::new(FileSystem::new(directory.path())?),
+            std::time::Duration::from_secs(5),
+        );
+        let deadline = cntryl_midge_core::OperationDeadline::unbounded();
+        let io = BlockingCloud::new(&cloud, &deadline);
+        let old = io.range_identity(key)?.unwrap();
+        let original = io.get_identity_slice(key, 0..2, old.clone())?.unwrap();
+
+        // Act
+        io.put_with_headers(key, b"new".to_vec(), vec![])?;
+        let current = io.range_identity(key)?.unwrap();
+        let stale = io.get_identity_slice(key, 0..2, old.clone());
+
+        // Assert
+        assert_eq!(original, b"ol");
+        assert!(old
+            .generation
+            .as_ref()
+            .is_some_and(crate::ObjectGeneration::is_immutable));
+        assert_ne!(old.generation, current.generation);
+        assert!(stale.is_err());
+        assert_eq!(io.get_identity_slice(key, 0..2, current)?.unwrap(), b"ne");
+        Ok(())
+    }
+
     // =========== Write Tests ===========
 
     #[test]

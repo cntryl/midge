@@ -64,9 +64,9 @@ pub mod __internal {
     // crate and so hide dead code from the compiler.
     pub mod checkpoint {
         pub use cntryl_midge_durability::metadata::accounting::{
-            Bucket, Counters, LatencyHistogram, Medium, MetricsHandle, Origin, Snapshot,
+            AccountingVersion, Bucket, Counters, LatencyHistogram, Medium, MetricsHandle, Origin,
+            Snapshot,
         };
-        pub use cntryl_midge_durability::metadata::checkpoint_policy_probe::run_checkpoint_policy_probe;
 
         #[must_use]
         pub fn metrics_handle(engine: &crate::Engine) -> MetricsHandle {
@@ -162,61 +162,21 @@ pub mod __internal {
         }
     }
     pub mod recovery {
-        pub use crate::runtime::cloud_startup::recovery_progress_fixture::{
+        pub use crate::runtime::recovery_progress_fixture::{
             prepare_inventory_progress_fixture, prepare_recovery_progress_fixture,
             PreparedRecoveryProgressFixture, RecoveryProgressFixtureMode,
             RecoveryProgressFixtureResult,
         };
-        pub use crate::runtime::{IntentLogEntry, IntentPersistence};
-        pub use cntryl_midge_durability::metadata::recovery_progress_fixture::{
-            run_journal_recovery_progress_fixture, JournalRecoveryProgressFixtureResult,
-        };
-        pub use cntryl_midge_durability::metadata::ManifestPersistence;
     }
     pub mod sst {
-        /// Read-only SST point reader exposing exact decoder work to benchmarks.
-        #[doc(hidden)]
-        pub struct PointLookupReaderForBenchmarks(cntryl_midge_table::sst::fs::SstFileIo);
-
-        impl PointLookupReaderForBenchmarks {
-            /// Open one immutable SST using its database root and manifest name.
-            ///
-            /// # Errors
-            /// Returns an error if the root or SST cannot be opened or validated.
-            pub fn open(
-                database_root: &std::path::Path,
-                sst_name: &str,
-            ) -> crate::MidgeResult<Self> {
-                let fs = std::sync::Arc::new(
-                    cntryl_midge_core::io::RealFs::open_existing(database_root)
-                        .map_err(cntryl_midge_core::io::FsError::into_midge)?,
-                );
-                let reader =
-                    cntryl_midge_table::sst::fs::SstFileIo::open(&format!("sst/{sst_name}"), fs)?;
-                Ok(Self(reader))
-            }
-
-            /// Return the exact number of encoded entries decoded by one point lookup.
-            ///
-            /// # Errors
-            /// Returns a decoder or filesystem error from the production SST reader.
-            pub fn entries_decoded(
-                &self,
-                key: &[u8],
-                snapshot_seq: u64,
-            ) -> crate::MidgeResult<u64> {
-                let (_, stats) = self.0.get_raw_state_at_with_stats(key, snapshot_seq)?;
-                Ok(stats.entries_decoded)
-            }
-        }
-
+        /// Decoder entry points for the fuzz targets.
         pub mod decoder {
-            pub use cntryl_midge_table::sst::fs::reader_io::{
-                validate_data_block, validate_index_block,
+            pub use cntryl_midge_table::sst::v12::{
+                validate_data_block, validate_filter, validate_index, validate_table,
             };
         }
         pub mod bloom {
-            pub use cntryl_midge_table::sst::bloom::{BlockBloomFilter, BloomReader, BloomWriter};
+            pub use cntryl_midge_table::sst::bloom::{BloomReader, BloomWriter};
             pub mod writer {
                 pub use cntryl_midge_table::sst::bloom::writer::BloomFilterOps;
             }
@@ -227,11 +187,8 @@ pub mod __internal {
         pub mod encoding {
             pub use cntryl_midge_table::sst::encoding::{decode, encode};
         }
-        pub mod trie {
-            pub use cntryl_midge_table::sst::trie::{TrieBuilder, TrieReader};
-        }
         pub mod types {
-            pub use cntryl_midge_table::sst::types::{decode_range_tombstones, Footer};
+            pub use cntryl_midge_table::sst::types::decode_range_tombstones;
         }
     }
     /// Cloud-boundary types exposed only to this crate's compile-contract and
@@ -268,28 +225,10 @@ pub mod __internal {
         pub use cntryl_midge_core::types::{EntryType, KeyState};
     }
     pub mod wal {
-        pub use cntryl_midge_durability::wal::{
-            parse_segment_file_name, parse_segment_object_key, segment_file_name,
-            segment_object_key, WalOpKind, WalRecord,
-        };
+        pub use cntryl_midge_durability::wal::{WalOpKind, WalRecord};
         pub mod encoding {
             pub use cntryl_midge_durability::wal::encoding::{
                 decode, decode_view, encode, encode_into,
-            };
-        }
-        /// WAL segment format v2 (#843), for integration fixtures.
-        pub mod segment {
-            pub use cntryl_midge_durability::wal::format::link::ChainLink;
-            pub use cntryl_midge_durability::wal::format::segment::{
-                footer_link, header_epoch, is_footer_payload, records, SegmentBuilder,
-                SegmentHeader, HEADER_LEN,
-            };
-        }
-        /// The cloud WAL publication catalog (v2, #844): the only reader
-        /// and editor of catalog JSON for integration fixtures.
-        pub mod catalog {
-            pub use cntryl_midge_durability::wal::cloud_catalog::{
-                CatalogDecodeError, CatalogEntry, WalPublicationCatalog,
             };
         }
         pub mod frame {
@@ -351,14 +290,13 @@ pub use cntryl_midge_storage::config::{
     CloudValidationReport, GcsApiStyle, GcsConfig, GcsCredentialSource, OciCredentialSource,
     OciObjectStorageConfig, S3CompatibleConfig, S3CredentialSource,
 };
-pub use config::AmortizedSyncFloor;
 pub use config::CompactionLevelConfig;
 pub use config::WriteBackpressureConfig;
 
 // Configuration
 pub use engine::{
-    BlockCachePolicy, CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions,
-    OpenOptionsBuilder, RecoveryPolicy, SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
+    CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder,
+    SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
 };
 
 // Key/value types
@@ -390,9 +328,6 @@ mod internal_path_guards {
         // Arrange
         // Act
         assert_type_exists::<crate::runtime::actors::WalActor>();
-        assert_type_exists::<cntryl_midge_table::sst::fs::SstFileIo>();
-        assert_type_exists::<cntryl_midge_storage::HybridStorage>();
-        assert_type_exists::<cntryl_midge_storage::hybrid::backend::HybridStorage>();
         // Assert
     }
 }

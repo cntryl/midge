@@ -6,10 +6,11 @@ use cntryl_midge::__internal::io::{
     Fs, FsPath, MockFs, OpenMode, OpenOptions as FileOptions, ReadFs, RealFs,
 };
 use cntryl_midge::__internal::simulation::{
-    CrashDevice, Operation, SimulatedClock, SimulatedObjectStore,
+    CrashDevice, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
 };
 use cntryl_midge::__internal::storage::cloud::MockCloudBackend;
 use cntryl_midge::{Engine, EngineHealth, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge_durability::selection::local::segment_path;
 use std::sync::Arc;
 
 fn served_options(named: &std::path::Path, served: &std::path::Path) -> OpenOptions {
@@ -55,18 +56,15 @@ fn should_serve_routed_files_from_injected_root_when_opening_local_database() {
 
     // Assert
     assert_eq!(value.as_deref(), Some(&b"value"[..]));
-    for file in ["FORMAT", ".midge_leader"] {
+    for file in ["FORMAT", "NAMESPACE", "ROOT", ".midge_leader"] {
         assert!(served.path().join(file).exists(), "{file} must be served");
         assert!(
             !named.path().join(file).exists(),
             "{file} must not be on the named path"
         );
     }
-    let served_wal = std::fs::read_dir(served.path().join("wal"))
-        .expect("served WAL directory")
-        .count();
-    assert!(served_wal > 0, "WAL must be served by the injected root");
-    assert!(!named.path().join("wal").exists());
+    assert!(served.path().join(segment_path(1).0).is_file());
+    assert_eq!(host_entries(named.path()), [] as [std::path::PathBuf; 0]);
 }
 
 #[test]
@@ -76,7 +74,7 @@ fn should_recover_synced_write_when_injected_root_is_in_memory() {
     let root: Arc<dyn Fs> = Arc::new(MockFs::new());
     let options = OpenOptions::local(named.path())
         .background_compaction(false)
-        .filesystem_for_testing(root)
+        .filesystem_for_testing(root.clone())
         .build()
         .expect("open options");
     {
@@ -110,18 +108,9 @@ fn should_recover_synced_write_when_injected_root_is_in_memory() {
         Some(&b"value"[..]),
         "a synced write must survive reopen through the injected root"
     );
-    for routed in [
-        "FORMAT",
-        ".midge_leader",
-        "wal",
-        "manifest.journal",
-        "intent_log.json",
-    ] {
-        assert!(
-            !named.path().join(routed).exists(),
-            "{routed} must stay on the injected root"
-        );
-    }
+    assert!(root.exists(&segment_path(1)).unwrap());
+    assert!(root.exists(&FsPath::new("ROOT")).unwrap());
+    assert_eq!(host_entries(named.path()), [] as [std::path::PathBuf; 0]);
 }
 
 /// Write three flushed generations, then compact them into one level.
@@ -196,8 +185,8 @@ fn should_keep_named_path_empty_when_flushing_through_injected_root() {
         EngineHealth::Healthy,
         "SST residue is read from the root"
     );
-    let served_ssts = std::fs::read_dir(served.path().join("sst"))
-        .expect("served SST directory")
+    let served_ssts = std::fs::read_dir(served.path())
+        .expect("served database directory")
         .filter(|entry| {
             entry
                 .as_ref()
@@ -241,8 +230,7 @@ fn should_report_orphan_residue_when_injected_root_holds_unpublished_sst() {
     let served = tempfile::tempdir().expect("served directory");
     let mut engine = Engine::open(served_options(named.path(), served.path())).expect("open");
     flush_three_generations(&mut engine, WriteOptions::sync());
-    std::fs::write(served.path().join("sst").join("orphan.sst"), b"unpublished")
-        .expect("plant orphan");
+    std::fs::write(served.path().join("orphan.sst"), b"unpublished").expect("plant orphan");
 
     // Act
     let health = engine
@@ -279,20 +267,26 @@ fn flush_restart_read(options: &OpenOptions) -> Vec<Option<Vec<u8>>> {
     values
 }
 
-/// Kinds of data object the store received: `sst` files and `wal`
-/// segments. Catalogs and other control objects are not counted.
-fn stored_data_objects(store: &MockCloudBackend) -> std::collections::BTreeSet<String> {
-    store
-        .get_uploads()
-        .into_iter()
-        .filter_map(|(key, _)| {
-            std::path::Path::new(&key)
+/// WAL objects are digest-addressed while table objects carry the SST
+/// extension. Assert publication in both data prefixes.
+fn assert_data_uploads(keys: impl Iterator<Item = String>) {
+    let mut wal = false;
+    let mut sst = false;
+    for key in keys {
+        let Some((parent, name)) = key.rsplit_once('/') else {
+            continue;
+        };
+        let kind = parent.rsplit('/').next();
+        wal |= kind == Some("wal") && name.contains('-');
+        sst |= kind == Some("sst")
+            && std::path::Path::new(&name)
                 .extension()
-                .and_then(|extension| extension.to_str())
-                .filter(|extension| matches!(*extension, "sst" | "wal"))
-                .map(str::to_string)
-        })
-        .collect()
+                .is_some_and(|ext| ext == "sst");
+    }
+    assert!(
+        wal && sst,
+        "missing data uploads, WAL present {wal}, SST present {sst}"
+    );
 }
 
 #[test]
@@ -313,10 +307,7 @@ fn should_serve_cloud_simulated_database_when_every_store_is_injected() {
 
     // Assert
     assert_eq!(values, expected_compacted());
-    assert_eq!(
-        stored_data_objects(&store),
-        ["sst", "wal"].map(str::to_string).into()
-    );
+    assert_data_uploads(store.get_uploads().into_iter().map(|(key, _)| key));
     assert_eq!(host_entries(named.path()), Vec::<std::path::PathBuf>::new());
 }
 
@@ -424,10 +415,7 @@ fn should_serve_cloud_database_when_every_store_is_injected() {
 
     // Assert
     assert_eq!(values, expected_compacted());
-    assert_eq!(
-        stored_data_objects(&store),
-        ["sst", "wal"].map(str::to_string).into()
-    );
+    assert_data_uploads(store.get_uploads().into_iter().map(|(key, _)| key));
     assert_eq!(host_entries(named.path()), Vec::<std::path::PathBuf>::new());
 }
 
@@ -438,7 +426,7 @@ fn should_serve_cloud_database_when_running_on_simulated_storage() {
     let named = tempfile::tempdir().expect("named directory");
     let device = CrashDevice::new();
     let root: Arc<dyn Fs> = Arc::new(device.fs());
-    let store = SimulatedObjectStore::eager();
+    let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let provider =
         cntryl_midge::CloudProviderConfig::aws_s3_static("bucket", "us-east-1", "access", "secret");
     let options = OpenOptions::cloud(
@@ -457,18 +445,12 @@ fn should_serve_cloud_database_when_running_on_simulated_storage() {
     // Assert: WAL segments and SSTs were published to the store (flushed
     // segments are retired again, so the trace records them).
     assert_eq!(values, expected_compacted());
-    let uploaded: Vec<String> = store
+    let uploaded = store
         .trace()
         .into_iter()
         .filter(|(request, _)| request.operation == Operation::Put)
-        .map(|(request, _)| request.key)
-        .collect();
-    for extension in [".wal", ".sst"] {
-        assert!(
-            uploaded.iter().any(|key| key.ends_with(extension)),
-            "{extension} uploads: {uploaded:?}"
-        );
-    }
+        .map(|(request, _)| request.key);
+    assert_data_uploads(uploaded);
     assert_eq!(host_entries(named.path()), Vec::<std::path::PathBuf>::new());
 }
 
@@ -513,7 +495,10 @@ fn should_back_up_served_root_when_root_is_injected() {
     assert!(manifest
         .objects
         .iter()
-        .any(|object| object.path.starts_with("sst/")));
+        .any(|object| std::path::Path::new(&object.path)
+            .extension()
+            .is_some_and(|ext| ext == "sst")
+            && !object.path.contains('/')));
     engine
         .shutdown(std::time::Duration::from_secs(5))
         .expect("shutdown");
@@ -559,9 +544,8 @@ fn should_reject_backup_when_root_has_no_host_directory() {
 }
 
 #[test]
-fn should_keep_sst_effects_under_sst_dir_when_compacting_cloud_simulated_database() {
-    // Arrange: the cloud SST view layers over the same root, so flush and
-    // compaction outputs, scratch and repair runs all belong under `sst/`.
+fn should_keep_sst_effects_inside_the_simulated_store_when_compacting() {
+    // Arrange: provider objects and private cache files have separate roots.
     let directory = tempfile::tempdir().expect("cache directory");
     let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "sst-layout")
         .background_compaction(false)
@@ -580,6 +564,8 @@ fn should_keep_sst_effects_under_sst_dir_when_compacting_cloud_simulated_databas
 
     // Assert
     assert_eq!(read_compacted(&reopened), expected_compacted());
+    assert!(directory.path().join("cache/ROOT").is_file());
+    assert!(directory.path().join("cloud_store/sst").is_dir());
     let stray: Vec<_> = host_entries(directory.path())
         .into_iter()
         .filter(|path| {
@@ -735,23 +721,29 @@ fn recover_every_power_loss(
     };
     let engine = Engine::open(options(&device)).expect("open");
     let default = engine.get_column_family("default").expect("default family");
-    for (key, value, write) in [
-        (&b"synced"[..], &b"value"[..], WriteOptions::sync()),
-        (&b"buffered"[..], tail, WriteOptions::buffered()),
-    ] {
+    let write = |key: &[u8], value: &[u8], options| {
         let mut tx = engine
             .begin_tx(default.id(), TransactionMode::ReadWrite)
             .expect("begin");
         tx.put(key.to_vec(), value.to_vec(), None).expect("put");
-        tx.commit(write).expect("commit");
-    }
+        tx.commit(options).expect("commit");
+    };
+    write(b"synced", b"value", WriteOptions::sync());
+    let selected = device.files();
+    write(b"buffered", tail, WriteOptions::buffered());
     device.process_crash();
     drop(engine);
+    let live = device.files();
+    let wal = segment_path(1).0;
+    assert_eq!(live["ROOT"], selected["ROOT"]);
+    assert!(live[&wal].len() > selected[&wal].len());
     // A restarted process's clock runs past the dead one's lease.
     clock.advance(LEASE_TTL * 2);
     let decisions = device.decisions();
     let outcomes: usize = decisions.iter().map(|decision| decision.options).product();
     assert!((2..=256).contains(&outcomes), "{decisions:?}");
+    let mut saw_complete = false;
+    let mut saw_loss = false;
     let results = (0..outcomes)
         .map(|mut index| {
             let choices: Vec<usize> = decisions
@@ -769,6 +761,9 @@ fn recover_every_power_loss(
                     .position(|known| known == decision)
                     .expect("decision is enumerated")]
             });
+            let image = fork.files();
+            saw_complete |= image[&wal] == live[&wal];
+            saw_loss |= image[&wal] != live[&wal];
             let mut reopened =
                 Engine::open(options(&fork)).map_err(|error| format!("{choices:?}: {error}"))?;
             let tx = reopened
@@ -783,6 +778,10 @@ fn recover_every_power_loss(
             Ok(values)
         })
         .collect();
+    assert!(
+        saw_complete && saw_loss,
+        "exercise intact and torn buffered bytes"
+    );
     assert_eq!(host_entries(named.path()), Vec::<std::path::PathBuf>::new());
     results
 }
@@ -795,22 +794,16 @@ fn should_keep_synced_commit_when_power_loss_tears_buffered_tail() {
     // Act
     let results = recover_every_power_loss(&tail);
 
-    // Assert: every state opens with the synced commit, and the tail is lost
-    // in some and intact in others, never invented.
-    let tails: std::collections::BTreeSet<Option<Vec<u8>>> = results
-        .into_iter()
-        .map(|result| {
-            let (synced, buffered) = result.expect("open after power loss");
-            assert_eq!(synced.as_deref(), Some(&b"value"[..]));
-            buffered
-        })
-        .collect();
-    assert_eq!(tails, std::collections::BTreeSet::from([None, Some(tail)]));
+    // Assert: even intact bytes beyond the selected prefix stay invisible.
+    for result in results {
+        let (synced, buffered) = result.expect("open after power loss");
+        assert_eq!(synced.as_deref(), Some(&b"value"[..]));
+        assert_eq!(buffered, None);
+    }
 }
 
-/// Registered RED case `torn-unsynced-tail`: a power loss leaves a buffered
-/// WAL record that spans pages at full length with one page missing, and a
-/// strict open refuses the never-synced tail as corruption.
+/// A buffered WAL record can span pages and retain its full physical length
+/// even though a page is missing. Only the selected prefix is replayable.
 #[test]
 fn should_open_strictly_when_power_loss_tears_unsynced_multi_page_tail() {
     // Arrange: a buffered record spanning two pages.
@@ -831,6 +824,79 @@ fn should_open_strictly_when_power_loss_tears_unsynced_multi_page_tail() {
     for result in results {
         let (synced, buffered) = result.expect("opened");
         assert_eq!(synced.as_deref(), Some(&b"value"[..]));
-        assert!(buffered.is_none() || buffered == Some(tail.clone()));
+        assert_eq!(buffered, None);
     }
+}
+
+/// Safety work must follow the size of a flush, not the size of the database.
+#[test]
+fn should_not_read_unrelated_tables_when_publishing_a_local_flush() {
+    use cntryl_midge::__internal::simulation::{Fault, FaultEffect, FaultError, FaultOp};
+    // Arrange: tables of the same family and of another one, whose next read fails.
+    let named = tempfile::tempdir().expect("named directory");
+    let device = CrashDevice::new();
+    let options = OpenOptions::local(named.path())
+        .background_compaction(false)
+        .filesystem_for_testing(Arc::new(device.fs()))
+        .build()
+        .expect("open options");
+    let mut engine = Engine::open(options).expect("open");
+    let default = engine.get_column_family("default").expect("default family");
+    let other = engine.create_column_family("other").expect("second family");
+    let put = |family: u32, key: &[u8]| {
+        let mut tx = engine
+            .begin_tx(family, TransactionMode::ReadWrite)
+            .expect("begin");
+        tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
+        tx.commit(WriteOptions::sync()).expect("commit");
+    };
+    for (family, key) in [(&default, b"a"), (&default, b"b"), (&other, b"c")] {
+        put(family.id(), key);
+        engine.flush_cf(family).expect("seed flush");
+    }
+    let faults: Vec<_> = device
+        .files()
+        .into_keys()
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|e| e == "sst")
+        })
+        .map(|path| {
+            device.inject(Fault {
+                op: FaultOp::Read,
+                path,
+                nth: 1,
+                effect: FaultEffect::Before,
+                error: FaultError::Io,
+            })
+        })
+        .collect();
+    put(default.id(), b"d");
+
+    // Act
+    let flushed = engine.flush_cf(&default);
+    let read = faults.iter().filter(|fault| device.fired(**fault)).count();
+    device.disarm_faults();
+
+    // Assert
+    assert_eq!(faults.len(), 3, "control: every seeded table is watched");
+    assert_eq!(read, 0, "the flush read tables it did not write");
+    flushed.expect("flush");
+    for (family, key) in [
+        (&default, b"a"),
+        (&default, b"b"),
+        (&other, b"c"),
+        (&default, b"d"),
+    ] {
+        let value = engine
+            .begin_tx(family.id(), TransactionMode::ReadOnly)
+            .expect("read")
+            .get(key)
+            .expect("get");
+        assert_eq!(value.as_deref(), Some(&b"value"[..]));
+    }
+    engine
+        .shutdown(std::time::Duration::from_secs(5))
+        .expect("shutdown");
 }

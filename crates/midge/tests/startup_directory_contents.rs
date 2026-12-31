@@ -1,11 +1,97 @@
 //! What an open does to directory contents it did not write.
 
-use cntryl_midge::{Engine, EngineHealth, OpenOptions, TransactionMode, WriteOptions};
+use cntryl_midge::{Engine, EngineHealth, MidgeError, OpenOptions, TransactionMode, WriteOptions};
 use std::time::Duration;
 use tempfile::TempDir;
 
 fn open(path: &std::path::Path) -> cntryl_midge::MidgeResult<Engine> {
     Engine::open(OpenOptions::local(path).build()?)
+}
+
+#[test]
+fn should_recover_strict_writes_from_the_exclusive_format_12_root() -> cntryl_midge::MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let mut engine = open(path)?;
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    tx.put(b"k".to_vec(), b"value".to_vec(), None)?;
+    tx.commit(WriteOptions::sync())?;
+    engine.shutdown(Duration::from_secs(5))?;
+
+    // Act
+    let mut reopened = open(path)?;
+    let reader = reopened.begin_tx(0, TransactionMode::ReadOnly)?;
+    let value = reader.get(b"k")?;
+    drop(reader);
+    reopened.shutdown(Duration::from_secs(5))?;
+
+    // Assert
+    assert_eq!(value.as_deref(), Some(b"value".as_slice()));
+    assert_eq!(
+        std::fs::read(path.join("FORMAT"))?,
+        b"midge-format-version=12\n"
+    );
+    assert!(path.join("NAMESPACE").is_file());
+    assert!(path.join("ROOT").is_file());
+    assert!(!path.join("metadata/HEAD").try_exists()?);
+    assert!(!path.join("manifest.snapshot.json").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn should_report_unaccounted_format_12_tables_without_removing_them(
+) -> cntryl_midge::MidgeResult<()> {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let mut engine = open(dir.path())?;
+    let file = dir.path().join("unaccounted.sst");
+    std::fs::write(&file, b"uncertain")?;
+
+    // Act
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    let layout = engine.metrics().get_storage_layout()?;
+    let report = engine
+        .storage_verifier()
+        .verify_storage(Duration::from_secs(5))?;
+    engine.shutdown(Duration::from_secs(5))?;
+
+    // Assert
+    assert_eq!(metrics.health, EngineHealth::Degraded);
+    assert_eq!(layout.health, EngineHealth::Degraded);
+    assert_eq!(layout.obsolete_files, ["unaccounted.sst"]);
+    assert_eq!(metrics.obsolete_file_backlog, 1);
+    assert_eq!(report.health, EngineHealth::Degraded);
+    assert_eq!(std::fs::read(file)?, b"uncertain");
+    Ok(())
+}
+
+#[test]
+fn should_preserve_every_file_when_refusing_an_unsupported_format() {
+    for version in [9, 10, 11, 13] {
+        // Arrange
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let marker = format!("midge-format-version={version}\n").into_bytes();
+        std::fs::write(path.join("FORMAT"), &marker).unwrap();
+        std::fs::write(path.join("saved.sst"), b"prior data").unwrap();
+
+        // Act
+        let opened = open(path);
+
+        // Assert
+        assert!(matches!(
+            opened,
+            Err(cntryl_midge::MidgeError::CompatibilityError(_))
+        ));
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 2);
+        assert_eq!(std::fs::read(path.join("FORMAT")).unwrap(), marker);
+        assert_eq!(
+            std::fs::read(path.join("saved.sst")).unwrap(),
+            b"prior data"
+        );
+    }
 }
 
 #[test]
@@ -19,14 +105,15 @@ fn should_keep_unrelated_files_when_opening_a_directory_that_holds_no_database()
     std::fs::write(nested.join("keys.txt"), b"not a database file").expect("nested file");
 
     // Act
-    let mut engine = open(directory.path()).expect("open");
-    engine.shutdown(Duration::from_secs(5)).expect("shutdown");
+    let result = open(directory.path());
 
     // Assert
+    assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    assert_eq!(std::fs::read(file).unwrap(), b"not a database file");
     assert_eq!(
-        (file.exists(), nested.join("keys.txt").exists()),
-        (true, true),
-        "(thesis.tmp, cloud_recovery/keys.txt) still exist"
+        std::fs::read(nested.join("keys.txt")).unwrap(),
+        b"not a database file"
     );
 }
 
@@ -40,11 +127,12 @@ fn should_keep_the_scratch_directory_name_when_opening_a_directory_that_holds_no
     std::fs::write(&file, b"not a database file").expect("user file");
 
     // Act
-    let mut engine = open(directory.path()).expect("open");
-    engine.shutdown(Duration::from_secs(5)).expect("shutdown");
+    let result = open(directory.path());
 
     // Assert
-    assert!(file.exists());
+    assert!(matches!(result, Err(MidgeError::CompatibilityError(_))));
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(file).unwrap(), b"not a database file");
 }
 
 #[test]
@@ -54,6 +142,15 @@ fn should_delete_only_its_own_temporary_files_when_reopening_a_database() {
     let mut engine = open(directory.path()).expect("first open");
     engine.shutdown(Duration::from_secs(5)).expect("shutdown");
     let residue = [
+        "txn/0000000000000001-00000000.run",
+        "txn/0000000000000001-00000000.ranges.tmp",
+        "txn/ordered-scratch/4711/0000000000000001.run",
+    ];
+    let foreign = [
+        "sst/.flush-staging/1-1.sst",
+        "sst/.compaction-repair/abandoned.sst",
+        "sst/unclaimed.sst",
+        "salvage-retained/old.sst",
         "FORMAT.tmp",
         "manifest.snapshot.json.tmp",
         "manifest.journal.repair.tmp",
@@ -63,11 +160,6 @@ fn should_delete_only_its_own_temporary_files_when_reopening_a_database() {
         ".midge_leader.4711.0.tmp",
         ".midge_leader.4711.0f8fad5bd9cb469fa16570867728950e.tmp",
         "cloud_recovery/wal/000001.wal",
-        "txn/0000000000000001-00000000.run",
-        "txn/0000000000000001-00000000.ranges.tmp",
-        "txn/ordered-scratch/4711/0000000000000001.run",
-    ];
-    let foreign = [
         "thesis.tmp",
         "manifest.journal.corrupt.1766500000000",
         "cloud_recovery/keys.txt",
@@ -98,6 +190,12 @@ fn should_delete_only_its_own_temporary_files_when_reopening_a_database() {
     };
     assert_eq!(remaining(&residue), Vec::<&str>::new());
     assert_eq!(remaining(&foreign), foreign);
+    for name in foreign {
+        assert_eq!(
+            std::fs::read(directory.path().join(name)).unwrap(),
+            b"left behind"
+        );
+    }
 }
 
 #[test]
@@ -111,9 +209,7 @@ fn should_ignore_stale_sst_temp_files_on_reopen() {
         .shutdown(Duration::from_secs(2))
         .expect("shutdown before reopen");
 
-    std::fs::create_dir_all(db_path.join("sst")).expect("create sst dir");
-    std::fs::write(db_path.join("sst").join("orphan.sst.tmp"), b"temp-bytes")
-        .expect("write stale temp sst");
+    std::fs::write(db_path.join("orphan.sst.tmp"), b"temp-bytes").expect("write stale temp sst");
 
     // Act
     let reopened = open(db_path).expect("reopen engine");
@@ -139,14 +235,14 @@ fn should_ignore_stale_sst_temp_files_on_reopen() {
         "temp SST residue must not be reported as authoritative storage residue"
     );
     assert_eq!(report.health, EngineHealth::Healthy);
-    assert!(
-        !db_path.join("sst").join("orphan.sst.tmp").exists(),
-        "startup cleanup should remove stale temp SST residue"
+    assert_eq!(
+        std::fs::read(db_path.join("orphan.sst.tmp")).unwrap(),
+        b"temp-bytes"
     );
 }
 
 #[test]
-fn should_delete_orphan_sst_residue_during_startup_cleanup() {
+fn should_preserve_unaccounted_ssts_when_reopening_after_an_unlogged_flush() {
     // Arrange
     let temp_dir = TempDir::new().expect("temp dir");
     let db_path = temp_dir.path();
@@ -170,8 +266,7 @@ fn should_delete_orphan_sst_residue_during_startup_cleanup() {
             .expect("shutdown before reopen");
     }
 
-    std::fs::write(db_path.join("sst").join("orphan.sst"), b"orphan-bytes")
-        .expect("write orphan sst");
+    std::fs::write(db_path.join("orphan.sst"), b"orphan-bytes").expect("write orphan sst");
 
     // Act
     let reopened = open(db_path).expect("reopen engine");
@@ -182,12 +277,17 @@ fn should_delete_orphan_sst_residue_during_startup_cleanup() {
     let report = cntryl_midge::StorageVerifier::verify_path(db_path).expect("offline verify path");
 
     // Assert
-    assert_eq!(metrics.health, EngineHealth::Healthy);
-    assert_eq!(metrics.obsolete_file_backlog, 0);
-    assert_eq!(report.health, EngineHealth::Healthy);
-    assert!(
-        !db_path.join("sst").join("orphan.sst").exists(),
-        "startup cleanup should delete orphan final SST residue when possible"
+    assert_eq!(metrics.health, EngineHealth::Degraded);
+    assert_eq!(metrics.obsolete_file_backlog, 1);
+    assert_eq!(report.health, EngineHealth::Degraded);
+    assert_eq!(
+        std::fs::read(db_path.join("orphan.sst")).unwrap(),
+        b"orphan-bytes"
+    );
+    let tx = reopened.begin_tx(0, TransactionMode::ReadOnly).unwrap();
+    assert_eq!(
+        tx.get(b"delta").unwrap().as_deref(),
+        Some(b"value-delta".as_slice())
     );
 }
 
@@ -258,16 +358,14 @@ fn should_ignore_stale_metadata_temp_files_on_reopen() {
         layout.levels.iter().all(|level| level.file_count == 0),
         "stale metadata temp files must not publish SST state on reopen"
     );
-    assert!(
-        !db_path.join("manifest.json.tmp").exists(),
-        "manifest staging residue should be cleaned up on reopen"
-    );
-    assert!(
-        !db_path.join("manifest.snapshot.json.tmp").exists(),
-        "snapshot staging residue should be cleaned up on reopen"
-    );
-    assert!(
-        !db_path.join("intent_log.json.tmp").exists(),
-        "intent staging residue should be cleaned up on reopen"
+    for name in ["manifest.json.tmp", "manifest.snapshot.json.tmp"] {
+        assert_eq!(
+            std::fs::read(db_path.join(name)).unwrap(),
+            serde_json::to_vec_pretty(&temp_manifest).unwrap()
+        );
+    }
+    assert_eq!(
+        std::fs::read(db_path.join("intent_log.json.tmp")).unwrap(),
+        br#"[{"WalSynced":{"segment_id":7,"seqno":11}}]"#
     );
 }

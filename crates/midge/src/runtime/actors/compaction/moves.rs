@@ -35,7 +35,7 @@ pub(super) fn eligible(plan: &CompactionPlan, files: &[FileMeta]) -> bool {
         return false;
     }
     matches!(
-        cntryl_midge_durability::metadata::manifest::validate_sst_move(
+        cntryl_midge_durability::metadata::manifest::validate_move_geometry(
             files,
             &captured,
             plan.target_level

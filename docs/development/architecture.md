@@ -13,7 +13,7 @@ Midge is an embedded LSM engine with four storage-critical subsystems:
 - WAL: accepts committed writes before they are flushed
 - Memtable: holds the newest ordered state in memory
 - SST files: immutable durable files used for reads and compaction
-- Manifest and intent log: publish durable file-set changes and recover interrupted flush or compaction work
+- Root, manifest and intents: publish durable file-set changes and recover interrupted flush or compaction work
 
 The core trust model is:
 
@@ -56,17 +56,19 @@ The registry protects that floor until the reader registers its pin.
 
 For local storage, Midge persists a database directory containing:
 
-- `wal/`: active WAL plus rotated segments used for replay
-- `sst/`: immutable SST files produced by flush and compaction
-- manifest files and journal: authoritative published SST set and durable sequence tracking
-- intent log: interrupted publication state for flush and compaction replay
-- `.midge_leader`: persistent epoch/holder/timestamp record for the filesystem lease, acquired with CAS-via-rename
+- `ROOT`: the current selection, replaced atomically
+- `MANIFEST-*`, `INTENTS-*`, `HISTORY-*`: immutable metadata that the root names
+- `WAL-*`: the active WAL segment and sealed segments that replay needs
+- `*.sst`: immutable SST V12 files from flush and compaction
+- `.midge_leader`: epoch, holder and timestamps of the filesystem lease
 
-The exact filenames can change over time, but the recovery contract is stable:
+The [format document](format-compatibility.md#current-database-format) defines
+each file and its cloud counterpart. The recovery contract is:
 
-- WAL durability protects writes that are not yet published into SST state.
+- The root names the exact state. Anything it does not name is not part of the
+  database.
 - Manifest state identifies which SST files are authoritative for reads.
-- The intent log bridges the gap between “output files exist” and “manifest state is authoritative.”
+- An intent names a prepared flush or compaction, so recovery can complete it.
 
 ## WAL
 
@@ -77,33 +79,30 @@ The WAL is the first durable landing zone for writes in local durable modes.
 - preserve operation order with sequence numbers
 - detect torn or corrupted frames during replay
 - provide a durable prefix that recovery can trust
-- support salvage of a valid tail-truncated prefix when policy allows
+- link each segment to the exact bytes of the segment before it
 
 ### Replay rules
 
-- WAL files are replayed in segment order, then the active file.
-- Partial tail records are never applied.
-- Strict recovery fails closed on corruption at byte 0 or invalid corrupted frames.
-- Salvage mode keeps the valid prefix and reports degraded recovery.
+- The root names the sealed segments, their order, and the durable length of the
+  active segment. Bytes after that length are not part of the database.
+- Transactions are applied completely or not at all.
+- Damage inside the selected bytes fails the open.
 
 ### Dependency boundary
 
-- WAL replay depends on the read-only `io::ReadFs` and the `io::File` abstractions, not `storage`; a replay view cannot mutate what it reads.
-- Byte-level WAL segment interpretation, including cloud WAL object-key formatting and transaction-batch expansion, lives in `crates/durability/src/wal/cloud_segment.rs`.
-- `runtime::hybrid_persistence` owns cloud WAL/SST interpretation, manifest coverage decisions, and guarded-prune orchestration.
-- `HybridStorage` exposes only bounded keyed object I/O, byte-identity readback, provider identities, immutable publication, and conditional deletion. It does not import WAL, SST, or manifest formats.
-- `runtime::hybrid_persistence::CloudPersistence` orchestrates cloud WAL/SST proof, manifest coverage, and guarded pruning. WAL byte interpretation also lives in `wal/cloud_segment.rs`, and startup recovery verifies cloud authority. `CloudPersistence` wraps an `Arc<HybridStorage>` and derefs to it so raw object I/O remains available. Its tests live next to it in `runtime/hybrid_persistence/tests/`; `crates/storage/src/` holds format-neutral tests.
-- A guarded prune is authorized in the runtime, then rechecks format-neutral object identities in the storage worker immediately before the provider conditional delete.
-- `wal::planner` decides WAL recovery without I/O: where a cache's ledger stands against the cloud catalog, which segments replay in which order, what salvage sets aside, and how the ledger continues.
-- `runtime::cloud_startup` owns startup-time cloud authority: it probes the segments the planner names, cuts the open segment, assembles the replay sources and commits the plan (the catalog first, then the ledger). It also decides which manifest SSTs survive startup and conditionally deletes non-authoritative compaction outputs. `engine::startup` only wires these into engine startup.
-- One exact-coverage rule (`hybrid_persistence::ExactCoverageState`) decides whether a WAL record is already held by manifest SSTs, for cloud and local pruning, local recovery and cloud startup replay. It compares raw SST versions without a TTL clock.
+- `cntryl_midge_durability::selection` owns the root, catalog, WAL history and
+  recovery. `selection::local` implements them on a filesystem, and
+  `selection::remote` on object storage with a conditional control object.
+- WAL replay depends on the read-only `io::ReadFs` and `io::File` abstractions.
+  A replay view cannot change what it reads.
+- `crates/storage` provides object I/O, exact object versions, conditional writes
+  and local space budgets. It does not know the WAL, SST or manifest formats.
+- The engine runtime prepares tables and schedules work. It changes the database
+  only through a selection writer.
 
-For cloud WAL, the storage worker emits `CloudAck` only after an immutable
-upload and exact byte readback. The runtime then validates and publishes the
-lease-fenced WAL catalog before advancing cloud durability waiters. An uploaded
-object without that catalog publication remains an orphan, not an acknowledged
-commit. SST publication likewise requires output identity proofs before the
-manifest switches from old inputs to the complete replacement set.
+For cloud storage, an upload worker writes each sealed segment and verifies it.
+The selection writer then publishes a root that names it, and only that advances
+the durability waiters. Flush and compaction outputs follow the same rule.
 
 The provider configuration exposes explicit S3 credentials, environment credentials,
 shared profiles, and an AWS-only default chain. Azure supports shared key, SAS, and
@@ -148,11 +147,9 @@ Reads combine:
 3. manifest-visible SST files
 
 Sequence order, tombstones, and range tombstones determine the visible value.
-In hybrid mode, normal SST readers fetch authoritative remote object ranges;
-startup-verified salvage files and internal, non-authoritative repair scratch
-use local reads. The runtime shares
-reader metadata through its cache and quarantines any complete-bound L1+
-overlap from indexed selection until repair publishes a replacement.
+With cloud storage, SST readers fetch ranges of the exact selected object version
+and can keep blocks in a local cache. The runtime quarantines any complete-bound
+L1+ overlap from indexed selection until repair publishes a replacement.
 
 ## Flush Publication
 
@@ -161,7 +158,7 @@ Flush is a two-step operation:
 1. write a new SST file from an immutable memtable
 2. publish that SST into manifest state
 
-If Midge crashes between those steps, recovery uses the intent log to decide whether the new SST should be published or discarded. The old authoritative state remains valid until manifest publication completes.
+If Midge crashes between those steps, recovery reads the intents that the root names. It completes a prepared flush whose output it can verify. The old state remains valid until the root changes.
 
 That is why a failed flush must not expose an orphan SST as committed durable state.
 
@@ -180,7 +177,7 @@ Compaction also separates output creation from publication:
 3. publish the replacement file set to the manifest
 4. delete obsolete input SSTs only after the replacement state is durable
 
-If a crash happens after output creation but before manifest publication, the input SSTs stay authoritative. If the crash happens after manifest publication, recovery finalizes cleanup idempotently.
+If a crash happens before a root names the outputs, the inputs stay authoritative and the outputs are unreferenced files. If a root already names the prepared outputs in an intent, recovery verifies them and completes the edit. A single root change then adds the outputs, removes the inputs and completes the intent.
 
 Compaction workers are transient executors. They must receive plans that are already safe to publish: the event loop/`RuntimeState` scheduling boundary assigns compaction output identity and the current snapshot horizon before a worker starts. Raw plans returned by the strategy layer use `output_seq == 0` as an unpublishable placeholder and must not reach actor execution directly.
 
@@ -203,20 +200,9 @@ repair.
 
 ## Recovery Sequence
 
-Cloud startup prepares the simulator or provider stores, reconciles format
-and fences the DDL and WAL authorities. A shared handoff then bootstraps
-metadata, plans WAL recovery and configures replay. The WAL writer and
-transaction memory pool use the same transaction limit. Upload obligations
-carry segment IDs and maximum sequences. The catalog proves remote identity
-and the validated local header supplies the original writer epoch for upload.
-
-At open, Midge reconstructs trusted state in this order:
-
-1. acquire the lease for single-writer access
-2. load manifest state and last durable publish sequence
-3. replay the WAL durable prefix into memtables
-4. replay intent-log publication state for interrupted flushes or compactions
-5. resume normal operation with updated recovery metrics
+At open, Midge reads the root, checks every object that it names, replays the
+selected WAL, takes the writer lease and completes prepared edits. It then
+reserves new IDs and accepts writes.
 
 See [recovery-internals.md](recovery-internals.md) for the failure-mode details.
 
@@ -226,20 +212,20 @@ Use this reading order if you are auditing correctness:
 
 1. `crates/midge/src/engine/mod.rs`
    Engine open, public durability surface, verification APIs
-2. `crates/durability/src/wal/recovery.rs`
-   WAL replay ordering, corruption handling, salvage boundaries over `io::Fs`
-3. `crates/midge/src/runtime/actors/wal.rs`
-   commit-time WAL append and durability frontier handling
-4. `crates/durability/src/wal/cloud_segment.rs`
-   cloud WAL segment key formatting, frame validation, and data-coverage extraction
-5. `crates/midge/src/runtime/actors/flush.rs`
-   memtable freeze, SST creation, flush publication staging
-6. `crates/midge/src/runtime/event_loop/mod.rs`
-   flush publication, compaction launch identity, and runtime orchestration
-7. `crates/midge/src/runtime/actors/compaction.rs`
-   transient compaction execution and completion handoff
-8. `crates/durability/src/metadata/manifest.rs` and `crates/durability/src/metadata/intent_persistence.rs`
-   authoritative file-set publication and interrupted publication replay
+2. `crates/durability/src/selection.rs`
+   The root and its references
+3. `crates/durability/src/selection/local/open.rs` and `local/journal.rs`
+   Local recovery, WAL append and root replacement
+4. `crates/durability/src/selection/remote.rs` and `remote/cache.rs`
+   Cloud control object, writer fencing and private cache recovery
+5. `crates/durability/src/selection/catalog.rs`
+   Families, flush frontiers, tables and intents
+6. `crates/midge/src/runtime/actors/wal.rs`
+   Commit-time WAL append and durability frontiers
+7. `crates/midge/src/runtime/actors/flush.rs` and `actors/compaction.rs`
+   Table output and publication hand-off
+8. `crates/midge/src/runtime/event_loop/mod.rs`
+   Scheduling and runtime orchestration
 
 ## Audit Checklist
 

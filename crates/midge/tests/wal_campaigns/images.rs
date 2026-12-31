@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Write `image` below `directory`: its files under `files/`, the rest as
 /// JSON. An earlier image there is replaced.
-fn save_image(directory: &Path, image: &Image) {
+pub(crate) fn save_image(directory: &Path, image: &Image) {
     if directory.exists() {
         std::fs::remove_dir_all(directory).expect("replace earlier image");
     }

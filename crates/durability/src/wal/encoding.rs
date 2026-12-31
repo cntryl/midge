@@ -80,6 +80,21 @@ pub struct TxnBatchRecord {
     pub range_end: Option<Bytes>,
 }
 
+impl TxnBatchRecord {
+    pub(crate) fn into_record(self, txn_id: Option<u64>) -> WalRecord {
+        WalRecord {
+            cf_id: self.cf_id,
+            op: self.op,
+            key: self.key,
+            value: self.value,
+            seq: self.seq,
+            expiration: self.expiration,
+            range_end: self.range_end,
+            txn_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TxnBatchEncodeRecord<'a> {
     pub cf_id: u32,
@@ -92,26 +107,9 @@ pub struct TxnBatchEncodeRecord<'a> {
     pub txn_id: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedTxnBatch {
-    pub txn_id: u64,
-    pub begin_seq: u64,
-    pub commit_seq: u64,
-    pub records: Vec<TxnBatchRecord>,
-}
-
-struct TxnBatchHeader {
-    txn_id: u64,
-    begin_seq: u64,
-    commit_seq: u64,
-    op_count: usize,
-}
-
 const TXN_BATCH_MIN_PREFIX_LEN: usize = 3 + (8 * 3) + 4;
 // op + cf_id + seq + expiration flag + value flag + range-end flag
 const TXN_BATCH_RECORD_ENCODE_FIXED_LEN: usize = 1 + 4 + 8 + 1 + 1 + 1;
-// Every record also carries the mandatory key-length prefix, even for an empty key.
-const TXN_BATCH_RECORD_MIN_LEN: usize = TXN_BATCH_RECORD_ENCODE_FIXED_LEN + 4;
 
 /// What the record around a transaction batch adds to the batch payload: the
 /// prefix, then OP, `CF_ID`, SEQ, the `txn` KEY, VALUE, `TXN_ID` and COMPRESSION.
@@ -119,13 +117,6 @@ const TXN_BATCH_OUTER_LEN: usize = PREFIX_LEN + TLV_HEADER_LEN * 7 + 1 + 4 + 8 +
 
 fn corruption(msg: impl Into<String>) -> MidgeError {
     MidgeError::Corruption(msg.into())
-}
-
-/// Whether `data` starts like a payload a v2 segment frame holds: a record
-/// or the footer.
-pub(super) fn has_segment_frame_prefix(data: &[u8]) -> bool {
-    (data.len() >= PREFIX_LEN && data[..2] == MAGIC && data[2] == VERSION)
-        || crate::wal::format::segment::is_footer_payload(data)
 }
 
 fn payload_capacity(record: &WalRecord) -> MidgeResult<usize> {
@@ -489,28 +480,6 @@ pub fn decode(mut bytes: impl Buf) -> MidgeResult<WalRecord> {
 }
 
 impl WalRecordView<'_> {
-    pub(super) fn into_owned_from(self, source: &Bytes) -> MidgeResult<WalRecord> {
-        let mut record = WalRecord {
-            cf_id: self.cf_id,
-            op: self.op,
-            key: Bytes::copy_from_slice(self.key),
-            value: None,
-            seq: self.seq,
-            expiration: self.expiration,
-            range_end: self.range_end.map(Bytes::copy_from_slice),
-            txn_id: self.txn_id,
-        };
-        record.value = match (self.op, self.compression, self.value) {
-            (WalOpKind::TxnBatch, None, Some(raw)) => Some(source.slice_ref(raw)),
-            (_, compression, Some(raw)) => Some(cntryl_midge_core::codec::decompress_wal_value(
-                raw,
-                compression,
-            )?),
-            (_, _, None) => None,
-        };
-        Ok(record)
-    }
-
     /// Materialize fields without retaining the encoded frame's backing buffer.
     pub(super) fn into_owned(self) -> MidgeResult<WalRecord> {
         let value = self
@@ -586,40 +555,6 @@ pub(crate) fn txn_batch_payload_records_encoded_len<'a>(
     Ok(len)
 }
 
-fn read_exact_slice<'a>(input: &mut &'a [u8], len: usize, field: &str) -> MidgeResult<&'a [u8]> {
-    if input.len() < len {
-        return Err(corruption(format!(
-            "truncated transaction batch {field}: need {len}, have {}",
-            input.len()
-        )));
-    }
-    let (head, tail) = input.split_at(len);
-    *input = tail;
-    Ok(head)
-}
-
-fn read_u8(input: &mut &[u8], field: &str) -> MidgeResult<u8> {
-    Ok(read_exact_slice(input, 1, field)?[0])
-}
-
-fn read_u32(input: &mut &[u8], field: &str) -> MidgeResult<u32> {
-    let raw = read_exact_slice(input, 4, field)?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn read_u64(input: &mut &[u8], field: &str) -> MidgeResult<u64> {
-    let raw = read_exact_slice(input, 8, field)?;
-    Ok(u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]))
-}
-
-fn read_len_prefixed_bytes(input: &mut &[u8], field: &str) -> MidgeResult<Bytes> {
-    let len = usize::try_from(read_u32(input, field)?).unwrap_or(usize::MAX);
-    let raw = read_exact_slice(input, len, field)?;
-    Ok(Bytes::copy_from_slice(raw))
-}
-
 /// Encode an owned set of WAL records as a nested transaction batch payload.
 ///
 /// # Errors
@@ -641,30 +576,6 @@ pub fn encode_txn_batch_payload(
         commit_seq,
         cf_id,
         txn_batch_views(records),
-    )
-}
-
-/// Encode borrowed WAL record views as a nested transaction batch payload.
-///
-/// # Errors
-///
-/// Returns an error if the batch is empty, sequence metadata is inconsistent,
-/// a record contains nested transaction markers, metadata does not match the
-/// outer transaction, a record belongs to a family other than `cf_id`, or
-/// encoded lengths exceed `u32::MAX`.
-pub fn encode_txn_batch_payload_records(
-    txn_id: u64,
-    begin_seq: u64,
-    commit_seq: u64,
-    cf_id: u32,
-    records: &[TxnBatchEncodeRecord<'_>],
-) -> MidgeResult<Bytes> {
-    encode_txn_batch_payload_iter(
-        txn_id,
-        begin_seq,
-        commit_seq,
-        cf_id,
-        records.iter().copied(),
     )
 }
 
@@ -764,40 +675,6 @@ pub(crate) fn encode_txn_batch_payload_iter<'a>(
     Ok(Bytes::from(buf))
 }
 
-/// Decode and validate a nested transaction batch payload.
-///
-/// # Errors
-///
-/// Returns corruption if the payload magic/version, outer metadata, operation
-/// count, sequence range, per-operation fields, flags, or trailing bytes are
-/// malformed.
-pub fn decode_txn_batch_payload(
-    outer_record: &WalRecord,
-    payload: &[u8],
-) -> MidgeResult<DecodedTxnBatch> {
-    let (header, mut input) = decode_txn_batch_header(outer_record, payload)?;
-    let records = decode_txn_batch_records(&mut input, header.begin_seq, header.op_count)?;
-    if !input.is_empty() {
-        return Err(corruption("transaction batch payload has trailing bytes"));
-    }
-    if let Some(member) = records
-        .iter()
-        .find(|record| record.cf_id != outer_record.cf_id)
-    {
-        return Err(corruption(format!(
-            "transaction batch member at sequence {} belongs to column family {}, not the transaction's {}",
-            member.seq, member.cf_id, outer_record.cf_id
-        )));
-    }
-
-    Ok(DecodedTxnBatch {
-        txn_id: header.txn_id,
-        begin_seq: header.begin_seq,
-        commit_seq: header.commit_seq,
-        records,
-    })
-}
-
 /// Allocation replay charges for decoding a transaction batch payload. The
 /// writer uses the same bound so it never accepts a batch replay rejects.
 #[must_use]
@@ -865,194 +742,6 @@ impl TxnBatchSize {
 
     fn record_len(self) -> usize {
         self.payload_len().saturating_add(TXN_BATCH_OUTER_LEN)
-    }
-}
-
-/// Validate decoded batch allocation before materializing its operation vector.
-pub(crate) fn decode_txn_batch_payload_bounded(
-    outer_record: &WalRecord,
-    payload: &[u8],
-    max_decoded_bytes: usize,
-) -> MidgeResult<DecodedTxnBatch> {
-    let bound = txn_batch_allocation_bound(outer_record, payload)?;
-    if bound > max_decoded_bytes {
-        return Err(MidgeError::ResourceLimit(format!(
-            "transaction batch decoded allocation bound {bound} exceeds {max_decoded_bytes}-byte replay limit"
-        )));
-    }
-    decode_txn_batch_payload(outer_record, payload)
-}
-
-pub(super) fn txn_batch_allocation_bound(
-    outer_record: &WalRecord,
-    payload: &[u8],
-) -> MidgeResult<usize> {
-    let (header, _) = decode_txn_batch_header(outer_record, payload)?;
-    Ok(txn_batch_decoded_bound(payload.len(), header.op_count))
-}
-
-/// Stream one validated member at a time, with the sequence and family
-/// checks shared by validation and the bounded recovery spool.
-pub(super) fn visit_txn_batch(
-    outer_record: &WalRecord,
-    payload: &[u8],
-    admit: impl FnOnce(u64) -> MidgeResult<()>,
-    mut visit: impl FnMut(TxnBatchRecord) -> MidgeResult<()>,
-) -> MidgeResult<()> {
-    let (header, mut input) = decode_txn_batch_header(outer_record, payload)?;
-    admit(header.begin_seq)?;
-    if header.op_count > input.len() / TXN_BATCH_RECORD_MIN_LEN {
-        return Err(corruption(
-            "transaction batch payload op_count exceeds remaining bytes",
-        ));
-    }
-    for index in 0..header.op_count {
-        let member = decode_txn_batch_record(&mut input, header.begin_seq, index)?;
-        if member.cf_id != outer_record.cf_id {
-            return Err(corruption(format!(
-                "transaction batch member at sequence {} belongs to column family {}, not the transaction's {}",
-                member.seq, member.cf_id, outer_record.cf_id
-            )));
-        }
-        visit(member)?;
-    }
-    if !input.is_empty() {
-        return Err(corruption("transaction batch payload has trailing bytes"));
-    }
-    Ok(())
-}
-
-fn decode_txn_batch_header<'a>(
-    outer_record: &WalRecord,
-    payload: &'a [u8],
-) -> MidgeResult<(TxnBatchHeader, &'a [u8])> {
-    if payload.len() < TXN_BATCH_MIN_PREFIX_LEN {
-        return Err(corruption("truncated transaction batch payload prefix"));
-    }
-    if payload[0..2] != TXN_BATCH_MAGIC {
-        return Err(corruption("invalid transaction batch payload magic"));
-    }
-    if payload[2] != TXN_BATCH_VERSION {
-        return Err(corruption("unsupported transaction batch payload version"));
-    }
-
-    let mut input = &payload[3..];
-    let txn_id = read_u64(&mut input, "txn_id")?;
-    let begin_seq = read_u64(&mut input, "begin_seq")?;
-    let commit_seq = read_u64(&mut input, "commit_seq")?;
-    let op_count = usize::try_from(read_u32(&mut input, "op_count")?).unwrap_or(usize::MAX);
-
-    let header = TxnBatchHeader {
-        txn_id,
-        begin_seq,
-        commit_seq,
-        op_count,
-    };
-    validate_txn_batch_header(outer_record, &header)?;
-    Ok((header, input))
-}
-
-fn validate_txn_batch_header(outer_record: &WalRecord, header: &TxnBatchHeader) -> MidgeResult<()> {
-    if header.op_count == 0 {
-        return Err(corruption("transaction batch payload has empty op_count"));
-    }
-    if outer_record.txn_id != Some(header.txn_id) {
-        return Err(corruption(format!(
-            "transaction batch outer txn_id {:?} does not match payload txn_id {}",
-            outer_record.txn_id, header.txn_id
-        )));
-    }
-    if outer_record.seq != header.commit_seq {
-        return Err(corruption(format!(
-            "transaction batch outer seq {} does not match payload commit_seq {}",
-            outer_record.seq, header.commit_seq
-        )));
-    }
-    if header.commit_seq <= header.begin_seq {
-        return Err(corruption(
-            "transaction batch payload commit_seq must be greater than begin_seq",
-        ));
-    }
-    let expected_count =
-        usize::try_from(header.commit_seq - header.begin_seq - 1).unwrap_or(usize::MAX);
-    if header.op_count != expected_count {
-        return Err(corruption(format!(
-            "transaction batch payload op_count {} does not match sequence span {expected_count}",
-            header.op_count
-        )));
-    }
-    Ok(())
-}
-
-fn decode_txn_batch_records(
-    input: &mut &[u8],
-    begin_seq: u64,
-    op_count: usize,
-) -> MidgeResult<Vec<TxnBatchRecord>> {
-    if op_count > input.len() / TXN_BATCH_RECORD_MIN_LEN {
-        return Err(corruption(
-            "transaction batch payload op_count exceeds remaining bytes",
-        ));
-    }
-    let mut records = Vec::with_capacity(op_count);
-    for index in 0..op_count {
-        records.push(decode_txn_batch_record(input, begin_seq, index)?);
-    }
-    Ok(records)
-}
-
-fn decode_txn_batch_record(
-    input: &mut &[u8],
-    begin_seq: u64,
-    index: usize,
-) -> MidgeResult<TxnBatchRecord> {
-    let op = WalOpKind::from_wire_format(read_u8(input, "op")?)?;
-    if op.is_transaction_marker() {
-        return Err(corruption(
-            "transaction batch payload cannot contain nested transaction markers",
-        ));
-    }
-    let cf_id = read_u32(input, "cf_id")?;
-    let seq = read_u64(input, "seq")?;
-    let expected_seq = begin_seq + 1 + u64::try_from(index).unwrap_or(u64::MAX);
-    if seq != expected_seq {
-        return Err(corruption(format!(
-            "transaction batch payload sequence {seq} at op index {index} does not match expected {expected_seq}"
-        )));
-    }
-    let expiration = read_optional_u64(input, "expiration")?;
-    let key = read_len_prefixed_bytes(input, "key")?;
-    let value = read_optional_bytes(input, "value")?;
-    let range_end = read_optional_bytes(input, "range_end")?;
-    reject_op_specific_corruption(op, value.is_some(), range_end.is_some())?;
-    Ok(TxnBatchRecord {
-        cf_id,
-        op,
-        key,
-        value,
-        seq,
-        expiration,
-        range_end,
-    })
-}
-
-fn read_optional_u64(input: &mut &[u8], field: &str) -> MidgeResult<Option<u64>> {
-    match read_u8(input, &format!("{field} flag"))? {
-        0 => Ok(None),
-        1 => Ok(Some(read_u64(input, field)?)),
-        flag => Err(corruption(format!(
-            "invalid transaction batch {field} flag {flag}"
-        ))),
-    }
-}
-
-fn read_optional_bytes(input: &mut &[u8], field: &str) -> MidgeResult<Option<Bytes>> {
-    match read_u8(input, &format!("{field} flag"))? {
-        0 => Ok(None),
-        1 => Ok(Some(read_len_prefixed_bytes(input, field)?)),
-        flag => Err(corruption(format!(
-            "invalid transaction batch {field} flag {flag}"
-        ))),
     }
 }
 
@@ -1266,62 +955,6 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_txn_batch_nested_put_missing_value_when_decoding() {
-        // Arrange
-        let mut put = WalRecord::new_cf(7, WalOpKind::Put, Bytes::from_static(b"k"), None, 11);
-        put.txn_id = Some(42);
-        let payload = encode_txn_batch_payload(42, 10, 12, 7, &[put]).unwrap();
-        let mut outer = WalRecord::new_cf(
-            7,
-            WalOpKind::TxnBatch,
-            Bytes::from_static(b"txn"),
-            Some(payload.clone()),
-            12,
-        );
-        outer.txn_id = Some(42);
-
-        // Act
-        let error = decode_txn_batch_payload(&outer, &payload).unwrap_err();
-
-        // Assert
-        assert!(
-            matches!(error, MidgeError::Corruption(ref msg) if msg.contains("VALUE")),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn should_reject_txn_batch_nested_delete_carrying_value_when_decoding() {
-        // Arrange
-        let mut delete = WalRecord::new_cf(
-            7,
-            WalOpKind::Delete,
-            Bytes::from_static(b"k"),
-            Some(Bytes::from_static(b"unexpected")),
-            11,
-        );
-        delete.txn_id = Some(42);
-        let payload = encode_txn_batch_payload(42, 10, 12, 7, &[delete]).unwrap();
-        let mut outer = WalRecord::new_cf(
-            7,
-            WalOpKind::TxnBatch,
-            Bytes::from_static(b"txn"),
-            Some(payload.clone()),
-            12,
-        );
-        outer.txn_id = Some(42);
-
-        // Act
-        let error = decode_txn_batch_payload(&outer, &payload).unwrap_err();
-
-        // Assert
-        assert!(
-            matches!(error, MidgeError::Corruption(ref msg) if msg.contains("VALUE")),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn should_roundtrip_empty_value_distinct_from_delete() {
         // Arrange
         let record = WalRecord::new(
@@ -1407,37 +1040,6 @@ mod tests {
         assert!(
             matches!(&owned_result, Err(MidgeError::Corruption(message)) if message.contains("COMPRESSION")),
             "{owned_result:?}"
-        );
-    }
-
-    #[test]
-    fn should_reject_batch_member_from_another_family() {
-        // Arrange: family 7's transaction holds an operation of family 3.
-        let mut member = WalRecord::new_cf(
-            3,
-            WalOpKind::Put,
-            Bytes::from_static(b"k"),
-            Some(Bytes::from_static(b"v")),
-            11,
-        );
-        member.txn_id = Some(42);
-        let payload = encode_txn_batch_payload(42, 10, 12, 3, &[member]).unwrap();
-        let mut outer = WalRecord::new_cf(
-            7,
-            WalOpKind::TxnBatch,
-            Bytes::from_static(b"txn"),
-            Some(payload.clone()),
-            12,
-        );
-        outer.txn_id = Some(42);
-
-        // Act
-        let result = decode_txn_batch_payload(&outer, &payload);
-
-        // Assert
-        assert!(
-            matches!(&result, Err(MidgeError::Corruption(message)) if message.contains("column family 3")),
-            "{result:?}"
         );
     }
 
@@ -1539,87 +1141,6 @@ mod tests {
     }
 
     #[test]
-    fn should_roundtrip_transaction_batch_payload() {
-        // Arrange
-        let mut put = WalRecord::new_cf(
-            7,
-            WalOpKind::Insert,
-            Bytes::from_static(b"k1"),
-            Some(Bytes::from_static(b"v1")),
-            11,
-        );
-        put.txn_id = Some(42);
-
-        let mut delete_range = WalRecord::new_cf(
-            7,
-            WalOpKind::DeleteRange,
-            Bytes::from_static(b"a"),
-            None,
-            12,
-        );
-        delete_range.txn_id = Some(42);
-        delete_range.range_end = Some(Bytes::from_static(b"z"));
-
-        let payload =
-            encode_txn_batch_payload(42, 10, 13, 7, &[put.clone(), delete_range.clone()]).unwrap();
-        let mut outer = WalRecord::new_cf(
-            7,
-            WalOpKind::TxnBatch,
-            Bytes::from_static(b"txn"),
-            Some(payload.clone()),
-            13,
-        );
-        outer.txn_id = Some(42);
-
-        let decoded = decode_txn_batch_payload(&outer, &payload).unwrap();
-
-        // Act
-        // Assert
-        assert_eq!(decoded.txn_id, 42);
-        assert_eq!(decoded.begin_seq, 10);
-        assert_eq!(decoded.commit_seq, 13);
-        assert_eq!(decoded.records.len(), 2);
-        assert_eq!(decoded.records[0].op, WalOpKind::Insert);
-        assert_eq!(decoded.records[0].seq, 11);
-        assert_eq!(decoded.records[1].op, WalOpKind::DeleteRange);
-        assert_eq!(decoded.records[1].range_end, Some(Bytes::from_static(b"z")));
-    }
-
-    #[test]
-    fn should_estimate_transaction_batch_payload_encoded_length() {
-        // Arrange
-        let records = [
-            TxnBatchEncodeRecord {
-                cf_id: 7,
-                op: WalOpKind::Put,
-                key: b"alpha".as_ref(),
-                value: Some(b"value".as_ref()),
-                seq: 11,
-                expiration: Some(123),
-                range_end: None,
-                txn_id: Some(42),
-            },
-            TxnBatchEncodeRecord {
-                cf_id: 7,
-                op: WalOpKind::DeleteRange,
-                key: b"a".as_ref(),
-                value: None,
-                seq: 12,
-                expiration: None,
-                range_end: Some(b"z".as_ref()),
-                txn_id: Some(42),
-            },
-        ];
-
-        // Act
-        let expected_len = txn_batch_payload_records_encoded_len(records.iter().copied()).unwrap();
-        let payload = encode_txn_batch_payload_records(42, 10, 13, 7, &records).unwrap();
-
-        // Assert
-        assert_eq!(expected_len, payload.len());
-    }
-
-    #[test]
     fn should_reject_transaction_batch_payload_with_sequence_gap() {
         // Arrange
         let mut put = WalRecord::new_cf(
@@ -1635,70 +1156,6 @@ mod tests {
         // Act
         // Assert
         assert!(error.to_string().contains("non-contiguous sequence"));
-    }
-
-    #[test]
-    fn should_reject_transaction_batch_payload_when_op_count_exceeds_remaining_bytes() {
-        // Arrange: build a header that is internally consistent (op_count matches
-        // commit_seq - begin_seq - 1) but claims far more records than the truncated
-        // payload actually contains, to guard against an oversized upfront allocation.
-        let txn_id: u64 = 7;
-        let begin_seq: u64 = 0;
-        let op_count: u32 = 10_000_000;
-        let commit_seq: u64 = begin_seq + u64::from(op_count) + 1;
-
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&TXN_BATCH_MAGIC);
-        payload.push(TXN_BATCH_VERSION);
-        payload.extend_from_slice(&txn_id.to_le_bytes());
-        payload.extend_from_slice(&begin_seq.to_le_bytes());
-        payload.extend_from_slice(&commit_seq.to_le_bytes());
-        payload.extend_from_slice(&op_count.to_le_bytes());
-        // No record bytes follow: the payload is truncated relative to op_count.
-
-        let mut outer = WalRecord::new_cf(
-            0,
-            WalOpKind::TxnBatch,
-            Bytes::from_static(b"txn"),
-            Some(Bytes::from(payload.clone())),
-            commit_seq,
-        );
-        outer.txn_id = Some(txn_id);
-
-        // Act
-        let error = decode_txn_batch_payload(&outer, &payload).unwrap_err();
-
-        // Assert
-        match error {
-            MidgeError::Corruption(_) => {}
-            other => panic!("expected corruption error, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn should_reject_transaction_batch_op_count_given_payload_below_true_per_record_minimum() {
-        // Arrange: one empty-key record needs 20 fixed bytes. This 19-byte
-        // payload has every fixed field except the final range-end flag.
-        let mut encoded_record = Vec::new();
-        encoded_record.push(WalOpKind::Put.to_wire_format());
-        encoded_record.extend_from_slice(&0_u32.to_le_bytes());
-        encoded_record.extend_from_slice(&1_u64.to_le_bytes());
-        encoded_record.push(0); // no expiration
-        encoded_record.extend_from_slice(&0_u32.to_le_bytes()); // empty key
-        encoded_record.push(0); // no value
-        assert_eq!(encoded_record.len() + 1, TXN_BATCH_RECORD_MIN_LEN);
-        let mut input = encoded_record.as_slice();
-
-        // Act
-        let error = decode_txn_batch_records(&mut input, 0, 1).unwrap_err();
-
-        // Assert
-        assert!(
-            error
-                .to_string()
-                .contains("op_count exceeds remaining bytes"),
-            "the allocation guard must reject below-minimum payloads before decoding: {error}"
-        );
     }
 
     #[test]
@@ -1776,33 +1233,6 @@ mod tests {
                 .value,
             Some(compressible_value)
         );
-    }
-
-    #[test]
-    fn should_reject_transaction_batch_payload_when_outer_metadata_mismatches() {
-        // Arrange
-        let mut put = WalRecord::new_cf(
-            0,
-            WalOpKind::Put,
-            Bytes::from_static(b"k"),
-            Some(Bytes::from_static(b"v")),
-            2,
-        );
-        put.txn_id = Some(5);
-        let payload = encode_txn_batch_payload(5, 1, 3, 0, &[put]).unwrap();
-        let mut outer = WalRecord::new_cf(
-            0,
-            WalOpKind::TxnBatch,
-            Bytes::from_static(b"txn"),
-            Some(payload.clone()),
-            99,
-        );
-        outer.txn_id = Some(6);
-
-        let error = decode_txn_batch_payload(&outer, &payload).unwrap_err();
-        // Act
-        // Assert
-        assert!(error.to_string().contains("outer txn_id"));
     }
 
     proptest! {

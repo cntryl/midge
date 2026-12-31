@@ -13,6 +13,7 @@ pub mod names;
 #[cfg(feature = "otel")]
 mod otel;
 pub mod propagation;
+pub mod recovery_phase;
 pub mod recovery_progress;
 pub mod spans;
 

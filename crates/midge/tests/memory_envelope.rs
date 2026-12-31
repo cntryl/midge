@@ -580,12 +580,13 @@ fn put_small_entries(engine: &Engine, entries: u32) {
             let mut transaction = engine
                 .begin_tx(family.id(), TransactionMode::ReadWrite)
                 .unwrap();
-            for index in batch * BATCH..(batch + 1) * BATCH {
-                transaction
-                    .put(scattered_key(index).to_vec(), Vec::new(), None)
-                    .unwrap();
-            }
-            match transaction.commit(WriteOptions::buffered()) {
+            // An unfinished flush may hold the memory for a put or a commit.
+            let result = (batch * BATCH..(batch + 1) * BATCH)
+                .try_for_each(|index| {
+                    transaction.put(scattered_key(index).to_vec(), Vec::new(), None)
+                })
+                .and_then(|()| transaction.commit(WriteOptions::buffered()));
+            match result {
                 Ok(()) => break,
                 Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -810,10 +811,12 @@ fn should_read_every_accepted_value_size_when_the_memory_budget_is_small() {
         let engine = open_with_memory(path.path(), budget);
         let family = engine.get_column_family("default").unwrap();
         let mut accepted = Vec::new();
+        let mut refused = None;
         for (index, sixteenths) in (1_u8..=4).enumerate() {
             let length = budget / 16 * usize::from(sixteenths);
             let value = incompressible(length, index as u64 + 1);
-            if put_synced(&engine, &[sixteenths], value).is_err() {
+            if let Err(error) = put_synced(&engine, &[sixteenths], value) {
+                refused = Some(error);
                 break;
             }
             engine.flush_cf(&family).unwrap();
@@ -828,7 +831,10 @@ fn should_read_every_accepted_value_size_when_the_memory_budget_is_small() {
         let scanned = [false, true].map(|reverse| scan_totals(&engine, reverse));
 
         // Assert
-        assert!(accepted.len() >= 2, "accepted {accepted:?} at {budget}");
+        assert!(
+            accepted.len() >= 2,
+            "accepted {accepted:?} at {budget}, refusal {refused:?}"
+        );
         let expected: Vec<_> = accepted.iter().map(|&(_, size)| Ok(Some(size))).collect();
         assert_eq!(read, expected, "point reads at {budget}");
         let total = accepted.iter().map(|&(_, size)| size).sum();

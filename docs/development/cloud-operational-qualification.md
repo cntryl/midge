@@ -132,9 +132,11 @@ without object keys, URLs, headers, credentials, or payload contents.
 `count` records completed measurements; `started_count` records their start
 notifications separately. Single-event coverage and reservation probes retain
 their event counts. A started phase does not count as a completed measurement.
-Phase times are inclusive: `coverage` and `recovery_checkpoint` are part of
-`wal_replay`, which is part of `replay_and_repair` and `open`. Do not sum nested
-phase durations. Failed lease-acquisition/open attempts are included, while
+Phase times are inclusive. A cloud writer plans and replays the selected WAL
+before its conditional takeover, so `wal_plan` and `wal_replay` are part of
+`lease_acquisition`, which is part of `open`. A history larger than the resident
+allowance is checked in `wal_replay`, then flushed in `checkpoint_replay`. Do
+not sum nested phase durations. Failed lease-acquisition/open attempts are included, while
 the campaign's sleep between acquisition attempts is only in `recovery_ms`.
 Coverage also reports probe count, reader-open attempts, and successfully
 verified SST bytes. A hard process exit can leave a phase incomplete, so the

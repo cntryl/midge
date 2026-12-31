@@ -1,35 +1,8 @@
+//! Validate a logical move before its publication.
 use super::{CompactionCoordinator, EventLoop, PreparedCompactionOutput};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 
 impl CompactionCoordinator {
-    pub(super) fn record_start_intent(
-        event_loop: &mut EventLoop,
-        token: &super::CompactionPublicationToken,
-        added: &[cntryl_midge_durability::metadata::intent::FileMeta],
-    ) -> MidgeResult<(
-        Vec<cntryl_midge_durability::metadata::FileMeta>,
-        Vec<String>,
-    )> {
-        if event_loop.actors.compaction_actor.active_trivial_move() {
-            let captured = event_loop
-                .actors
-                .compaction_actor
-                .captured_input_metadata()
-                .to_vec();
-            event_loop
-                .state
-                .record_sst_move_intent(captured.clone(), token.target_level)?;
-            Ok((captured, Vec::new()))
-        } else {
-            let superseded = event_loop.state.record_compaction_publication_intent(
-                token.cf_id,
-                token.input_ssts.clone(),
-                added.to_vec(),
-            )?;
-            Ok((Vec::new(), superseded))
-        }
-    }
-
     pub(super) fn validate_move_publication(
         event_loop: &EventLoop,
         inputs: &[String],
@@ -55,7 +28,7 @@ impl CompactionCoordinator {
                 "logical move completion changed its accepted sources".into(),
             ));
         }
-        if cntryl_midge_durability::metadata::manifest::validate_sst_move(
+        if cntryl_midge_durability::metadata::manifest::validate_move_geometry(
             &event_loop.state.manifest.files,
             captured,
             target,

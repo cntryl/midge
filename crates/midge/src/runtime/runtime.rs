@@ -70,8 +70,6 @@ impl Runtime {
                 DurabilityFrontiersSnapshot::default(),
             )),
             pending_cloud_uploads: Arc::new(ObservedPendingCloudUploads::new(0)),
-            storage_budget: None,
-            sst_read_fs: None,
             read_authority: None,
             lifecycle: Arc::clone(&lifecycle),
             runtime_response_timeout,
@@ -133,16 +131,22 @@ impl Runtime {
                 wal_cloud_durable_seq: state.wal.frontiers.cloud_durable(),
             },
         ));
-        let pending_cloud_uploads = Arc::new(ObservedPendingCloudUploads::new(
-            state.cloud.pending_uploads.len(),
-        ));
+        let pending_cloud_uploads = Arc::new(ObservedPendingCloudUploads::new(0));
         // Startup recovery has already recorded counters into this diagnostics
         // instance. Hand the same instance to runtime handles and actors.
         self.diagnostics = Arc::clone(&state.diagnostics);
         let lifecycle = Arc::clone(&self.lifecycle);
         let lifecycle_for_thread = Arc::clone(&lifecycle);
         let preparation_scope = scope.clone();
-        let admission = StartupAdmission::new(scope, Arc::clone(&lifecycle), &config);
+        // Preparation may finish well before the caller accepts the runtime.
+        // Admission and subsequent reads must observe the very same grant.
+        let selected = state
+            .wal
+            .cloud_owner()
+            .map(|owner| owner.read_lease(&state.fs, config.writer_epoch))
+            .transpose()?;
+        let admission =
+            StartupAdmission::new(scope, Arc::clone(&lifecycle), &config, selected.clone());
         self.startup_admission = Some(admission.clone());
 
         // Handle for callers to use.
@@ -155,9 +159,7 @@ impl Runtime {
             diagnostics: Arc::clone(&self.diagnostics),
             durability_frontiers: Arc::clone(&durability_frontiers),
             pending_cloud_uploads: Arc::clone(&pending_cloud_uploads),
-            storage_budget: config.hybrid_storage.clone(),
-            sst_read_fs: config.sst_read_fs.clone(),
-            read_authority: super::handle::CloudReadAuthority::from_config(&config),
+            read_authority: selected,
             lifecycle,
             runtime_response_timeout,
         };
@@ -310,15 +312,24 @@ impl WorkerStartup {
             init_tx,
             admission,
         } = self;
-        match EventLoop::new_with_observed_frontiers(
+        let released = config.aborted_release.clone();
+        let timeout = config.storage_io_timeout;
+        let release = |event_loop: &mut EventLoop| {
+            if let Some(result) = event_loop.release_unadmitted_cloud(timeout) {
+                let _ = released.set(result.is_ok());
+            }
+        };
+        let event_loop = EventLoop::new_with_observed_frontiers(
             state,
             trace_enabled,
             router,
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Background(worker_msg_tx),
             durability_frontiers,
             pending_cloud_uploads,
-        ) {
+        );
+        drop(config);
+        match event_loop {
             Ok(mut event_loop) => {
                 event_loop.set_snapshot_cache(snapshot_cache);
                 match admission.prepared() {
@@ -334,10 +345,12 @@ impl WorkerStartup {
                                 &router_for_thread,
                             );
                         } else {
+                            release(&mut event_loop);
                             admission.aborted();
                         }
                     }
                     Err(error) => {
+                        release(&mut event_loop);
                         let _ = init_tx.send(Err(error));
                         admission.aborted();
                     }

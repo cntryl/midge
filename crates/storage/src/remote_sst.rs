@@ -4,6 +4,7 @@
 use super::remote_block_cache::RemoteBlockCache;
 use super::{StorageBackend, StorageEvent, StorageObjectMetadata, StorageOutcome};
 use bytes::Bytes;
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::io::traits::{DirEntry, Metadata};
 use cntryl_midge_core::io::{
     Durability, File, Fs, FsError, FsPath, FsResult, HostAddressing, OpenMode, OpenOptions, ReadFs,
@@ -18,7 +19,6 @@ pub struct RemoteSstFs {
     timeout: Duration,
     pinned: Option<Arc<RemoteSstFile>>,
     deadline: Option<cntryl_midge_core::common::OperationDeadline>,
-    verified_local_overrides: Arc<std::collections::HashSet<String>>,
     observer: Option<Arc<dyn cntryl_midge_core::io::traits::ReadObserver>>,
     /// Local disk cache of fetched ranges, shared by every view (#938).
     cache: Option<Arc<RemoteBlockCache>>,
@@ -44,11 +44,20 @@ impl RemoteSstFile {
     /// The cache key for this pinned object version. Identity includes the
     /// provider's version so a replaced object never serves a stale range.
     fn cache_identity(&self) -> String {
+        use crate::ObjectGeneration;
+        let (provider, version) = match &self.metadata.generation {
+            Some(ObjectGeneration::S3(id)) => ("s3", id.as_str()),
+            Some(ObjectGeneration::Azure(id)) => ("azure", id.as_str()),
+            Some(ObjectGeneration::Gcs(id)) => ("gcs", id.as_str()),
+            Some(ObjectGeneration::FileSystem(id)) => ("fs", id.as_str()),
+            None => ("etag", ""),
+        };
         format!(
-            "{}|{}|{}",
+            "{provider}:{}:{}{}:{}{version}",
+            self.key.len(),
             self.key,
-            self.metadata.etag,
-            self.metadata.generation.as_deref().unwrap_or("")
+            self.metadata.etag.len(),
+            self.metadata.etag
         )
     }
 }
@@ -72,13 +81,6 @@ impl Drop for RangeObservation<'_> {
     }
 }
 
-/// A salvage view addresses the exact local file verified during recovery, even
-/// when a compaction caller opens it by basename instead of `sst/<basename>`.
-struct VerifiedLocalSstFs {
-    local: Arc<dyn Fs>,
-    path: FsPath,
-}
-
 impl RemoteSstFs {
     pub fn new(local: Arc<dyn Fs>, cloud: Arc<dyn StorageBackend>, timeout: Duration) -> Self {
         Self {
@@ -87,7 +89,6 @@ impl RemoteSstFs {
             timeout,
             pinned: None,
             deadline: None,
-            verified_local_overrides: Arc::default(),
             observer: None,
             cache: None,
         }
@@ -105,7 +106,6 @@ impl RemoteSstFs {
             cloud: Arc::clone(&cloud),
             timeout,
             deadline: None,
-            verified_local_overrides: Arc::default(),
             observer: None,
             cache: None,
             pinned: Some(Arc::new(RemoteSstFile {
@@ -140,15 +140,6 @@ impl RemoteSstFs {
                 .expect("new remote SST view is exclusively owned")
                 .deadline = Some(deadline);
         }
-        self
-    }
-
-    #[must_use]
-    pub fn with_verified_local_overrides(
-        mut self,
-        names: std::collections::HashSet<String>,
-    ) -> Self {
-        self.verified_local_overrides = Arc::new(names);
         self
     }
 
@@ -244,8 +235,13 @@ fn immutable_sst_error() -> FsError {
 
 struct RemoteSstHandle(Arc<RemoteSstFile>);
 
-impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
-    fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
+impl RemoteSstHandle {
+    fn range(
+        &self,
+        offset: u64,
+        len: u64,
+        reservation: Option<Arc<ResourceReservation>>,
+    ) -> FsResult<Bytes> {
         let file = &self.0;
         let end = offset
             .checked_add(len)
@@ -283,18 +279,19 @@ impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
         if let Some(observer) = observation.observer {
             observer.remote_range_started();
         }
-        file.cloud.submit_range_read_request(
-            super::StorageRequest::new(
-                &file.key,
-                file.deadline.unwrap_or_else(|| {
-                    cntryl_midge_core::common::OperationDeadline::from_budget(timeout)
-                }),
-                timeout,
-            )
-            .with_precondition(super::StoragePrecondition::IfMatch(file.metadata.clone())),
-            fetch_offset..end,
-            tx,
-        );
+        let mut request = super::StorageRequest::new(
+            &file.key,
+            file.deadline.unwrap_or_else(|| {
+                cntryl_midge_core::common::OperationDeadline::from_budget(timeout)
+            }),
+            timeout,
+        )
+        .with_precondition(super::StoragePrecondition::IfMatch(file.metadata.clone()));
+        if let Some(reservation) = reservation {
+            request = request.with_reservation(reservation);
+        }
+        file.cloud
+            .submit_range_read_request(request, fetch_offset..end, tx);
         let bytes = rx
             .recv_timeout(timeout)
             .map_err(|error| match error {
@@ -322,6 +319,25 @@ impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
         let stop = usize::try_from(end - fetch_offset)
             .map_err(|_| FsError::Corruption("remote SST range offset overflow".into()))?;
         Ok(fetched.slice(start..stop))
+    }
+}
+
+impl cntryl_midge_core::io::ReadFile for RemoteSstHandle {
+    fn read_at(&self, offset: u64, len: u64) -> FsResult<Bytes> {
+        self.range(offset, len, None)
+    }
+
+    fn read_at_charged(
+        &self,
+        offset: u64,
+        len: u64,
+        reservation: Arc<ResourceReservation>,
+    ) -> FsResult<Bytes> {
+        self.range(offset, len, Some(reservation))
+    }
+
+    fn prefers_read_ahead(&self) -> bool {
+        true
     }
 
     fn len(&self) -> FsResult<u64> {
@@ -403,7 +419,6 @@ impl Fs for RemoteSstFs {
             cloud: Arc::clone(&self.cloud),
             timeout: self.timeout,
             deadline: self.deadline,
-            verified_local_overrides: Arc::clone(&self.verified_local_overrides),
             pinned: self.pinned.as_ref().map(|file| {
                 Arc::new(RemoteSstFile {
                     observer: Some(Arc::clone(&observer)),
@@ -424,35 +439,11 @@ impl Fs for RemoteSstFs {
         self.local.coordination_key()
     }
     fn immutable_read_view(&self, path: &FsPath) -> FsResult<Option<Arc<dyn Fs>>> {
-        if self.pinned.is_none() {
-            // Same-level repair runs are local, non-authoritative inputs. The
-            // generic SST factory asks for an immutable view before opening a
-            // compaction cursor; pinning the remote basename here would look
-            // up an object that must never have been uploaded.
-            if Path::new(&path.0)
-                .components()
-                .any(|component| component.as_os_str() == ".compaction-repair")
-            {
-                return Ok(Some(Arc::clone(&self.local)));
-            }
-            if let Some(name) = Path::new(&path.0)
-                .file_name()
-                .and_then(|name| name.to_str())
-            {
-                if self.verified_local_overrides.contains(name) {
-                    return Ok(Some(Arc::new(VerifiedLocalSstFs {
-                        local: Arc::clone(&self.local),
-                        path: FsPath::new(format!("sst/{name}")),
-                    })));
-                }
-            }
-        }
         Ok(Some(Arc::new(Self {
             local: Arc::clone(&self.local),
             cloud: Arc::clone(&self.cloud),
             timeout: self.timeout,
             deadline: self.deadline,
-            verified_local_overrides: Arc::clone(&self.verified_local_overrides),
             pinned: Some(self.remote_file(path)?),
             observer: self.observer.clone(),
             cache: self.cache.clone(),
@@ -500,103 +491,9 @@ impl cntryl_midge_core::io::traits::PersistentHandleFs for RemoteSstFs {
     }
 }
 
-impl ReadFs for VerifiedLocalSstFs {
-    fn open_read(&self, path: &FsPath) -> FsResult<Box<dyn cntryl_midge_core::io::ReadFile + '_>> {
-        self.open(path, OpenOptions::READ_ONLY)
-            .map(|file| file as Box<dyn cntryl_midge_core::io::ReadFile>)
-    }
-
-    fn metadata(&self, _path: &FsPath) -> FsResult<Metadata> {
-        self.local.metadata(&self.path)
-    }
-
-    fn exists(&self, _path: &FsPath) -> FsResult<bool> {
-        self.local.exists(&self.path)
-    }
-
-    fn list_dir(&self, _path: &FsPath) -> FsResult<Vec<DirEntry>> {
-        Err(immutable_sst_error())
-    }
-}
-
-impl Fs for VerifiedLocalSstFs {
-    fn persistent_handle_capability(
-        &self,
-    ) -> Option<&dyn cntryl_midge_core::io::traits::PersistentHandleFs> {
-        self.local
-            .persistent_handle_capability()
-            .map(|_| self as &dyn cntryl_midge_core::io::traits::PersistentHandleFs)
-    }
-
-    fn coordination_key(&self) -> u64 {
-        self.local.coordination_key()
-    }
-    fn open(&self, _path: &FsPath, opts: OpenOptions) -> FsResult<Box<dyn File + '_>> {
-        if opts.mode != OpenMode::ReadOnly || opts.create || opts.create_new || opts.truncate {
-            return Err(immutable_sst_error());
-        }
-        self.local.open(&self.path, opts)
-    }
-    fn remove_file(&self, _path: &FsPath) -> FsResult<()> {
-        Err(immutable_sst_error())
-    }
-    fn create_dir_all(&self, _path: &FsPath) -> FsResult<()> {
-        Err(immutable_sst_error())
-    }
-    fn remove_dir_all(&self, _path: &FsPath) -> FsResult<()> {
-        Err(immutable_sst_error())
-    }
-    fn sync_dir(&self, _path: &FsPath, _dur: Durability) -> FsResult<()> {
-        Err(immutable_sst_error())
-    }
-    fn rename_atomic(&self, _from: &FsPath, _to: &FsPath) -> FsResult<()> {
-        Err(immutable_sst_error())
-    }
-}
-
-impl cntryl_midge_core::io::traits::PersistentHandleFs for VerifiedLocalSstFs {
-    fn open_persistent(&self, _path: &FsPath, opts: OpenOptions) -> FsResult<Box<dyn File>> {
-        if opts.mode != OpenMode::ReadOnly || opts.create || opts.create_new || opts.truncate {
-            return Err(immutable_sst_error());
-        }
-        cntryl_midge_core::io::open_persistent_handle(self.local.as_ref(), &self.path, opts)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn should_preserve_missing_owned_handle_support_when_verified_local_file_is_wrapped() {
-        // Arrange
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("verified.sst"), b"verified").unwrap();
-        let local: Arc<dyn Fs> = Arc::new(cntryl_midge_core::io::transient_read::TransientReadFs {
-            inner: cntryl_midge_core::io::RealFs::new(directory.path()).unwrap(),
-            fail_from: u64::MAX,
-        });
-        let view = VerifiedLocalSstFs {
-            local,
-            path: FsPath::new("verified.sst"),
-        };
-
-        // Act
-        let file = view.open_read(&FsPath::new("sst/verified.sst")).unwrap();
-        let bytes = file.read_at(0, 8).unwrap();
-
-        // Assert
-        assert_eq!(bytes, Bytes::from_static(b"verified"));
-        assert!(view.persistent_handle_capability().is_none());
-        assert!(matches!(
-            cntryl_midge_core::io::open_persistent_handle(
-                &view,
-                &FsPath::new("sst/verified.sst"),
-                OpenOptions::READ_ONLY
-            ),
-            Err(FsError::Unsupported(_))
-        ));
-    }
 
     #[test]
     fn should_fail_pinned_remote_range_when_object_replaced_with_same_length(

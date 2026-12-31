@@ -15,6 +15,7 @@ use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::wal::frame::{
     WAL_FRAME_HEADER_LEN, WAL_MAX_RECORD_LEN, WAL_MAX_VALUE_LEN,
 };
+use cntryl_midge_durability::wal::traits::SelectedWalPrefix;
 use cntryl_midge_durability::wal::DurabilityPolicy;
 #[cfg(all(test, feature = "failpoints"))]
 use std::sync::atomic::Ordering;
@@ -71,7 +72,7 @@ impl WalActor {
                 let overlay = super::StagedWriteOverlay::default();
                 let mut snapshots = super::transaction_state::ValidationSnapshots::with_proof(
                     state,
-                    self.read_resources.clone(),
+                    self.read_diagnostics.clone(),
                     &overlay,
                     proof,
                 );
@@ -183,7 +184,7 @@ impl WalActor {
         Self::ensure_family_accepts_writes(state, cf_id)?;
         Self::validate_transaction_preconditions(
             state,
-            self.read_resources.clone(),
+            self.read_diagnostics.clone(),
             TransactionValidation {
                 ops: &ops,
                 assertions: &assertions,
@@ -202,7 +203,7 @@ impl WalActor {
         } else {
             None
         };
-        let sequence_plan = Self::allocate_transaction_sequences(state, ops.len(), cf_id)?;
+        let sequence_plan = self.allocate_transaction_sequences(state, ops.len(), cf_id)?;
         let (apply_ops, wal_batch) = match self.build_transaction_wal_batch(
             state,
             ops,
@@ -384,7 +385,9 @@ impl WalActor {
         prepared: &[PreparedTransactionAppend],
         strict: bool,
     ) -> MidgeResult<()> {
-        let _workspace = if self.writer().is_some() {
+        // The selected journal owns its frame reservation until the worker
+        // settles the append, including after a caller timeout.
+        let _workspace = if self.writer().is_some() && state.wal.selected.is_none() {
             state
                 .memory
                 .as_ref()
@@ -406,7 +409,14 @@ impl WalActor {
             None
         };
         let prevalidated = group.is_some() || self.validate_writer_admission(state)?;
-        self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
+        let group = if state.wal.selected.is_some()
+            && prepared.iter().any(|unit| unit.wal_batch.unit.is_some())
+        {
+            self.append_journal_group(state, prepared, group, prevalidated)?
+        } else {
+            self.append_prepared_transaction_batches(state, prepared, group.as_ref())?;
+            group
+        };
         if strict {
             let last_sequence = prepared
                 .last()
@@ -493,7 +503,7 @@ impl WalActor {
 
     fn validate_transaction_preconditions(
         state: &RuntimeState,
-        resources: Option<std::sync::Arc<crate::runtime::read_resources::ReadResources>>,
+        counters: Option<std::sync::Arc<crate::diagnostics::RuntimeDiagnostics>>,
         validation: TransactionValidation<'_>,
         overlay: &super::StagedWriteOverlay,
         proof: Option<&super::CommitValidationProof>,
@@ -506,7 +516,7 @@ impl WalActor {
         } = validation;
         // One snapshot per family serves conflict checks and assertions.
         let mut snapshots = super::transaction_state::ValidationSnapshots::with_proof(
-            state, resources, overlay, proof,
+            state, counters, overlay, proof,
         );
         if matches!(
             conflict_policy,
@@ -626,7 +636,43 @@ impl WalActor {
         }
     }
 
+    fn transaction_sequences(operations: usize) -> Option<u64> {
+        // Begin, one sequence per operation, then commit.
+        u64::try_from(operations).ok()?.checked_add(2)
+    }
+
+    fn required_grant(
+        last: u64,
+        prefix: SelectedWalPrefix,
+        count: u64,
+    ) -> Option<SelectedWalPrefix> {
+        use cntryl_midge_durability::wal::sequence::{allocate, Allocation, RESERVATION_BLOCK};
+        match allocate(last, prefix.sequence_limit, count)? {
+            Allocation::Ready(_) => None,
+            Allocation::NeedsReservation { through } => Some(SelectedWalPrefix {
+                sequence_limit: through.saturating_add(RESERVATION_BLOCK).min(u64::MAX - 1),
+                ..prefix
+            }),
+        }
+    }
+
+    pub(in crate::runtime) fn private_grant_for(
+        state: &RuntimeState,
+        operations: usize,
+    ) -> Option<SelectedWalPrefix> {
+        state.wal.cloud_owner()?;
+        if operations == 0 {
+            return None;
+        }
+        Self::required_grant(
+            state.sequence,
+            state.wal.selected?,
+            Self::transaction_sequences(operations)?,
+        )
+    }
+
     pub(super) fn allocate_transaction_sequences(
+        &self,
         state: &mut RuntimeState,
         ops_count: usize,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
@@ -635,15 +681,10 @@ impl WalActor {
             ops_count > 0,
             "append_transaction requires at least one operation"
         );
-        // The begin marker, one sequence per operation, the commit marker.
-        let count = u64::try_from(ops_count)
-            .ok()
-            .and_then(|ops| ops.checked_add(2))
-            .ok_or_else(|| {
-                MidgeError::ResourceLimit(
-                    "transaction operation count exceeds sequence space".into(),
-                )
-            })?;
+        let count = Self::transaction_sequences(ops_count).ok_or_else(|| {
+            MidgeError::ResourceLimit("transaction operation count exceeds sequence space".into())
+        })?;
+        self.ensure_sequence_reservation(state, count)?;
         let range = state.allocate_sequences(count)?;
         let txn_id = match state.next_txn_id() {
             Ok(txn_id) => txn_id,
@@ -660,6 +701,47 @@ impl WalActor {
             first_op_seq: begin_seq + 1,
             commit_seq: *range.end(),
         })
+    }
+
+    fn ensure_sequence_reservation(&self, state: &mut RuntimeState, count: u64) -> MidgeResult<()> {
+        let Some(writer) = self.writer() else {
+            return Ok(());
+        };
+        let Some(prefix) = writer.selected_prefix() else {
+            return Ok(());
+        };
+        if prefix.writer_epoch != self.current_epoch
+            || state.wal.selected.is_some_and(|active| active != prefix)
+            || state.sequence < prefix.through
+        {
+            return Err(MidgeError::Fenced(
+                "journal allocation authority changed".into(),
+            ));
+        }
+        state.wal.selected = Some(prefix);
+        if let Some(grant) = Self::required_grant(state.sequence, prefix, count) {
+            if state.wal.cloud_owner().is_some() {
+                return Err(MidgeError::WriteStall(
+                    "private WAL awaits a shared reservation".into(),
+                ));
+            }
+            let confirmed = writer
+                .reserve_sequences(grant.sequence_limit, self.storage_io_timeout)
+                .ok_or_else(|| MidgeError::Busy("journal reservation unavailable".into()))??;
+            if confirmed.sequence_limit < state.sequence.saturating_add(count)
+                || confirmed
+                    != (SelectedWalPrefix {
+                        sequence_limit: confirmed.sequence_limit,
+                        ..prefix
+                    })
+            {
+                return Err(MidgeError::Fenced(
+                    "journal reservation receipt mismatch".into(),
+                ));
+            }
+            state.wal.selected = Some(confirmed);
+        }
+        Ok(())
     }
 
     fn build_transaction_wal_batch(

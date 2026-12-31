@@ -261,11 +261,7 @@ fn should_preserve_group_authority_when_authority_is_lost_during_apply(
     assert_eq!(event_loop.state.get_cf(1).unwrap().memtable.size_bytes(), 0);
     drop(held);
     drop(event_loop);
-    let recovered = crate::runtime::state::RuntimeState::try_new(
-        path,
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Strict,
-    )?;
+    let recovered = crate::runtime::state::RuntimeState::try_new(path, false)?;
     for key in [
         b"first-one".as_slice(),
         b"first-two",

@@ -50,16 +50,13 @@ pub(super) fn range_metadata(file: &File) -> Result<StorageObjectMetadata, crate
             *basic.ChangeTime.QuadPart(),
         )
     };
-    Ok(StorageObjectMetadata {
-        size: metadata.len(),
-        // Keep the fs: discriminator used by conditional deletion. File IDs
-        // distinguish replacement; write/change times distinguish in-place
-        // mutation. LastAccessTime is excluded because reads may update it.
-        etag: format!(
-            "fs:win:{:016x}:{:032x}:{last_write}:{changed}",
+    // LastAccessTime is excluded because reads may update it.
+    Ok(super::range::file_version(
+        metadata.len(),
+        format!(
+            "win:{:016x}:{:032x}:{last_write}:{changed}",
             identity.VolumeSerialNumber,
             u128::from_le_bytes(identity.FileId.Identifier),
         ),
-        generation: None,
-    })
+    ))
 }

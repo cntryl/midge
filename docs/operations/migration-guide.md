@@ -1,15 +1,48 @@
 # Migration guide
 
-Midge is a 0.x crate. Releases through `0.5.3` write database FORMAT 9,
-require SST V5, and use cloud WAL publication catalog v3. Release `0.6.0`
-continues to open FORMAT 9 and adds an explicit migration to FORMAT 10 metadata;
-new databases still start at FORMAT 9. Database formats 1 through 8 are
-rejected without migration. Treat upgrades as application migrations: read the
-release notes, inspect
-[format compatibility](../development/format-compatibility.md), run
-compatibility and recovery tests, and keep a verified application-level
-backup before changing binaries. Use the applicable release transition below
-before upgrading an existing database.
+Midge v0.12.0 creates and opens database FORMAT 12 with SST V12 only.
+Midge v0.11.10 uses SST V5 with database FORMAT 9 or 10. See the
+[format compatibility policy](../development/format-compatibility.md)
+for the release boundary.
+
+## 0.12.0 hard break
+
+Upgrading or migrating a 0.11.x database to 0.12.0 is unsupported. Binary
+rollback from FORMAT 12 to 0.11.x is also unsupported. Midge 0.12.0 rejects
+older databases with `CompatibilityError` before changing them.
+
+Start 0.12.0 in a new, empty directory. For cloud storage, use new, empty
+prefixes and a new private cache. S3-compatible and Azure table storage
+requires [object versioning](cloud-setup.md#object-versioning-and-lifecycle-rules).
+Keep any 0.11.x deployment with its original storage and a compatible
+0.11.x binary. Give each deployment access only to its own storage.
+
+### API and behavior changes
+
+- `Engine::upgrade_format_9` is removed.
+- A writable engine always uses strict recovery. Remove the
+  `OpenOptionsBuilder::recovery_policy` call. Use the read-only
+  [`midge salvage`](../user-guides/verification.md#read-only-format-12-salvage).
+- Remove calls to `OpenOptionsBuilder::block_cache_policy` and
+  `OpenOptions::block_cache_policy_value`. SST V12 manages page caches within
+  the read-memory budget.
+- Give each planned cloud replacement a new, empty private cache. [Writer
+  handoff](../user-guides/transaction-durability-contract.md#planned-writer-handoff)
+  uses the selected shared state to recover the replacement.
+- Backup artifacts have version 2. Restore an older artifact with the release
+  that wrote it.
+- Cloud lifecycle rules must cover the new
+  [object keys](../development/format-compatibility.md#cloud-objects). Expire
+  only noncurrent versions.
+
+`cloud_async()` now waits for local WAL fsync and a durable recovery boundary.
+Allow for cache sync latency and use `cloud_strict()` for remote confirmation.
+
+Remove calls to `OpenOptionsBuilder::amortized_sync_floor` and imports of
+`AmortizedSyncFloor`. Local synchronous commits always record the exact
+synced WAL length. Complete a clean shutdown with the previous binary to
+persist any outstanding boundary before switching binaries. This change
+cannot retroactively identify damage in an old unrecorded interval.
 
 ## 0.11.9 to 0.11.10
 

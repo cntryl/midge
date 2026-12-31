@@ -71,18 +71,6 @@ impl FlushCoordinator {
         event_loop.drain_inline_flush_worker();
         HandleOutcome::Continue
     }
-
-    #[cfg(test)]
-    pub(super) fn flush_complete(
-        event_loop: &mut EventLoop,
-        request_id: u64,
-        _cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        _sst_name: &str,
-        _sequence: u64,
-    ) -> HandleOutcome {
-        event_loop.respond(request_id, RuntimeResponse::Ok { request_id });
-        HandleOutcome::Continue
-    }
 }
 
 impl EventLoop {

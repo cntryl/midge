@@ -33,10 +33,6 @@ fn should_attribute_recovery_publication_when_real_wal_exceeds_local_capacity() 
         let directory = tempfile::tempdir().unwrap();
         let budget = 256 * 1024_u64;
         let options = options(directory.path(), budget);
-        let mut initial = Engine::open(options.clone()).unwrap();
-        let first_owner = initial.checkpoint_metrics().snapshot().owner_id;
-        initial.shutdown(Duration::from_secs(30)).unwrap();
-        drop(initial);
         let records = budget * 3 / 2048;
         let source = publish_wal(directory.path(), records);
         assert!(u64::try_from(source.len()).unwrap() > budget);
@@ -50,11 +46,12 @@ fn should_attribute_recovery_publication_when_real_wal_exceeds_local_capacity() 
         drop(recovered);
         let original_final = retained.snapshot();
         let mut reopened = Engine::open(options).unwrap();
+        let next_owner = reopened.checkpoint_metrics().snapshot().owner_id;
         verify_recovered(&reopened, records);
         reopened.shutdown(Duration::from_secs(30)).unwrap();
 
         // Assert: actual recovery publications precede runtime; ordinary ratios stay empty.
-        assert_ne!(at_open.owner_id, first_owner);
+        assert_ne!(at_open.owner_id, next_owner);
         let recovery = &at_open
             .bucket(Origin::Recovery, Medium::Persistent)
             .counters;

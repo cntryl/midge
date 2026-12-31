@@ -129,11 +129,6 @@ fn apply_plan(state: &mut RuntimeState, plan: &crate::compaction::CompactionPlan
 fn should_prove_every_small_abstract_manifest_invariant() {
     let config = proof_config();
     let compactor = Compactor::with_config(config.clone());
-    let factory: Arc<dyn cntryl_midge_table::sst::SstFactory> =
-        Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(
-            Arc::new(cntryl_midge_core::io::MockFs::new()),
-            4096,
-        ));
 
     for mask in 0..(1 << MANIFEST_BITS) {
         // Arrange
@@ -141,7 +136,7 @@ fn should_prove_every_small_abstract_manifest_invariant() {
         for cf_id in 0..u32::try_from(COLUMN_FAMILIES).expect("proof CF count") {
             assert_admission_stops_at_hard_ceiling(&mut state, cf_id);
         }
-        let mut actor = CompactionActor::new_with_config(Arc::clone(&factory), config.clone());
+        let mut actor = CompactionActor::new_with_config(config.clone());
         let mut steps = 0;
 
         // Act
@@ -176,12 +171,7 @@ fn should_prove_every_small_abstract_manifest_invariant() {
 fn should_round_robin_every_critical_column_family_without_starvation() {
     // Arrange
     let config = proof_config();
-    let factory: Arc<dyn cntryl_midge_table::sst::SstFactory> =
-        Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(
-            Arc::new(cntryl_midge_core::io::MockFs::new()),
-            4096,
-        ));
-    let mut actor = CompactionActor::new_with_config(factory, config);
+    let mut actor = CompactionActor::new_with_config(config);
     let mut state = proof_state(0);
     state.set_compaction_enabled(true);
     state.limits.max_immutable_memtables = 0;

@@ -3,6 +3,9 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+#[path = "midge/salvage.rs"]
+mod salvage;
+
 // The binary owns the process allocator; the library installs none. See
 // `docs/operations/performance-tuning.md`.
 #[cfg(feature = "alloc-mimalloc")]
@@ -18,10 +21,14 @@ const EXIT_INTERNAL: i32 = 5;
 const JSON_SCHEMA_VERSION: u32 = 1;
 const JSON_VERIFICATION_SCOPE: &str = "local_path";
 const USAGE: &str = "usage: midge verify [--json] <db-path>";
+const SALVAGE_USAGE: &str = "usage: midge salvage --json [--wal-only] <db-path>";
 const HELP: &str = "midge storage diagnostics\n\n\
-Usage:\n  midge verify [--json] <db-path>\n\n\
-JSON output: schema_version 1, verification_scope local_path\n\n\
-Exit codes:\n  0  storage is healthy\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption or incompatible persisted state\n  5  unexpected internal failure";
+Usage:\n  midge verify [--json] <db-path>\n  midge salvage --json [--wal-only] <db-path>\n\n\
+Verify JSON uses schema_version 1 and verification_scope local_path.\n\
+Salvage exports raw local FORMAT 12 WAL and SST records as JSON Lines.\n\
+Use --wal-only to skip table export. Visibility is unknown.\n\
+Discard any export missing its final summary.\n\n\
+Exit codes:\n  0  storage is healthy or export completed without omissions\n  1  storage is degraded, in salvage mode, or write-stalled\n  2  command-line usage error\n  3  storage path is missing or inaccessible\n  4  storage corruption, export omissions or incompatible persisted state\n  5  unexpected internal failure";
 
 fn main() {
     let outcome = run(std::env::args_os().skip(1));
@@ -38,6 +45,7 @@ enum OutputFormat {
 #[derive(Debug)]
 enum ParsedCommand {
     Help,
+    Salvage { path: PathBuf, wal_only: bool },
     Verify { path: PathBuf, format: OutputFormat },
 }
 
@@ -76,6 +84,7 @@ struct JsonReportOutput<'a> {
 #[derive(Debug)]
 enum OutcomePayload {
     Help,
+    Streamed,
     Report(StorageVerificationReport),
     Error(ErrorOutput),
 }
@@ -126,6 +135,7 @@ impl CliOutcome {
     fn render(&self) {
         match (&self.payload, self.format) {
             (OutcomePayload::Help, _) => println!("{HELP}"),
+            (OutcomePayload::Streamed, _) => {}
             (OutcomePayload::Report(report), OutputFormat::Json) => {
                 let output = JsonReportOutput {
                     schema_version: JSON_SCHEMA_VERSION,
@@ -178,6 +188,11 @@ fn run(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
 
     match command {
         ParsedCommand::Help => CliOutcome::help(),
+        ParsedCommand::Salvage { path, wal_only } => CliOutcome {
+            exit_code: salvage::run(&path, wal_only),
+            format: OutputFormat::Json,
+            payload: OutcomePayload::Streamed,
+        },
         ParsedCommand::Verify { path, format } => {
             if let Err(message) = validate_storage_path(&path) {
                 return CliOutcome::error(EXIT_STORAGE, format, ErrorKind::Storage, message);
@@ -206,16 +221,23 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedCommand,
     if command == "--help" || command == "-h" {
         return Ok(ParsedCommand::Help);
     }
-    if command != "verify" {
+    let salvage = command == "salvage";
+    if command != "verify" && !salvage {
         return Err(ParseFailure {
             message: format!("unknown command '{}'; {USAGE}", command.to_string_lossy()),
             format,
         });
     }
 
+    let usage = if salvage { SALVAGE_USAGE } else { USAGE };
     let mut path = None;
+    let mut wal_only = false;
     for arg in args.into_iter().skip(1) {
         if arg == "--json" {
+            continue;
+        }
+        if salvage && arg == "--wal-only" {
+            wal_only = true;
             continue;
         }
         if arg == "--help" || arg == "-h" {
@@ -223,23 +245,26 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParsedCommand,
         }
         if arg.to_string_lossy().starts_with("--") {
             return Err(ParseFailure {
-                message: format!("unknown flag '{}'; {USAGE}", arg.to_string_lossy()),
+                message: format!("unknown flag '{}'; {usage}", arg.to_string_lossy()),
                 format,
             });
         }
         if path.replace(PathBuf::from(arg)).is_some() {
             return Err(ParseFailure {
-                message: USAGE.to_string(),
+                message: usage.to_string(),
                 format,
             });
         }
     }
 
-    path.map(|path| ParsedCommand::Verify { path, format })
-        .ok_or_else(|| ParseFailure {
-            message: USAGE.to_string(),
+    match (path, salvage, format) {
+        (Some(path), true, OutputFormat::Json) => Ok(ParsedCommand::Salvage { path, wal_only }),
+        (Some(path), false, _) => Ok(ParsedCommand::Verify { path, format }),
+        _ => Err(ParseFailure {
+            message: usage.to_string(),
             format,
-        })
+        }),
+    }
 }
 
 fn validate_storage_path(path: &Path) -> Result<(), String> {
@@ -260,41 +285,34 @@ fn validate_storage_path(path: &Path) -> Result<(), String> {
         .map(|_| ())
         .map_err(|error| format!("storage path '{}' is inaccessible: {error}", path.display()))?;
 
-    validate_optional_readable_file(&path.join("FORMAT"))?;
-    let manifest_snapshot = path.join("manifest.snapshot.json");
-    let manifest_file = if storage_entry_exists(&manifest_snapshot)? {
-        manifest_snapshot
-    } else {
-        path.join("manifest.json")
-    };
-    for file_name in [
-        manifest_file,
-        path.join("manifest.journal"),
-        path.join("intent_log.json"),
-    ] {
-        validate_optional_readable_file(&file_name)?;
+    // Opening a directory as a read-only file succeeds on some platforms.
+    // Distinguish that access failure from damaged selected bytes.
+    for name in ["FORMAT", "NAMESPACE", "ROOT"] {
+        let entry = path.join(name);
+        match std::fs::symlink_metadata(&entry) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!(
+                    "storage file '{}' is inaccessible: Is a directory",
+                    entry.display()
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "storage entry '{}' is not a regular file",
+                    entry.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "storage entry '{}' is inaccessible: {error}",
+                    entry.display()
+                ))
+            }
+        }
     }
     Ok(())
-}
-
-fn storage_entry_exists(path: &Path) -> Result<bool, String> {
-    path.try_exists().map_err(|error| {
-        format!(
-            "storage entry '{}' is inaccessible: {error}",
-            path.display()
-        )
-    })
-}
-
-fn validate_optional_readable_file(path: &Path) -> Result<(), String> {
-    match std::fs::File::open(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "storage file '{}' is inaccessible: {error}",
-            path.display()
-        )),
-    }
 }
 
 /// Map a verification failure onto the process contract.
@@ -303,12 +321,11 @@ fn validate_optional_readable_file(path: &Path) -> Result<(), String> {
 /// variant is classified in exactly one place. Backpressure reports as
 /// `EXIT_DEGRADED`; an unknown write outcome reports as storage because it
 /// needs reconciliation and does not prove corruption.
-fn outcome_for_verification_error(error: &MidgeError, format: OutputFormat) -> CliOutcome {
-    let message = error.to_string();
+fn classify_error(error: &MidgeError) -> (i32, ErrorKind) {
     if matches!(error, MidgeError::NotFound | MidgeError::InvalidPath) {
-        return CliOutcome::error(EXIT_STORAGE, format, ErrorKind::Storage, message);
+        return (EXIT_STORAGE, ErrorKind::Storage);
     }
-    let (exit_code, kind) = match error.severity() {
+    match error.severity() {
         Severity::Caller => (EXIT_USAGE, ErrorKind::Usage),
         // A lost lease is an authority change, and transient faults are
         // environmental; both are storage-domain conditions.
@@ -318,8 +335,12 @@ fn outcome_for_verification_error(error: &MidgeError, format: OutputFormat) -> C
         Severity::Backpressure => (EXIT_DEGRADED, ErrorKind::Storage),
         Severity::Defect => (EXIT_INTERNAL, ErrorKind::Internal),
         Severity::Fatal => (EXIT_CORRUPTION, ErrorKind::Corruption),
-    };
-    CliOutcome::error(exit_code, format, kind, message)
+    }
+}
+
+fn outcome_for_verification_error(error: &MidgeError, format: OutputFormat) -> CliOutcome {
+    let (exit_code, kind) = classify_error(error);
+    CliOutcome::error(exit_code, format, kind, error.to_string())
 }
 
 /// Stable public process contract for successful verification reports.
@@ -340,6 +361,26 @@ fn exit_code_for_health(health: EngineHealth) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_refuse_a_populated_legacy_store_when_verifying_a_local_path() {
+        // Arrange
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/compatibility/v9_populated_v5_sst_db");
+
+        // Act
+        let result = run(["verify".into(), "--json".into(), path.into_os_string()]);
+
+        // Assert
+        assert_eq!(result.exit_code, EXIT_CORRUPTION, "{result:?}");
+        assert_eq!(result.format, OutputFormat::Json);
+        let OutcomePayload::Error(error) = result.payload else {
+            panic!("expected a compatibility error");
+        };
+        assert_eq!(error.error_kind, ErrorKind::Corruption);
+        assert_eq!(error.schema_version, JSON_SCHEMA_VERSION);
+        assert_eq!(error.verification_scope, JSON_VERIFICATION_SCOPE);
+    }
 
     #[test]
     fn should_preserve_json_format_given_usage_error_when_flag_follows_error() {

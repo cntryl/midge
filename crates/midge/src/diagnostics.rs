@@ -56,7 +56,6 @@ pub struct WriteAdmissionSnapshot {
     pub hint_runtime_total: u64,
     pub hint_l0_total: u64,
     pub hint_memory_total: u64,
-    pub hint_cloud_pending_total: u64,
     pub hint_upload_stalled_total: u64,
     pub hint_unknown_total: u64,
 }
@@ -73,7 +72,6 @@ struct WriteAdmissionCounters {
     hint_runtime: AtomicU64,
     hint_l0: AtomicU64,
     hint_memory: AtomicU64,
-    hint_cloud_pending: AtomicU64,
     hint_upload_stalled: AtomicU64,
     hint_unknown: AtomicU64,
 }
@@ -89,7 +87,6 @@ pub(crate) enum WriteAdmissionRejection {
     HintRuntime,
     HintL0,
     HintMemory,
-    HintCloudPending,
     HintUploadStalled,
     HintUnknown,
 }
@@ -127,10 +124,6 @@ pub(crate) struct RuntimeDiagnostics {
 pub(crate) struct MemoryPools {
     memtable_usage: AtomicU64,
     memtable_limit: AtomicU64,
-    block_cache: OnceLock<(
-        std::sync::Weak<cntryl_midge_table::sst::cache::BlockCache>,
-        u64,
-    )>,
     write_buffer:
         OnceLock<std::sync::Weak<crate::runtime::transaction_spill::TransactionMemoryPool>>,
 }
@@ -152,14 +145,6 @@ impl MemoryPools {
             .store(u64::try_from(limit).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
-    pub(crate) fn register_block_cache(
-        &self,
-        cache: &Arc<cntryl_midge_table::sst::cache::BlockCache>,
-        limit: u64,
-    ) {
-        let _ = self.block_cache.set((Arc::downgrade(cache), limit));
-    }
-
     pub(crate) fn register_write_buffer(
         &self,
         pool: &Arc<crate::runtime::transaction_spill::TransactionMemoryPool>,
@@ -172,15 +157,6 @@ impl MemoryPools {
             usage: self.memtable_usage.load(Ordering::Relaxed),
             limit: self.memtable_limit.load(Ordering::Relaxed),
         }
-    }
-
-    pub(crate) fn block_cache(&self) -> Option<PoolReading> {
-        let (cache, limit) = self.block_cache.get()?;
-        let cache = cache.upgrade()?;
-        Some(PoolReading {
-            usage: cache.size_bytes(),
-            limit: *limit,
-        })
     }
 
     pub(crate) fn write_buffer(&self) -> Option<PoolReading> {
@@ -262,7 +238,6 @@ impl RuntimeDiagnostics {
             hint_runtime_total: self.admission.hint_runtime.load(Ordering::Relaxed),
             hint_l0_total: self.admission.hint_l0.load(Ordering::Relaxed),
             hint_memory_total: self.admission.hint_memory.load(Ordering::Relaxed),
-            hint_cloud_pending_total: self.admission.hint_cloud_pending.load(Ordering::Relaxed),
             hint_upload_stalled_total: self.admission.hint_upload_stalled.load(Ordering::Relaxed),
             hint_unknown_total: self.admission.hint_unknown.load(Ordering::Relaxed),
         }
@@ -280,7 +255,6 @@ impl RuntimeDiagnostics {
             WriteAdmissionRejection::HintRuntime => &self.admission.hint_runtime,
             WriteAdmissionRejection::HintL0 => &self.admission.hint_l0,
             WriteAdmissionRejection::HintMemory => &self.admission.hint_memory,
-            WriteAdmissionRejection::HintCloudPending => &self.admission.hint_cloud_pending,
             WriteAdmissionRejection::HintUploadStalled => &self.admission.hint_upload_stalled,
             WriteAdmissionRejection::HintUnknown => &self.admission.hint_unknown,
         };
@@ -292,8 +266,8 @@ impl RuntimeDiagnostics {
 
     pub(crate) fn record_ingest_hint_pressure(&self, mask: u8) {
         use crate::runtime::write_admission::{
-            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
-            PRESSURE_MEMORY, PRESSURE_RUNTIME, PRESSURE_UPLOAD_STALLED,
+            PRESSURE_CLOUD_CAPACITY, PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
+            PRESSURE_RUNTIME,
         };
         self.record_write_admission_rejection(WriteAdmissionRejection::IngestHint);
         if mask == 0 {
@@ -307,11 +281,7 @@ impl RuntimeDiagnostics {
             (PRESSURE_L0, WriteAdmissionRejection::HintL0),
             (PRESSURE_MEMORY, WriteAdmissionRejection::HintMemory),
             (
-                PRESSURE_CLOUD_PENDING,
-                WriteAdmissionRejection::HintCloudPending,
-            ),
-            (
-                PRESSURE_UPLOAD_STALLED | PRESSURE_CLOUD_CAPACITY,
+                PRESSURE_CLOUD_CAPACITY,
                 WriteAdmissionRejection::HintUploadStalled,
             ),
         ] {

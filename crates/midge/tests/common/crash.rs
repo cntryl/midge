@@ -31,10 +31,10 @@ pub fn run_child_expect_abort(
     trigger: &str,
     db_path: &Path,
 ) {
-    let marker = sentinel_path(db_path, scenario);
-    if marker.exists() {
-        fs::remove_file(&marker).expect("remove stale crash-trigger sentinel");
-    }
+    // Evidence belongs outside the database. An unrelated file at the
+    // simulated cloud root makes the namespace incompatible on reopen.
+    let evidence = tempfile::tempdir().expect("crash evidence directory");
+    let marker = sentinel_path(evidence.path(), scenario);
     command.env(TRIGGER_SENTINEL_ENV, &marker);
 
     let output = command.output().expect("run child test binary");
@@ -42,6 +42,9 @@ pub fn run_child_expect_abort(
         panic!("{error}");
     }
     clear_crashed_process_acquisition_lock(db_path);
+    if db_path.join("cloud_store").is_dir() {
+        clear_crashed_process_acquisition_lock(&db_path.join("cache"));
+    }
 }
 
 /// Remove the filesystem lease-mutation lock left by a child whose exact
@@ -154,6 +157,12 @@ fn record_trigger(scenario: &str, trigger: &str) {
 
 /// Record a logical crash boundary and abort immediately.
 pub fn abort_at_trigger(scenario: &str, trigger: &str) -> ! {
+    // Concurrent retirement workers can reach the same failpoint. Only one
+    // may write the evidence, and its lock stays held through the abort.
+    static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _recording = RECORDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     record_trigger(scenario, trigger);
     std::process::abort();
 }

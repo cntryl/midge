@@ -33,7 +33,6 @@ pub use crate::config::Storage;
 use cntryl_midge_core::codec::{CompressionAlgo, CompressionPolicy};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::lease::{LeaseConfig, LeaseLossHook, LeaseStorageKind};
-pub use cntryl_midge_durability::RecoveryPolicy;
 pub use cntryl_midge_storage::cloud::CloudWritePolicy;
 use cntryl_midge_storage::cloud::CloudWritePolicyConfig;
 #[cfg(test)]
@@ -42,8 +41,6 @@ use cntryl_midge_storage::config::{
     S3CredentialSource,
 };
 use cntryl_midge_table::memtable::{MemtableConfig, MemtableConfigInput};
-pub use cntryl_midge_table::sst::cache::BlockCachePolicy;
-use cntryl_midge_table::sst::cache::{CachePolicyConfig, CachePolicyType};
 
 /// Performance optimization goal.
 ///
@@ -202,9 +199,7 @@ impl std::fmt::Debug for InjectedObjectStore {
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
     pub(crate) handoff: Option<crate::WriterHandoffConfig>,
-    pub(crate) handoff_cache: Option<crate::engine::handoff::PrivateCache>,
     pub(in crate::engine) handoff_cloud: Option<Arc<crate::engine::handoff::recovery::CloudStores>>,
-    pub(crate) prepared: Option<Arc<crate::runtime::prepared_recovery::PreparedRecovery>>,
     pub(in crate::engine) handoff_point: Option<crate::engine::handoff::recovery::RecoveryPoint>,
     pub(crate) assigned_writer: Option<(String, u64)>,
     cpu_budget: cpu::CpuBudget,
@@ -212,7 +207,6 @@ pub struct OpenOptions {
     flush_concurrency: usize,
     write_backpressure: crate::config::WriteBackpressureConfig,
     compaction_levels: crate::config::CompactionLevelConfig,
-    amortized_sync_floor: Option<crate::config::AmortizedSyncFloor>,
     drop_transaction_wait_timeout: Duration,
     storage: Storage,
     goal: Goal,
@@ -220,10 +214,9 @@ pub struct OpenOptions {
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
-    recovery_policy: RecoveryPolicy,
     derived_memory_budget: usize,
     memtable: MemtableConfig,
-    cache: CachePolicyConfig,
+    block_cache_size: usize,
     compaction: crate::compaction::OpenCompactionConfig,
     cloud: CloudWritePolicyConfig,
     retry_policy: crate::runtime::RuntimeRetryPolicy,
@@ -253,7 +246,6 @@ pub struct OpenOptionsBuilder {
     flush_concurrency: Option<usize>,
     write_backpressure: crate::config::WriteBackpressureConfig,
     compaction_levels: crate::config::CompactionLevelConfig,
-    amortized_sync_floor: Option<crate::config::AmortizedSyncFloor>,
     drop_transaction_wait_timeout: Duration,
     storage: Storage,
     goal: Goal,
@@ -261,9 +253,7 @@ pub struct OpenOptionsBuilder {
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
     workload: WorkloadProfile,
-    recovery_policy: RecoveryPolicy,
     memtable: MemtableConfigInput,
-    cache: CachePolicyConfig,
     compaction: crate::compaction::OpenCompactionConfig,
     cloud: CloudWritePolicyConfig,
     retry_policy: crate::runtime::RuntimeRetryPolicy,
@@ -297,7 +287,6 @@ impl OpenOptions {
         timeout: Duration,
     ) -> Self {
         self.assigned_writer = Some((holder, epoch));
-        self.recovery_policy = RecoveryPolicy::Strict;
         self.open_timeout = Some(timeout);
         self
     }
@@ -322,12 +311,6 @@ impl OpenOptions {
     #[must_use]
     pub fn compaction_levels(&self) -> &crate::config::CompactionLevelConfig {
         &self.compaction_levels
-    }
-    /// Opt-in amortized WAL sync floor; `None` (the default) records the
-    /// exact floor after every strict sync.
-    #[must_use]
-    pub fn amortized_sync_floor(&self) -> Option<crate::config::AmortizedSyncFloor> {
-        self.amortized_sync_floor
     }
     /// Maximum Drop-reaper wait for client-owned transactions (default 30s).
     #[must_use]
@@ -455,10 +438,6 @@ impl OpenOptions {
         self.cpu_budget.provider_workers()
     }
 
-    pub(crate) fn startup_sst_probes(&self) -> usize {
-        self.cpu_budget.startup_probes()
-    }
-
     pub(crate) fn engine_memory_pool(
         &self,
     ) -> cntryl_midge_core::common::resource_budget::ResourceBudget {
@@ -493,19 +472,13 @@ impl OpenOptions {
         self.workload
     }
 
-    /// Return the configured recovery policy.
-    #[must_use]
-    pub fn recovery_policy(&self) -> RecoveryPolicy {
-        self.recovery_policy
-    }
-
     /// Return the target size of an SST data block before compression.
     ///
     /// It is 64 KiB for every goal and workload. An entry that is larger gets
     /// a block of its own.
     #[must_use]
     pub fn block_size(&self) -> usize {
-        self.cache.block_size
+        crate::config::SST_BLOCK_SIZE
     }
 
     /// Return the derived memtable size limit.
@@ -538,19 +511,13 @@ impl OpenOptions {
     /// Return the block-cache allocation.
     #[must_use]
     pub fn block_cache_size(&self) -> usize {
-        self.cache.capacity_bytes
+        self.block_cache_size
     }
 
     /// Return the shared transaction-memory-pool allocation.
     #[must_use]
     pub fn transaction_memory_pool_size(&self) -> usize {
         self.memtable.transaction_pool_size
-    }
-
-    /// Return the configured block-cache eviction policy.
-    #[must_use]
-    pub fn block_cache_policy_value(&self) -> BlockCachePolicy {
-        self.cache.policy
     }
 
     /// Return the configured cloud write policy.
@@ -615,15 +582,18 @@ impl OpenOptions {
         self.memtable.flush_threshold
     }
 
-    pub(crate) fn block_cache_policy_type(&self) -> CachePolicyType {
-        self.cache.policy.into()
-    }
-
     pub(crate) fn cloud_runtime_policy(&self) -> crate::runtime::CloudRuntimePolicy {
         crate::runtime::CloudRuntimePolicy {
             eventual_flush_segment_gap: self.cloud.policy.eventual_flush_segment_gap,
             wal_seal: crate::runtime::CloudWalSealPolicy {
-                min_segment_bytes: self.cloud.policy.wal_seal_min_segment_bytes,
+                // A seal can cross the target by one transaction. Upload
+                // stages three copies while the active memtable and the
+                // next append are still charged to the same parent pool.
+                min_segment_bytes: self
+                    .cloud
+                    .policy
+                    .wal_seal_min_segment_bytes
+                    .min(self.memory_budget_bytes() / 32),
                 max_flush_delay: self.cloud.policy.wal_seal_max_flush_delay,
                 max_pending_writes: self.cloud.policy.wal_seal_max_pending_writes,
             },
@@ -648,16 +618,37 @@ impl OpenOptions {
         self.wal.batch
     }
 
-    pub(crate) fn simulated_cloud_local_storage_budget_bytes(&self) -> Option<u64> {
-        self.cloud.local_storage_budget_bytes
+    /// A complete transaction must fit in one recovery checkpoint.
+    pub(crate) fn wal_checkpoint_limit(&self) -> usize {
+        let disk_window =
+            usize::try_from(self.working_storage_budget_bytes() / 2).unwrap_or(usize::MAX);
+        (self.memory_budget_bytes_for_wal_recovery() / 8).min(disk_window)
     }
 
     /// Maximum local working storage for cloud persistence or local transaction spill, in bytes.
     #[must_use]
     pub fn local_storage_budget_bytes(&self) -> u64 {
         self.cloud.local_storage_budget_bytes.unwrap_or_else(|| {
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default().max_local_bytes
+            cntryl_midge_storage::budget::policy::StorageBudgetPolicy::default().max_local_bytes
         })
+    }
+
+    /// Leave small budgets entirely available for WAL, spill and table staging.
+    pub(crate) fn remote_block_cache_bytes(&self) -> u64 {
+        let budget = self.local_storage_budget_bytes();
+        if matches!(
+            self.storage,
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. }
+        ) && budget >= 32 * 1024 * 1024
+        {
+            budget / 4
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn working_storage_budget_bytes(&self) -> u64 {
+        self.local_storage_budget_bytes() - self.remote_block_cache_bytes()
     }
 
     pub(in crate::engine) fn set_lease_loss_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -762,19 +753,6 @@ impl OpenOptionsBuilder {
         self.compaction_levels = config;
         self
     }
-    /// Opt in to an amortized WAL sync floor for local storage. The default,
-    /// `None`, records an exact floor after every strict sync. With a floor
-    /// configured, a strict commit skips that ledger edit while both bounds
-    /// hold: an intact tail past the recorded floor is still replayed, but
-    /// damage or loss inside the window is truncated as a torn tail instead
-    /// of failing a strict open. See [`crate::AmortizedSyncFloor`]. Cloud and
-    /// simulated-cloud storage reject the option at [`Self::build`]; in-memory
-    /// storage accepts it and ignores it.
-    #[must_use]
-    pub fn amortized_sync_floor(mut self, config: crate::config::AmortizedSyncFloor) -> Self {
-        self.amortized_sync_floor = Some(config);
-        self
-    }
     /// Bound how long dropping an Engine retains client-owned transactions.
     /// After this window they return Fenced. Admitted workers still drain
     /// before lease release, which can take longer for blocked storage I/O.
@@ -791,7 +769,6 @@ impl OpenOptionsBuilder {
             flush_concurrency: None,
             write_backpressure: crate::config::WriteBackpressureConfig::default(),
             compaction_levels: crate::config::CompactionLevelConfig::default(),
-            amortized_sync_floor: None,
             drop_transaction_wait_timeout: Duration::from_secs(30),
             storage,
             goal: Goal::default(),
@@ -799,9 +776,7 @@ impl OpenOptionsBuilder {
             cloud_wal_recovery_memory_budget: None,
             shared_memory_budget: None,
             workload: WorkloadProfile::default(),
-            recovery_policy: RecoveryPolicy::default(),
             memtable: MemtableConfigInput::default(),
-            cache: CachePolicyConfig::new(0, 0, BlockCachePolicy::default()),
             compaction: crate::compaction::OpenCompactionConfig::new(
                 0,
                 0,
@@ -892,13 +867,6 @@ impl OpenOptionsBuilder {
         self
     }
 
-    /// Set the block-cache eviction policy.
-    #[must_use]
-    pub fn block_cache_policy(mut self, policy: BlockCachePolicy) -> Self {
-        self.cache.policy = policy;
-        self
-    }
-
     /// Set the cloud write policy.
     #[must_use]
     pub fn cloud_write_policy(mut self, policy: CloudWritePolicy) -> Self {
@@ -934,13 +902,6 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn fast_cloud_retries_for_testing(mut self) -> Self {
         self.retry_policy = crate::runtime::RuntimeRetryPolicy::fast_for_testing();
-        self
-    }
-
-    /// Set the recovery policy.
-    #[must_use]
-    pub fn recovery_policy(mut self, policy: RecoveryPolicy) -> Self {
-        self.recovery_policy = policy;
         self
     }
 
@@ -1106,7 +1067,7 @@ impl OpenOptionsBuilder {
 
     /// Override the CloudAsync drain budget used by deterministic shutdown
     /// fault-injection tests.
-    #[cfg(feature = "failpoints")]
+    #[cfg(any(feature = "internal-testing", test))]
     #[doc(hidden)]
     #[must_use]
     pub fn shutdown_cloud_drain_timeout_for_testing(mut self, timeout: Duration) -> Self {
@@ -1153,7 +1114,7 @@ impl OpenOptionsBuilder {
     /// the TTL. The holder's local validity stays monotonic, but a provider
     /// lease also checks its own document's expiry by this clock when it
     /// renews or publishes, so advancing a live holder's clock fences it.
-    #[cfg(feature = "internal-testing")]
+    #[cfg(any(feature = "internal-testing", test))]
     #[doc(hidden)]
     #[must_use]
     pub fn lease_clock_for_testing(mut self, clock: Arc<dyn crate::Clock>) -> Self {
@@ -1186,21 +1147,6 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn with_simulated_cloud_local_storage_budget(self, bytes: u64) -> Self {
         self.local_storage_budget(bytes)
-    }
-
-    fn validate_amortized_sync_floor(&self) -> MidgeResult<()> {
-        let Some(floor) = &self.amortized_sync_floor else {
-            return Ok(());
-        };
-        if matches!(
-            self.storage,
-            Storage::Cloud { .. } | Storage::CloudSimulated { .. }
-        ) {
-            return Err(MidgeError::InvalidArgument(
-                "amortized sync floor applies to local storage only; cloud storage keeps its own WAL durability".into(),
-            ));
-        }
-        floor.validate()
     }
 
     fn validate_open_timeout(&self) -> MidgeResult<()> {
@@ -1260,7 +1206,6 @@ impl OpenOptionsBuilder {
         let compression_policy = Self::derive_compression_policy(self.goal);
 
         self.compaction_levels.validate()?;
-        self.validate_amortized_sync_floor()?;
         self.write_backpressure.validate(
             l0_compaction_trigger + crate::config::DEFAULT_MAX_IMMUTABLE_MEMTABLES + 1,
             pools.memtable_flush_threshold.saturating_mul(2),
@@ -1268,9 +1213,7 @@ impl OpenOptionsBuilder {
 
         Ok(OpenOptions {
             handoff: self.handoff,
-            handoff_cache: None,
             handoff_cloud: None,
-            prepared: None,
             handoff_point: None,
             assigned_writer: None,
             cpu_budget,
@@ -1278,25 +1221,19 @@ impl OpenOptionsBuilder {
             flush_concurrency: self.flush_concurrency.unwrap_or(flush_workers),
             write_backpressure: self.write_backpressure,
             compaction_levels: self.compaction_levels,
-            amortized_sync_floor: self.amortized_sync_floor,
             storage: self.storage,
             goal: self.goal,
             memory_budget: self.memory_budget,
             cloud_wal_recovery_memory_budget: self.cloud_wal_recovery_memory_budget,
             shared_memory_budget: self.shared_memory_budget,
             workload: self.workload,
-            recovery_policy: self.recovery_policy,
             derived_memory_budget: total_memory,
             memtable: MemtableConfig {
                 size_limit: pools.memtable_size_limit,
                 flush_threshold: pools.memtable_flush_threshold,
                 transaction_pool_size: pools.transaction_memory_pool_size,
             },
-            cache: CachePolicyConfig::new(
-                crate::config::SST_BLOCK_SIZE,
-                pools.block_cache_size,
-                self.cache.policy,
-            ),
+            block_cache_size: pools.block_cache_size,
             compaction: crate::compaction::OpenCompactionConfig::new(
                 target_sst_size,
                 pools.compaction_memory_pool_size,

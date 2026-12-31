@@ -1,4 +1,4 @@
-//! Genuine Engine owner-lifetime regression, staged before producer hooks.
+//! The retained counter handle must observe real publication I/O without retaining the lease.
 
 #![cfg(feature = "internal-testing")]
 
@@ -87,7 +87,16 @@ fn should_release_actual_engine_lease_when_retained_checkpoint_metrics_outlive_s
     assert_eq!(counters.flush_committed_count, 1);
     assert!(counters.flush_committed_sst_bytes > 0);
     assert!(counters.flush_full_publication_elapsed_ns > 0);
-    assert!(counters.issued_bytes[0] > 0);
-    assert!(counters.issued_bytes[1] > 0);
+    // Prepare and settle each sync a manifest and an intent set. Only
+    // installation of the settled cut completes the flush checkpoint.
+    let [manifest, journal, intents] = counters.issued_bytes;
+    assert!(manifest > 0 && intents > 0);
+    assert_eq!(journal, 0);
+    assert_eq!(counters.returned_write_bytes, counters.issued_bytes);
+    assert_eq!(counters.snapshot_durable_count, 2);
+    assert_eq!(counters.snapshot_durable_bytes, manifest);
+    assert_eq!(counters.journal_durable_bytes, 0);
+    assert_eq!(counters.journal_append_attempts, 0);
+    assert_eq!(counters.checkpoint_attempts, 2);
     assert_eq!(counters.checkpoint_complete_count, 1);
 }

@@ -1,0 +1,200 @@
+use super::{
+    sweep::{Outcome, Sweep},
+    Tier, Writer,
+};
+use crate::selection::{remote::ControlStore, Genesis};
+use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult, OperationDeadline};
+use cntryl_midge_core::simulation::clock::SimulatedClock;
+use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
+use cntryl_midge_storage::object_store::{
+    Failure, Fate, Operation, RequestId, Schedule, SimulatedObjectStore,
+};
+use cntryl_midge_storage::StoragePrecondition;
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+
+const TABLE: [u8; 16] = [5; 16];
+const KEY: &str = "sst/retired.sst";
+const OBJECT: &str = "db/sst/retired.sst";
+const PINNED: &str = "sst/pinned.sst";
+const PAYLOAD: usize = 1024 * 1024 + 1024;
+
+struct Fixture {
+    provider: SimulatedObjectStore,
+    cloud: Arc<CloudStorage>,
+    memory: ResourceBudget,
+    writer: Writer,
+}
+
+impl Fixture {
+    fn new() -> MidgeResult<Self> {
+        let provider = SimulatedObjectStore::versioned(Schedule::Eager);
+        let cloud = Arc::new(CloudStorage::new(Arc::new(provider.process()), "db".into()));
+        let memory = ResourceBudget::new(32 * 1024 * 1024);
+        let store = ControlStore::new(
+            cloud.clone(),
+            [1; 16],
+            Arc::new(SimulatedClock::new()),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        )?
+        .with_catalog_budget(&memory);
+        let writer = store.initialize(
+            [2; 16],
+            Genesis {
+                database: [1; 16],
+                owner: [3; 16],
+                epoch: 1,
+                publication: [4; 16],
+                sequence_limit: 16,
+                segment_limit: 4,
+            },
+            &Self::deadline(),
+        )?;
+        Ok(Self {
+            provider,
+            cloud,
+            memory,
+            writer,
+        })
+    }
+
+    fn deadline() -> OperationDeadline {
+        OperationDeadline::from_budget(Duration::from_secs(5))
+    }
+
+    fn retire(
+        &mut self,
+        key: &str,
+        table: [u8; 16],
+        mut bytes: Vec<u8>,
+        reader: &Arc<()>,
+    ) -> MidgeResult<()> {
+        *bytes.last_mut().unwrap() ^= 1;
+        let digest = Sha256::digest(&bytes).into();
+        let deadline = Self::deadline();
+        let io = BlockingCloud::new(&self.cloud, &deadline);
+        io.put_with_precondition(key, bytes, &StoragePrecondition::IfAbsent)?;
+        let metadata = io.range_identity(key)?.expect("retired generation");
+        self.writer.retirement.defer(
+            0,
+            Tier::Table(table, Arc::downgrade(reader)),
+            key.into(),
+            metadata,
+            digest,
+        );
+        Ok(())
+    }
+
+    fn sweep(&mut self) -> Outcome {
+        let generation = self.writer.selected.generation;
+        let ready = self.writer.retirement.take_ready(generation);
+        Sweep::start(
+            self.writer.store.clone(),
+            self.writer.current.clone(),
+            generation,
+            ready,
+            self.writer.retirement.windows.clone(),
+            Self::deadline(),
+        )
+        .expect("retirement sweep")
+        .finish()
+    }
+
+    fn requests(&self, key: &str, operation: Operation) -> usize {
+        self.provider
+            .trace()
+            .into_iter()
+            .filter(|(id, _)| id.key == key && id.operation == operation)
+            .count()
+    }
+}
+
+#[test]
+fn should_resume_interrupted_retirement_without_deleting_a_pinned_or_changed_object(
+) -> MidgeResult<()> {
+    for replace in [false, true] {
+        // Arrange: another candidate stays pinned while the provider
+        // interrupts the second conditional range for this one.
+        let mut fixture = Fixture::new()?;
+        let reader = Arc::new(());
+        fixture.retire(PINNED, [6; 16], vec![6; 1024], &reader)?;
+        fixture.retire(KEY, TABLE, vec![5; PAYLOAD], &Arc::new(()))?;
+        fixture.provider.set_schedule(Schedule::Scripted(
+            [(
+                RequestId {
+                    operation: Operation::RangeRead,
+                    key: OBJECT.into(),
+                    occurrence: 1,
+                },
+                Fate::FailBefore(Failure::Timeout),
+            )]
+            .into(),
+        ));
+
+        // Act: requeue the interrupted candidate under fresh authority,
+        // optionally after the provider generation has changed.
+        let first = fixture.sweep();
+        assert_eq!(first.deleted, [] as [[u8; 16]; 0]);
+        assert_eq!(first.retry.len(), 1);
+        assert!(fixture.provider.object(OBJECT).is_some());
+        let replacement = vec![9; PAYLOAD];
+        if replace {
+            BlockingCloud::new(&fixture.cloud, &Fixture::deadline()).put_with_precondition(
+                KEY,
+                replacement.clone(),
+                &StoragePrecondition::None,
+            )?;
+        }
+        fixture.writer.retirement.pending.extend(first.retry);
+        let second = fixture.sweep();
+
+        // Assert: the pin survives both passes and the resumed attempt checks
+        // the exact version. A successful retry needs only the remaining tail.
+        assert!(fixture.provider.object("db/sst/pinned.sst").is_some());
+        assert_eq!(
+            fixture.requests("db/sst/pinned.sst", Operation::RangeRead),
+            0
+        );
+        assert_eq!(fixture.requests(OBJECT, Operation::Head), 3);
+        assert!(second.retry.is_empty());
+        if replace {
+            assert_eq!(second.deleted, [] as [[u8; 16]; 0]);
+            assert_eq!(fixture.requests(OBJECT, Operation::RangeRead), 2);
+            assert_eq!(fixture.requests(OBJECT, Operation::Delete), 0);
+            assert_eq!(fixture.provider.object(OBJECT), Some(replacement));
+        } else {
+            assert_eq!(second.deleted, [TABLE]);
+            assert_eq!(fixture.requests(OBJECT, Operation::RangeRead), 3);
+            assert_eq!(fixture.requests(OBJECT, Operation::Delete), 1);
+            assert!(fixture.provider.object(OBJECT).is_none());
+        }
+        drop((reader, fixture.writer));
+        assert_eq!(fixture.memory.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn should_reclaim_a_large_object_when_only_small_range_buffers_fit() -> MidgeResult<()> {
+    // Arrange: keep enough space for one 32 KiB window and its copies.
+    let mut fixture = Fixture::new()?;
+    let initial = fixture.memory.used();
+    fixture.retire(KEY, TABLE, vec![5; PAYLOAD], &Arc::new(()))?;
+    let pressure = fixture.memory.reserve(
+        fixture.memory.limit() - fixture.memory.used() - 128 * 1024,
+        "held by another operation",
+    )?;
+
+    // Act
+    let outcome = fixture.sweep();
+
+    // Assert
+    assert!(outcome.retry.is_empty());
+    assert_eq!(outcome.deleted, [TABLE]);
+    assert!(fixture.provider.object(OBJECT).is_none());
+    assert_eq!(fixture.requests(OBJECT, Operation::RangeRead), 33);
+    drop(pressure);
+    assert_eq!(fixture.memory.used(), initial);
+    Ok(())
+}

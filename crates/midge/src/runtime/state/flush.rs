@@ -60,13 +60,10 @@ impl RuntimeState {
             span,
             writer_epoch: self.writer_epoch,
             memtable,
-            sst_name: None,
-            sst_seq: None,
+            local_output: None,
             sequence,
             unlogged: Arc::new(std::mem::take(&mut cf_state.unlogged)),
             phase: ImmutableFlushPhase::Queued,
-            built: None,
-            mirror_phase: None,
             waiting_for_staging: None,
             failures: 0,
             retry: crate::runtime::retry_schedule::RetrySchedule::new(INITIAL_FLUSH_RETRY_BACKOFF),
@@ -114,35 +111,12 @@ impl RuntimeState {
         if flush.phase == ImmutableFlushPhase::RetryPending && !flush.retry.is_ready() {
             return None;
         }
-        flush.phase = if flush.built.is_some() {
+        flush.phase = if flush.local_output.is_some() {
             ImmutableFlushPhase::Publishing
         } else {
             ImmutableFlushPhase::Building
         };
         Some(flush.clone())
-    }
-
-    /// The files that compaction may take. A file belongs to its flush until
-    /// the flush settles: a retry publishes the same file again, and after a
-    /// crash its record is replayed. Settling starts compaction again.
-    pub(crate) fn compactable_files(
-        &self,
-    ) -> std::borrow::Cow<'_, [cntryl_midge_durability::metadata::FileMeta]> {
-        let files = &self.manifest.files;
-        let unsettled: Vec<&str> = self
-            .column_families
-            .values()
-            .flat_map(|family| &family.immutable_flushes)
-            .filter_map(|flush| flush.sst_name.as_deref())
-            .collect();
-        let is_unsettled = |file: &cntryl_midge_durability::metadata::FileMeta| {
-            unsettled.contains(&file.name.as_str())
-        };
-        if unsettled.is_empty() || !files.iter().any(is_unsettled) {
-            return files.as_slice().into();
-        }
-        let settled = files.iter().filter(|file| !is_unsettled(file));
-        settled.cloned().collect::<Vec<_>>().into()
     }
 
     /// A retained family head owns publication order even during backoff or
@@ -192,14 +166,6 @@ impl RuntimeState {
         flush.retry.defer_for(delay);
         self.flush_metrics.failures_total = self.flush_metrics.failures_total.saturating_add(1);
         Some(delay)
-    }
-
-    /// Leave a flush that cannot start yet queued, without counting a failure.
-    pub(crate) fn defer_flush_for(&mut self, flush_id: u64, wait: Duration) {
-        if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
-            flush.phase = ImmutableFlushPhase::RetryPending;
-            flush.retry.defer_for(wait.min(MAX_FLUSH_RETRY_BACKOFF));
-        }
     }
 
     pub(crate) fn defer_flush_until_staging_available(&mut self, flush_id: u64, bytes: u64) {
@@ -263,10 +229,6 @@ impl RuntimeState {
             table.retain_retired_charge(charge);
         }
         bytes
-    }
-
-    pub(crate) fn has_due_immutable_flush(&self) -> bool {
-        self.has_due_immutable_flush_matching(|_, _| true)
     }
 
     pub(crate) fn has_due_immutable_flush_matching(
@@ -350,6 +312,31 @@ impl RuntimeState {
 
     pub(crate) fn total_memtable_hard_limit(&self) -> usize {
         self.limits.memtable_flush_threshold.saturating_mul(2)
+    }
+
+    /// The family to flush so that the oldest WAL segment can retire. Until a
+    /// checkpoint has named it, take the family with the oldest unflushed row.
+    /// One such flush at a time: each result can name a different family.
+    pub(crate) fn history_pressure_flush_family(&self, blocker: Option<u32>) -> Option<u32> {
+        if self
+            .column_families
+            .values()
+            .any(|cf| !cf.immutable_flushes.is_empty())
+        {
+            return None;
+        }
+        let dirty = |cf_id: &u32| {
+            self.column_families
+                .get(cf_id)
+                .is_some_and(|cf| cf.memtable.size_bytes() > 0)
+        };
+        blocker.filter(dirty).or_else(|| {
+            self.column_families
+                .iter()
+                .filter(|(cf_id, _)| dirty(cf_id))
+                .min_by_key(|(cf_id, cf)| (cf.active_memtable_started_at_wal_bytes, **cf_id))
+                .map(|(cf_id, _)| *cf_id)
+        })
     }
 
     pub(crate) fn aggregate_pressure_flush_family(
@@ -489,13 +476,10 @@ impl RuntimeState {
         visit: &mut impl FnMut(u8) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         use crate::runtime::write_admission::{
-            PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY, PRESSURE_RUNTIME,
+            PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
         };
         if self.write_pressure.admission.hard_pending_limit() {
             visit(PRESSURE_COMPACTION_DEBT)?;
-        }
-        if self.write_pressure.stalled {
-            visit(PRESSURE_RUNTIME)?;
         }
         if self.l0_write_slot_unavailable(cf_id) {
             visit(PRESSURE_L0)?;
@@ -512,7 +496,7 @@ impl RuntimeState {
         if self.write_pressure.admission.hard_pending_limit() {
             return true;
         }
-        if self.write_pressure.stalled || self.is_total_memtable_hard_limit_exceeded() {
+        if self.is_total_memtable_hard_limit_exceeded() {
             return true;
         }
         self.column_families.keys().any(|cf_id| {
@@ -521,8 +505,7 @@ impl RuntimeState {
     }
 
     /// Why writes are hard-stalled right now, for the `midge.stall.reason`
-    /// attribute. Memory pressure is reported ahead of compaction debt, and
-    /// an externally set stall (cloud admission) last.
+    /// attribute. Memory pressure is reported ahead of compaction debt.
     pub(crate) fn hard_write_stall_reason(
         &self,
     ) -> Option<cntryl_midge_core::telemetry::names::StallReason> {
@@ -543,7 +526,7 @@ impl RuntimeState {
         {
             return Some(StallReason::Compaction);
         }
-        self.write_pressure.stalled.then_some(StallReason::Cloud)
+        None
     }
 
     #[cfg(test)]
@@ -558,26 +541,6 @@ impl RuntimeState {
 
     pub fn is_memory_mode(&self) -> bool {
         self.mode.persistence.is_memory()
-    }
-
-    pub fn recovery_policy(&self) -> cntryl_midge_durability::RecoveryPolicy {
-        self.recovery.policy
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_recovery_policy_for_test(
-        &mut self,
-        recovery_policy: cntryl_midge_durability::RecoveryPolicy,
-    ) {
-        self.recovery.policy = recovery_policy;
-    }
-
-    pub fn opened_in_salvage_mode(&self) -> bool {
-        self.recovery.opened_in_salvage_mode
-    }
-
-    pub fn mark_opened_in_salvage_mode(&mut self) {
-        self.recovery.opened_in_salvage_mode = true;
     }
 
     pub fn persistence_anomaly_detected(&self) -> bool {
@@ -606,14 +569,6 @@ impl RuntimeState {
         self.limits.compaction_config.enabled = enabled;
     }
 
-    pub fn write_stalled(&self) -> bool {
-        self.write_pressure.stalled
-    }
-
-    pub fn set_write_stalled(&mut self, stalled: bool) {
-        self.write_pressure.stalled = stalled;
-    }
-
     pub(crate) fn active_memtable_wal_segment_gap(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
@@ -639,14 +594,13 @@ impl RuntimeState {
 
     #[cfg(test)]
     pub(crate) fn next_flush_candidate(&self, rule: EventualFlush) -> Option<FlushCandidate> {
-        self.next_flush_candidate_skipping(rule, &HashSet::new(), None)
+        self.next_flush_candidate_skipping(rule, &HashSet::new())
     }
 
     pub(crate) fn next_flush_candidate_skipping(
         &self,
         rule: EventualFlush,
         attempted_cfs: &HashSet<cntryl_midge_core::types::ColumnFamilyId>,
-        oldest_shared: Option<&cntryl_midge_durability::wal::format::SealedFacts>,
     ) -> Option<FlushCandidate> {
         let retry_candidate = self
             .column_families
@@ -713,21 +667,6 @@ impl RuntimeState {
                     },
                 ),
             };
-        // Force the family preventing the oldest sealed member from retiring.
-        // A newer family's larger gap cannot help advance this prefix.
-        let pressured = self
-            .column_families
-            .values()
-            .any(|cf| cf.memtable.size_bytes() > 0 && gap_of(self, cf) >= limit);
-        if pressured {
-            if let Some(cf_id) = self.oldest_wal_blocking_family(oldest_shared) {
-                return self
-                    .column_families
-                    .get(&cf_id)
-                    .filter(|cf| cf.memtable.size_bytes() > 0 && !attempted_cfs.contains(&cf_id))
-                    .map(|_| FlushCandidate { cf_id, reason });
-            }
-        }
         self.column_families
             .iter()
             .filter(|(cf_id, _cf_state)| !attempted_cfs.contains(cf_id))
@@ -740,33 +679,6 @@ impl RuntimeState {
             })
             .max_by_key(|(cf_id, gap)| (*gap, std::cmp::Reverse(*cf_id)))
             .map(|(cf_id, _)| FlushCandidate { cf_id, reason })
-    }
-
-    /// A family the local manifest has not flushed through the oldest WAL
-    /// segment: the oldest published one when given, else the oldest sealed
-    /// local member.
-    pub(crate) fn oldest_wal_blocking_family(
-        &self,
-        oldest_shared: Option<&cntryl_midge_durability::wal::format::SealedFacts>,
-    ) -> Option<cntryl_midge_core::types::ColumnFamilyId> {
-        let facts = oldest_shared.or_else(|| {
-            self.wal
-                .history
-                .ledger()
-                .member_facts()
-                .next()
-                .and_then(|member| member.sealed.as_ref())
-        })?;
-        facts.max_seq_per_cf.iter().find_map(|&(cf, sequence)| {
-            let needs_flush = match self.manifest.flush_frontiers().get(cf) {
-                Ok(cntryl_midge_durability::metadata::FamilyFrontier::Live {
-                    through_sequence,
-                }) => sequence > through_sequence,
-                Ok(cntryl_midge_durability::metadata::FamilyFrontier::Dropped) => false,
-                Err(_) => true,
-            };
-            needs_flush.then_some(cf)
-        })
     }
 
     pub(crate) fn reinitialize_active_memtable_segment_tracking(&mut self) {
@@ -863,66 +775,5 @@ mod retention_tests {
             after.map(|candidate| candidate.reason),
             Some(FlushReason::SizeThreshold)
         );
-    }
-
-    #[test]
-    fn should_force_the_family_blocking_the_oldest_segment_before_a_larger_gap() {
-        // Arrange
-        let directory = tempfile::tempdir().unwrap();
-        let mut state = RuntimeState::new(directory.path().to_path_buf(), true);
-        state.limits.memtable_flush_threshold = 1024 * 1024;
-        state.limits.eventual_flush_segment_gap = 1;
-        let blocker = state.create_cf("blocker".into()).unwrap();
-        state.wal.history = crate::runtime::wal_history::WalHistory::in_memory(0);
-        let facts = cntryl_midge_durability::wal::format::SealedFacts {
-            link: cntryl_midge_durability::wal::format::ChainLink {
-                id: 1,
-                last_seq: 3,
-                digest: [1; 16],
-            },
-            record_count: 1,
-            data_len: 160,
-            max_seq_per_cf: vec![(blocker, 3)],
-        };
-        let rotation = state
-            .wal
-            .history
-            .prepare_rotation(facts.clone(), 4)
-            .unwrap();
-        state.wal.history.record_rotation(rotation).unwrap();
-        crate::runtime::wal_history::fixture::rotate_to(&mut state.wal.history, 10).unwrap();
-        for id in [0, blocker] {
-            state
-                .get_cf(id)
-                .unwrap()
-                .memtable
-                .put_with_seq(b"key".to_vec(), b"value".to_vec(), 3, None)
-                .unwrap();
-        }
-        state
-            .get_cf_mut(0)
-            .unwrap()
-            .active_memtable_started_in_segment = 1;
-        state
-            .get_cf_mut(blocker)
-            .unwrap()
-            .active_memtable_started_in_segment = 9;
-
-        // Act
-        let candidate = state
-            .next_flush_candidate(EventualFlush::SegmentGap)
-            .unwrap();
-
-        // Assert
-        assert_eq!(candidate.cf_id, blocker);
-        assert_eq!(candidate.reason, FlushReason::WalSegmentGap);
-        // Act: cloud acknowledgement has already retired the local cache.
-        state.wal.history.retire_below(10).unwrap();
-        let cloud_candidate = state
-            .next_flush_candidate_skipping(EventualFlush::SegmentGap, &HashSet::new(), Some(&facts))
-            .unwrap();
-
-        // Assert: the persisted remote summary still targets the same blocker.
-        assert_eq!(cloud_candidate.cf_id, blocker);
     }
 }

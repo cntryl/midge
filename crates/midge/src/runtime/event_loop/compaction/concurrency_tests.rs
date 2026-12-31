@@ -1,153 +1,16 @@
 //! Real loop-owned compute, publication and recovery with independent jobs.
+use super::test_fixture::{ConcurrentFixture, HANG_LIMIT};
 use super::*;
-use crate::runtime::{ResponseRouter, RuntimeConfig, RuntimeMsg, RuntimeState};
-use cntryl_midge_core::types::EntryType;
-use cntryl_midge_durability::lease::PrimaryLease as _;
-use cntryl_midge_table::sst::{FsSstFactoryIo, SstFactory as _};
+use crate::runtime::RuntimeMsg;
+use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_table::memtable::SkipListMemtable;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 mod capture_queue_tests;
 mod moves_tests;
 mod publication_queue_tests;
 
-/// Only ends a test that hangs. A slow machine does not reach it.
-const HANG_LIMIT: Duration = Duration::from_mins(2);
-
-struct ConcurrentFixture {
-    event_loop: EventLoop,
-    workers: crossbeam::channel::Receiver<RuntimeMsg>,
-    requests: crossbeam::channel::Receiver<RuntimeMsg>,
-    guard: cntryl_midge_durability::lease::LeaseGuard,
-    lease: Arc<cntryl_midge_durability::lease::FileSystemLease>,
-    directory: tempfile::TempDir,
-}
-
 impl ConcurrentFixture {
-    fn new(memory: usize, debt: bool) -> MidgeResult<Self> {
-        let directory = tempfile::tempdir()?;
-        let fs = cntryl_midge_core::io::real::test_root(directory.path());
-        cntryl_midge_durability::metadata::ensure_or_create_format_marker(&fs, directory.path())?;
-        cntryl_midge_durability::metadata::ManifestPersistence::save_with_fs(
-            &fs,
-            &cntryl_midge_durability::metadata::Manifest::default(),
-        )
-        .map_err(MidgeError::Internal)?;
-        let lease = Arc::new(cntryl_midge_durability::lease::FileSystemLease::new(
-            directory.path(),
-            false,
-        )?);
-        let guard = Arc::clone(&lease).try_acquire()?;
-        let state = RuntimeState::new_in_epoch(directory.path(), false, lease.epoch());
-        let (completed, workers) = crossbeam::channel::unbounded();
-        let config = RuntimeConfig {
-            compaction_concurrency: 2,
-            flush_concurrency: 2,
-            compaction_memory_limit: memory,
-            background_compaction: debt,
-            writer_epoch: lease.epoch(),
-            leader_store: lease.get_leader_store(),
-            leader_holder_id: Some(lease.holder_id()),
-            lease_validity: Some(lease.lease_validity()),
-            ..RuntimeConfig::default()
-        };
-        let mut event_loop = EventLoop::new(
-            state,
-            false,
-            Arc::new(ResponseRouter::new()),
-            config,
-            crate::runtime::event_loop::FlushWorkerMode::Background(completed),
-        )?;
-        let factory = Arc::new(FsSstFactoryIo::new(
-            cntryl_midge_core::io::subdirectory(Arc::clone(&event_loop.state.fs), "sst"),
-            64 * 1024,
-        ));
-        let mut config = crate::compaction::LeveledCompactionConfig::default();
-        if debt {
-            config.l1_target_size = 1;
-            config.level_multiplier = 1;
-        }
-        let mut actor = crate::runtime::actors::CompactionActor::new_with_config(factory, config);
-        // These fixtures exercise physical compute rather than a legal
-        // metadata-only move of their tiny disjoint immutable sources.
-        actor.set_execution_limits(128, memory);
-        actor.configure_concurrency(2)?;
-        actor.configure_work_target(None);
-        event_loop.actors.compaction_actor = actor;
-        Ok(Self {
-            event_loop,
-            workers,
-            requests: crossbeam::channel::never(),
-            guard,
-            lease,
-            directory,
-        })
-    }
-
-    fn file(
-        &mut self,
-        level: u32,
-        generation: u64,
-        key: &[u8],
-        value: &[u8],
-        sequence: u64,
-    ) -> MidgeResult<String> {
-        let name = cntryl_midge_core::cloud_layout::file_name(0, level, generation);
-        let factory = FsSstFactoryIo::new(
-            cntryl_midge_core::io::subdirectory(Arc::clone(&self.event_loop.state.fs), "sst"),
-            64 * 1024,
-        )
-        .with_compression_policy(cntryl_midge_core::codec::CompressionPolicy::Fixed(
-            cntryl_midge_core::codec::CompressionAlgo::None,
-        ));
-        let mut writer = factory.create()?;
-        writer.add_sorted_with_meta(key, Some(value), sequence, EntryType::Put, None)?;
-        let finalized = writer
-            .finish_to_path_with_summary(std::path::Path::new(&name))?
-            .unwrap();
-        let summary = finalized.summary.unwrap();
-        self.event_loop.state.manifest.test_mut().files.push(
-            cntryl_midge_durability::metadata::FileMeta {
-                name: name.clone(),
-                level,
-                cf_id: 0,
-                sst_seq: generation,
-                size_bytes: finalized.size_bytes,
-                content_crc32c: Some(finalized.content_crc32c),
-                smallest_key: Some(summary.smallest_key),
-                largest_key: Some(summary.largest_key),
-                smallest_seq: Some(summary.smallest_seq),
-                largest_seq: Some(summary.largest_seq),
-                key_bounds_complete: true,
-                ..Default::default()
-            },
-        );
-        Ok(name)
-    }
-
-    fn persist(&mut self) -> MidgeResult<()> {
-        let sequence = self
-            .event_loop
-            .state
-            .manifest
-            .files
-            .iter()
-            .filter_map(|file| file.largest_seq)
-            .max()
-            .unwrap_or(0);
-        let mut value = serde_json::to_value(&*self.event_loop.state.manifest).unwrap();
-        value["flushed_through"][0]["through_sequence"] = sequence.into();
-        *self.event_loop.state.manifest.test_mut() = serde_json::from_value(value).unwrap();
-        self.event_loop.state.sequence = sequence;
-        self.event_loop.state.applied_sequence = sequence;
-        cntryl_midge_durability::metadata::ManifestPersistence::save_with_fs(
-            &self.event_loop.state.fs,
-            &self.event_loop.state.manifest,
-        )
-        .map_err(MidgeError::Internal)?;
-        self.event_loop.publish_snapshot();
-        Ok(())
-    }
-
     fn plan(&self, name: &str, source: u32, target: u32) -> crate::compaction::CompactionPlan {
         let cf_id = self
             .event_loop
@@ -164,35 +27,18 @@ impl ConcurrentFixture {
         plan
     }
 
-    fn assert_rows(&mut self, rows: &[(&[u8], &[u8])]) -> MidgeResult<()> {
-        let snapshot = self
-            .event_loop
-            .create_read_snapshot(0)
-            .expect("default family snapshot");
-        let sequence = self.event_loop.state.applied_sequence;
-        for &(key, value) in rows {
-            assert_eq!(snapshot.get(key, sequence)?.as_deref(), Some(value));
-        }
-        let mut expected: Vec<_> = rows
-            .iter()
-            .map(|(key, value)| (key.to_vec(), value.to_vec()))
-            .collect();
-        expected.sort_unstable();
-        assert_eq!(snapshot.range_scan(b"", b"", sequence)?, expected);
-        Ok(())
-    }
-
     fn sst_files(&self) -> MidgeResult<std::collections::BTreeSet<String>> {
         let mut names = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(self.directory.path().join("sst"))? {
-            names.insert(entry?.file_name().to_string_lossy().into_owned());
+        for entry in std::fs::read_dir(self.directory.path())? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
+            {
+                names.insert(name);
+            }
         }
         Ok(names)
-    }
-
-    fn progress(&mut self) {
-        self.event_loop
-            .run_turn_for_test(&self.workers, &self.requests);
     }
 
     fn next_compute(&mut self, held: &HeldComputes) -> std::thread::ThreadId {
@@ -209,78 +55,16 @@ impl ConcurrentFixture {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-
-    fn drain(&mut self) {
-        let deadline = Instant::now() + HANG_LIMIT;
-        while self.event_loop.actors.compaction_actor.active_count() > 0
-            || self
-                .event_loop
-                .publication
-                .compaction_publication
-                .is_active()
-        {
-            assert!(
-                Instant::now() < deadline,
-                "all accepted compute/publication owners must settle"
-            );
-            self.progress();
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    fn restart(self, rows: &[(&[u8], &[u8])]) -> MidgeResult<()> {
-        let Self {
-            event_loop,
-            guard,
-            lease,
-            directory,
-            ..
-        } = self;
-        drop(event_loop);
-        guard.release();
-        lease.release()?;
-        let mut reopened = crate::Engine::open(
-            crate::OpenOptions::local(directory.path())
-                .background_compaction(false)
-                .compaction_concurrency(2)
-                .build()?,
-        )?;
-        let cf = reopened.get_column_family("default").unwrap();
-        let transaction = reopened.begin_tx(cf.id(), crate::TransactionMode::ReadOnly)?;
-        for &(key, value) in rows {
-            assert_eq!(transaction.get(key)?.as_deref(), Some(value));
-        }
-        let scanned = transaction.scan(&crate::Query::new())?.try_collect()?;
-        let mut expected: Vec<_> = rows
-            .iter()
-            .map(|(key, value)| (key.to_vec(), value.to_vec()))
-            .collect();
-        expected.sort_unstable();
-        assert_eq!(
-            scanned
-                .into_iter()
-                .map(|(key, value)| (key.to_vec(), value.to_vec()))
-                .collect::<Vec<_>>(),
-            expected
-        );
-        drop(transaction);
-        reopened.shutdown(HANG_LIMIT)?;
-        Ok(())
-    }
 }
 
 fn cursor_fixture() -> MidgeResult<ConcurrentFixture> {
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
-    let factory = Arc::new(FsSstFactoryIo::new(
-        cntryl_midge_core::io::subdirectory(Arc::clone(&fixture.event_loop.state.fs), "sst"),
-        64 * 1024,
-    ));
     let config = crate::compaction::LeveledCompactionConfig {
         l1_target_size: 1,
         level_multiplier: 1_000_000,
         ..Default::default()
     };
-    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(factory, config);
+    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(config);
     actor.set_execution_limits(128, 16 * 1024 * 1024);
     actor.configure_concurrency(2)?;
     fixture.event_loop.actors.compaction_actor = actor;
@@ -297,6 +81,16 @@ fn should_advance_inner_compaction_across_key_space_when_lower_keys_are_reintrod
         fixture.file(1, generation, key, b"value", generation)?;
     }
     fixture.persist()?;
+    let cold_tail = fixture
+        .event_loop
+        .state
+        .manifest
+        .files
+        .iter()
+        .find(|file| file.sst_seq == 5)
+        .unwrap()
+        .name
+        .clone();
     let first = fixture
         .event_loop
         .actors
@@ -319,9 +113,7 @@ fn should_advance_inner_compaction_across_key_space_when_lower_keys_are_reintrod
 
     // Assert
     assert!(
-        next.source_files
-            .iter()
-            .any(|name| name == &cntryl_midge_core::cloud_layout::file_name(0, 1, 5)),
+        next.source_files.iter().any(|name| name == &cold_tail),
         "cold tail was not selected: {:?}",
         next.source_files
     );
@@ -383,15 +175,11 @@ fn should_keep_compaction_retryable_when_cursor_admission_exceeds_memory_budget(
     // Arrange: the file is real and eligible, but the cursor cannot be charged.
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let mut fixture = ConcurrentFixture::new(64, false)?;
-    let factory = Arc::new(FsSstFactoryIo::new(
-        cntryl_midge_core::io::subdirectory(Arc::clone(&fixture.event_loop.state.fs), "sst"),
-        64 * 1024,
-    ));
     let config = crate::compaction::LeveledCompactionConfig {
         l1_target_size: 1,
         ..Default::default()
     };
-    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(factory, config);
+    let mut actor = crate::runtime::actors::CompactionActor::new_with_config(config);
     actor.set_execution_limits(128, 64);
     fixture.event_loop.actors.compaction_actor = actor;
     let source = fixture.file(1, 1, b"a", b"value", 1)?;
@@ -456,7 +244,7 @@ fn should_preserve_l0_level_order_when_an_overlapping_job_is_owned() -> MidgeRes
         .iter()
         .filter(|file| file.level == 0)
         .collect();
-    assert!(selected.contains(&cntryl_midge_core::cloud_layout::file_name(0, 0, 1)));
+    assert!(selected.contains(&l0.iter().find(|file| file.sst_seq == 1).unwrap().name));
     for older in l0.iter().filter(|file| !selected.contains(&file.name)) {
         for newer in l0.iter().filter(|file| selected.contains(&file.name)) {
             assert!(
@@ -614,14 +402,18 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
 #[test]
 fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_gate(
 ) -> MidgeResult<()> {
-    // Arrange: the new manifest is installed, so the compute slot is free, and
-    // the last publication phase is out with the publisher, so the gate is too.
+    // Arrange
+    // Hold the shared workspace after compute. The pending publication
+    // releases the gate while its verified outputs await admission.
     let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
     fixture.file(0, 1, b"key", b"old", 1)?;
     fixture.file(0, 2, b"key", b"new", 2)?;
     fixture.persist()?;
     let event_loop = &mut fixture.event_loop;
     event_loop.routing.runtime_response_timeout = HANG_LIMIT;
+    let memory = ResourceBudget::new(1024 * 1024).with_contention_errors();
+    event_loop.publication.capture_memory = memory.clone();
+    let held = memory.reserve(memory.limit(), "held publication workspace")?;
     let request_id = 91_714;
     let response =
         event_loop
@@ -629,30 +421,16 @@ fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_ga
             .router
             .register_at_for_test(request_id, "CompactAll", Instant::now());
     CompactionCoordinator::compact_all(event_loop, request_id);
-    let deadline = Instant::now() + HANG_LIMIT;
-    while event_loop
-        .publication
-        .compaction_publication
-        .get()
-        .is_none_or(|pending| pending.expected_phase != CompactionPublishPhase::IntentCleared)
-    {
-        assert!(Instant::now() < deadline, "the last phase must start");
-        event_loop.reap_compaction_compute_results();
-        let phase = event_loop
-            .publication
-            .compaction_publish_result_rx
-            .try_recv();
-        if let Ok(completion) = phase {
-            CompactionCoordinator::handle_publication_completion(event_loop, completion);
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(!event_loop.compaction_compute_owned());
+    capture_queue_tests::wait_for_capture_retry(&mut fixture);
+    let event_loop = &mut fixture.event_loop;
+    let pending = event_loop.publication.compaction_publication.get().unwrap();
+    assert!(!pending.outputs.is_empty());
     assert!(!event_loop.publication.publication_gate.is_active());
 
     // Act
     CompactionCoordinator::resume_manual_compaction_if_ready(event_loop);
     let early = response.try_recv();
+    drop(held);
     fixture.drain();
 
     // Assert
@@ -728,14 +506,15 @@ fn should_admit_large_rewrite_when_a_sibling_uses_little_shared_memory() -> Midg
 
     // Assert
     let files = &fixture.event_loop.state.manifest.files;
-    assert!(files
-        .iter()
-        .all(|file| file.name != large && file.name != small));
-    let (_, peak) = fixture
-        .event_loop
-        .actors
-        .compaction_actor
-        .shared_memory_usage();
+    let actor = &fixture.event_loop.actors.compaction_actor;
+    let (used, peak) = actor.shared_memory_usage();
+    for retired in [large, small] {
+        assert!(
+            files.iter().all(|file| file.name != retired),
+            "rewrite retained {retired} with {used} bytes in use and {peak} at peak"
+        );
+    }
+    assert_eq!(used, actor.cursor_memory_usage());
     assert!((512 * 1024..=1024 * 1024).contains(&peak));
     fail::remove("midge::compaction::before_compute");
     drop(held);
@@ -857,15 +636,6 @@ fn should_recover_published_disjoint_jobs_when_both_compute_workers_are_held() -
             .state
             .active_compactions
             .load(Ordering::Acquire),
-        2
-    );
-    assert_eq!(
-        fixture
-            .event_loop
-            .actors
-            .compaction_actor
-            .protected_output_generations()
-            .len(),
         2
     );
     held.release.send(()).unwrap();

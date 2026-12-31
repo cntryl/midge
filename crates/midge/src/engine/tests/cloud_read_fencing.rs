@@ -1,5 +1,19 @@
 use super::*;
 use crate::engine::api::{IteratorState, Query};
+use cntryl_midge_core::simulation::clock::SimulatedClock;
+
+/// A local holder has a separate heartbeat. A selected cloud holder reads
+/// its grant directly and fences on expiry even before another notification.
+pub(super) fn expire_writer(engine: &Engine, clock: &SimulatedClock) {
+    if let Some(heartbeat) = &engine.lease_state.heartbeat {
+        let mut heartbeat = heartbeat.lock().unwrap();
+        heartbeat.stop();
+        let validity = heartbeat.validity_for_test().unwrap();
+        validity.expire_for_test();
+        assert!(heartbeat.is_healthy());
+    }
+    clock.advance(Duration::from_hours(1));
+}
 
 #[test]
 fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notification(
@@ -7,8 +21,11 @@ fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notificatio
     // Arrange: the same expired local lease remains a readable control.
     for cloud in [false, true] {
         let directory = tempfile::tempdir()?;
+        let clock = SimulatedClock::new();
         let options = if cloud {
-            OpenOptions::cloud_simulated(directory.path(), "read-fence", "db").build()?
+            OpenOptions::cloud_simulated(directory.path(), "read-fence", "db")
+                .lease_clock_for_testing(Arc::new(clock.clone()))
+                .build()?
         } else {
             OpenOptions::local(directory.path()).build()?
         };
@@ -33,23 +50,15 @@ fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notificatio
         assert_eq!(frozen.get(b"a")?.as_deref(), Some(b"one".as_slice()));
         assert_eq!(forward.next().unwrap()?.0.as_ref(), b"a");
 
-        // Act: stop notification and expire only the shared monotonic authority.
-        let heartbeat = engine.lease_state.heartbeat.as_ref().unwrap();
-        let validity = {
-            let mut guard = heartbeat.lock().unwrap();
-            guard.stop();
-            guard.validity_for_test().unwrap()
-        };
+        // Act: expire authority during the fold, without notifying the scan.
         let mut visits = 0;
         let folded: MidgeResult<()> = active.try_fold_scan(&Query::new(), (), |(), _, _| {
             visits += 1;
-            validity.expire_for_test();
+            if visits == 1 {
+                expire_writer(&engine, &clock);
+            }
             Ok(std::ops::ControlFlow::Continue(()))
         });
-        assert!(
-            heartbeat.lock().unwrap().is_healthy(),
-            "no watchdog notification is involved"
-        );
 
         // Assert: cached, own-write, missing and pre-created lazy paths agree.
         if cloud {
@@ -104,8 +113,11 @@ fn should_fence_scan_instead_of_ending_range_when_authority_expires_after_last_r
 ) -> MidgeResult<()> {
     // Arrange: a cloud scan that has already returned every row of its range.
     let directory = tempfile::tempdir()?;
+    let clock = SimulatedClock::new();
     let engine = Engine::open(
-        OpenOptions::cloud_simulated(directory.path(), "read-fence-tail", "db").build()?,
+        OpenOptions::cloud_simulated(directory.path(), "read-fence-tail", "db")
+            .lease_clock_for_testing(Arc::new(clock.clone()))
+            .build()?,
     )?;
     let cf = engine.get_column_family("default").unwrap();
     let mut seed = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
@@ -126,20 +138,10 @@ fn should_fence_scan_instead_of_ending_range_when_authority_expires_after_last_r
 
     // Act: expire authority inside the final callback, with no further
     // iterator advance to detect the loss after a successful break.
-    let mut heartbeat = engine
-        .lease_state
-        .heartbeat
-        .as_ref()
-        .unwrap()
-        .lock()
-        .unwrap();
-    heartbeat.stop();
-    let validity = heartbeat.validity_for_test().unwrap();
-    drop(heartbeat);
     let folded: MidgeResult<usize> =
         active.try_fold_scan(&Query::new().limit(1), 0, |count, key, value| {
             assert_eq!((key, value), (b"a".as_slice(), b"one".as_slice()));
-            validity.expire_for_test();
+            expire_writer(&engine, &clock);
             Ok(std::ops::ControlFlow::Break(count + 1))
         });
 

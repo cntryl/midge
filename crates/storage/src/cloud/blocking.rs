@@ -13,6 +13,7 @@ use super::{
 use cntryl_midge_core::{MidgeError, MidgeResult, OperationDeadline};
 use std::sync::mpsc::RecvTimeoutError;
 
+#[derive(Clone)]
 pub struct BlockingCloud<'a> {
     cloud: &'a CloudStorage,
     deadline: &'a OperationDeadline,
@@ -66,6 +67,11 @@ impl<'a> BlockingCloud<'a> {
             Ok(event) => match extract(event) {
                 Some(CloudOutcome::Ok(value)) => Ok(Some(value)),
                 Some(CloudOutcome::Err(error)) if is_not_found_error(&error) => Ok(None),
+                Some(CloudOutcome::Err(error)) if error.is_precondition_failed() => {
+                    Err(MidgeError::WriteConflict(format!(
+                        "cloud {operation} '{key}' lost its version"
+                    )))
+                }
                 Some(CloudOutcome::Err(error)) => Err(contextualize_operation_error(
                     &error,
                     format_args!("cloud {operation} '{key}' failed"),
@@ -226,12 +232,30 @@ impl<'a> BlockingCloud<'a> {
         key: &str,
         identity: ObjectMetadata,
     ) -> MidgeResult<Option<Vec<u8>>> {
+        self.get_identity_slice(key, 0..identity.size, identity)
+    }
+
+    /// Fetch one bounded slice of a pinned object within this operation's deadline.
+    ///
+    /// # Errors
+    /// Refuses an invalid extent or provider identity mismatch.
+    pub fn get_identity_slice(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+        identity: ObjectMetadata,
+    ) -> MidgeResult<Option<Vec<u8>>> {
+        if range.start >= range.end || range.end > identity.size {
+            return Err(MidgeError::InvalidArgument(
+                "invalid cloud object slice".into(),
+            ));
+        }
         let deadline = self.begin("range", key)?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.cloud.reads.read(
             &self.cloud.full_path(key),
             CloudReadOptions::default()
-                .with_range(0..identity.size, identity)
+                .with_range(range, identity)
                 .with_request_options(
                     CloudRequestOptions::default()
                         .with_deadline(deadline)
@@ -325,13 +349,52 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
+    /// Create one object from a file in bounded parts. A success without a
+    /// receipt proves no content, so the caller must read the object back.
+    pub fn put_immutable_file(
+        &self,
+        key: &str,
+        source: crate::StorageFileUpload,
+    ) -> MidgeResult<()> {
+        use crate::{StorageBackend, StoragePrecondition, StorageRequest};
+        let deadline = self.begin("immutable file put", key)?;
+        let timeout = self.remaining(&deadline, "immutable file put", key)?;
+        let mut request = StorageRequest::new(key, deadline, timeout)
+            .with_precondition(StoragePrecondition::IfAbsent);
+        request.reservation.clone_from(&self.reservation);
+        let (size, checksum) = (source.size, source.content_crc32c);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud
+            .record_direct_upload(usize::try_from(size).unwrap_or(usize::MAX));
+        self.cloud
+            .submit_file_write_receipt_request(request, source, tx);
+        match rx.recv_timeout(self.remaining(&deadline, "immutable file put", key)?) {
+            Ok(Ok(Some(receipt))) if !receipt.matches_identity(size, checksum) => {
+                Err(MidgeError::Corruption(format!(
+                    "immutable cloud file PUT '{key}' differs from its source"
+                )))
+            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(MidgeError::OutcomeUnknown(format!(
+                "immutable cloud file PUT '{key}' has no positive terminal reply: {error}"
+            ))),
+            Err(error) => Err(MidgeError::OutcomeUnknown(format!(
+                "immutable cloud file PUT '{key}' callback could not prove completion: {error}"
+            ))),
+        }
+    }
+
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn put_with_headers(
         &self,
         key: &str,
         data: Vec<u8>,
-        mut headers: Vec<(String, String)>,
+        headers: Vec<(String, String)>,
     ) -> MidgeResult<()> {
+        self.put(key, data, headers)
+    }
+
+    fn put(&self, key: &str, data: Vec<u8>, mut headers: Vec<(String, String)>) -> MidgeResult<()> {
         let deadline = self.begin("put", key)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let timeout = self.remaining(&deadline, "put", key)?;
@@ -342,6 +405,9 @@ impl<'a> BlockingCloud<'a> {
         match event {
             Ok(CloudEvent::Put { result, .. }) => match result {
                 CloudOutcome::Ok(()) => Ok(()),
+                CloudOutcome::Err(error) if error.is_precondition_failed() => Err(
+                    MidgeError::WriteConflict(format!("cloud put '{key}' lost its precondition")),
+                ),
                 CloudOutcome::Err(error) => Err(contextualize_operation_error(
                     &error,
                     format_args!("cloud put '{key}' failed"),
@@ -360,7 +426,31 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
-    #[cfg(any(test, feature = "internal-testing"))]
+    /// Delete the object only while it still has this identity. GCS compares
+    /// the generation. S3 and Azure compare the `ETag`, which can recur for
+    /// identical bytes. Use it only for a key that nothing can select again,
+    /// such as one with a random or never reused ID.
+    /// In a versioned S3 bucket this retires the current object by creating a
+    /// delete marker. Lifecycle rules govern retention of its older versions.
+    ///
+    /// # Errors
+    /// Reports a changed object and provider failures.
+    pub fn delete_matching(&self, key: &str, metadata: ObjectMetadata) -> MidgeResult<()> {
+        use crate::StoragePrecondition;
+        let deadline = self.begin("delete", key)?;
+        let mut headers = StoragePrecondition::IfMatch(metadata)
+            .headers()
+            .map_err(|error| MidgeError::Internal(error.to_string()))?;
+        super::set_request_timeout_header(&mut headers, self.remaining(&deadline, "delete", key)?);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud.submit_delete_with_headers(key, headers, tx);
+        self.wait(&rx, &deadline, "delete", key, |event| match event {
+            CloudEvent::Delete { result, .. } => Some(result),
+            _ => None,
+        })
+        .map(drop)
+    }
+
     pub fn put_with_precondition(
         &self,
         key: &str,
@@ -370,6 +460,6 @@ impl<'a> BlockingCloud<'a> {
         let headers = precondition
             .headers()
             .map_err(|error| MidgeError::Internal(error.to_string()))?;
-        self.put_with_headers(key, data, headers)
+        self.put(key, data, headers)
     }
 }

@@ -74,29 +74,28 @@ impl EventLoop {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         mut visit: impl FnMut(u8) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::runtime::write_admission::{
-            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_PENDING, PRESSURE_UPLOAD_STALLED,
-        };
+        use crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY;
         self.state.visit_write_pressure(cf_id, &mut visit)?;
-        let cloud = &self.actors.cloud_coordinator;
-        if !cloud.cloud_wal.backlog().is_empty() {
-            visit(PRESSURE_CLOUD_PENDING)?;
-        }
-        if let Some(storage) = &cloud.hybrid_storage {
-            if storage.write_capacity_stalled(|| {
-                (!self.wal_group_in_flight()).then(|| {
-                    self.actors
-                        .wal_actor
-                        .reclaimable_cloud_wal_bytes(&self.state)
-                })
-            }) {
-                visit(PRESSURE_CLOUD_CAPACITY)?;
-            }
-            if storage.is_wal_upload_stalled(cloud.held_uploads()) {
-                visit(PRESSURE_UPLOAD_STALLED)?;
-            }
+        if self.cloud_capacity_stalled() {
+            visit(PRESSURE_CLOUD_CAPACITY)?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Whether the local disk budget of a cloud database refuses new writes.
+    pub(super) fn cloud_capacity_stalled(&self) -> bool {
+        self.actors
+            .wal_actor
+            .storage_budget()
+            .is_some_and(|storage| {
+                storage.write_capacity_stalled(|| {
+                    (!self.wal_group_in_flight()).then(|| {
+                        self.actors
+                            .wal_actor
+                            .reclaimable_cloud_wal_bytes(&self.state)
+                    })
+                })
+            })
     }
 
     pub(super) fn write_pressure_mask(
@@ -376,9 +375,7 @@ impl EventLoop {
                 "midge::runtime::strict_group_before_collect"
             );
         }
-        let limit = if coalescing_key.durability_policy
-            == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
-        {
+        let limit = if self.actors.wal_actor.is_cloud_async() {
             max.min(EXPLICIT_TRANSACTION_COALESCE_TARGET)
         } else {
             max
@@ -469,6 +466,12 @@ impl EventLoop {
         msg: RuntimeMsg,
         batch: &mut CoalescedTransactionBatch,
     ) -> bool {
+        // Finish the current prefix before changing its grant. The next
+        // dispatch reserves for this request in FIFO order.
+        if self.cache_grant_needed(&msg).is_some() {
+            self.routing.pending_msg = Some(msg);
+            return false;
+        }
         match msg {
             RuntimeMsg::ApplyTransaction {
                 request_id,
@@ -546,8 +549,10 @@ impl EventLoop {
         &mut self,
         mut batch: CoalescedTransactionBatch,
     ) -> usize {
-        let retained =
-            crate::runtime::actors::wal::WalActor::prepared_retained_bytes(&batch.prepared);
+        let retained = crate::runtime::actors::wal::WalActor::prepared_retained_bytes(
+            &batch.prepared,
+            self.state.wal.selected.is_some(),
+        );
         let policy = batch.coalescing_key.durability_policy;
         if self.supports_detached_commit(policy)
             && retained <= super::wal_pipeline::MAX_INFLIGHT_GROUP_BYTES
@@ -643,10 +648,7 @@ impl EventLoop {
             );
         }
 
-        if coalescing_key.durability_policy
-            == cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync
-            && failure.is_none()
-        {
+        if self.actors.wal_actor.is_cloud_async() && failure.is_none() {
             // A continuously queued writer must still yield at a cloud seal boundary.
             self.drain_auto_flush_memtables();
             self.maybe_flush_cloud_async_wal();

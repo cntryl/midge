@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod owners;
+mod speculative;
 use owners::Owners;
 #[doc(hidden)]
 pub use owners::ReservationOwner;
+#[doc(hidden)]
+pub use speculative::IdleReadAhead;
 
 /// Source of pool identities. A pool id is never reused within a process, so a
 /// failure cannot be attributed to a different pool after the original is
@@ -33,6 +36,7 @@ struct ResourceBudgetInner {
     parent: Option<ResourceBudget>,
     parent_headroom: usize,
     owners: OnceLock<Arc<Owners>>,
+    read_ahead: OnceLock<speculative::ReadAhead>,
 }
 
 /// Measure serialized output without allocating a staging buffer.
@@ -57,6 +61,7 @@ impl std::io::Write for ByteCounter {
 pub struct ResourceBudget {
     inner: Arc<ResourceBudgetInner>,
     report_contention: bool,
+    read_ahead_scope: speculative::Scope,
     owner: Option<u8>,
 }
 
@@ -72,8 +77,10 @@ impl ResourceBudget {
                 parent: None,
                 parent_headroom: 0,
                 owners: OnceLock::new(),
+                read_ahead: OnceLock::new(),
             }),
             report_contention: false,
+            read_ahead_scope: speculative::Scope::Own,
             owner: None,
         }
     }
@@ -106,8 +113,10 @@ impl ResourceBudget {
                 parent: Some(self.clone()),
                 parent_headroom: headroom,
                 owners: self.inner.owners.clone(),
+                read_ahead: OnceLock::new(),
             }),
             report_contention: false,
+            read_ahead_scope: speculative::Scope::Own,
             owner: self.owner,
         }
     }
@@ -134,6 +143,18 @@ impl ResourceBudget {
     }
 
     pub fn reserve(
+        &self,
+        bytes: usize,
+        resource: &'static str,
+    ) -> MidgeResult<ResourceReservation> {
+        let result = self.try_reserve(bytes, resource);
+        if result.is_err() && self.reclaim_read_ahead() {
+            return self.try_reserve(bytes, resource);
+        }
+        result
+    }
+
+    fn try_reserve(
         &self,
         bytes: usize,
         resource: &'static str,
@@ -406,7 +427,7 @@ impl ResourceReservation {
         })
     }
     pub fn reserve_related(&self, bytes: usize, resource: &'static str) -> MidgeResult<Self> {
-        self.budget.reserve(bytes, resource)
+        self.budget.reserve_related(bytes, resource)
     }
 
     pub fn bytes(&self) -> usize {

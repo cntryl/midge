@@ -98,12 +98,16 @@ fn should_charge_cloud_scratch_to_the_hybrid_disk_ledger_until_files_are_removed
     let directory = tempfile::tempdir()?;
     let engine =
         Engine::open(OpenOptions::cloud_simulated(directory.path(), "scratch", "ledger").build()?)?;
-    let storage = engine
-        .lease_state
-        .storage
-        .as_ref()
-        .expect("hybrid disk ledger");
-    let scratch_bytes = || storage.budget_snapshot().usage.transaction_spill_bytes;
+    let scratch_bytes = || {
+        engine
+            .metrics()
+            .get_runtime_metrics()
+            .expect("runtime metrics")
+            .local_storage
+            .expect("cloud disk budget")
+            .usage
+            .transaction_spill_bytes
+    };
     let mut first = engine.open_ordered_scratch(LIMITS)?;
     let mut second = engine.open_ordered_scratch(LIMITS)?;
 

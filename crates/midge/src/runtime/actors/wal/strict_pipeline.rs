@@ -1,8 +1,7 @@
 //! Split strict append, physical sync completion, and loop-owned publication.
 
 use super::{
-    FloorEdit, PendingStrictIo, PendingStrictSync, PreparedTransactionAppend, SyncCadence,
-    WalActor, WalTransitionOperation,
+    PendingStrictIo, PendingStrictSync, PreparedTransactionAppend, WalActor, WalTransitionOperation,
 };
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition::WalSyncTicket;
@@ -23,7 +22,10 @@ impl WalActor {
             .is_some_and(cntryl_midge_durability::wal::WalWriter::supports_sync_submission)
     }
 
-    pub(crate) fn prepared_retained_bytes(prepared: &[PreparedTransactionAppend]) -> usize {
+    pub(crate) fn prepared_retained_bytes(
+        prepared: &[PreparedTransactionAppend],
+        selected: bool,
+    ) -> usize {
         prepared.iter().fold(0usize, |total, unit| {
             let operations = unit.apply_ops.iter().fold(0usize, |bytes, op| {
                 let payload = match op {
@@ -42,12 +44,19 @@ impl WalActor {
             total
                 .saturating_add(std::mem::size_of::<PreparedTransactionAppend>())
                 .saturating_add(operations)
-                .saturating_add(
-                    unit.wal_batch
-                        .unit
-                        .as_ref()
-                        .map_or(0, |wal| wal.retained_memory_bound().unwrap_or(usize::MAX)),
-                )
+                .saturating_add(unit.wal_batch.unit.as_ref().map_or(0, |wal| {
+                    // Apply operations and the queued WAL records share
+                    // Bytes. The journal charges its own copy and frame.
+                    if selected {
+                        wal.operations
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<
+                                cntryl_midge_durability::wal::WalRecord,
+                            >())
+                    } else {
+                        wal.retained_memory_bound().unwrap_or(usize::MAX)
+                    }
+                }))
         })
     }
 
@@ -147,16 +156,18 @@ impl WalActor {
         Self::sync_failure_boundary()?;
         let mut receipt = self.capture_sync_receipt(state);
         receipt.generation = Some(ticket.generation());
+        // On takeover the journal skips the predecessor's entire reservation.
+        // No sync by this process has occurred yet, so last_synced alone may
+        // still be zero. The selected prefix is the actual barrier boundary.
+        let previous = state.wal.selected.map_or_else(
+            || state.wal.frontiers.last_synced(),
+            |prefix| prefix.through,
+        );
         let expected = WalSyncPrefix {
             barrier_id: ticket.generation(),
             writer_epoch: self.current_epoch,
             segment_id: state.wal.open_segment(),
-            first_sequence: state
-                .wal
-                .frontiers
-                .last_synced()
-                .saturating_add(1)
-                .min(receipt.durable_sequence),
+            first_sequence: previous.saturating_add(1).min(receipt.durable_sequence),
             last_sequence: receipt.durable_sequence,
             end_offset: receipt.end_offset.ok_or_else(|| {
                 MidgeError::Internal("strict pipeline has no filesystem prefix".into())
@@ -219,18 +230,10 @@ impl WalActor {
                 "a strict sync receipt must be persisted on the segment it was captured on"
             );
             let proof_started = std::time::Instant::now();
-            let proof = self.persist_sync_boundary(
-                state,
-                pending.root.as_ref(),
-                pending.receipt.end_offset,
-                SyncCadence::Amortizable,
-            );
-            // A deferred floor writes no ledger proof, so it has no latency.
-            if !matches!(proof, Ok(FloorEdit::Deferred)) {
-                self.counters.record(|metrics| {
-                    metrics.record_wal_sync_ledger_proof_latency(proof_started.elapsed());
-                });
-            }
+            let proof = self.record_exact_sync_boundary(state, pending.receipt);
+            self.counters.record(|metrics| {
+                metrics.record_wal_sync_ledger_proof_latency(proof_started.elapsed());
+            });
             proof?;
             Ok(receipt)
         });

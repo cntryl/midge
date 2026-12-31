@@ -298,7 +298,7 @@ fn should_succeed_when_typed_generation_delete_targets_missing_object() {
             super::StorageObjectMetadata {
                 size: 1,
                 etag: String::new(),
-                generation: Some("7".into()),
+                generation: Some(crate::ObjectGeneration::Gcs("7".into())),
             },
         ));
 
@@ -344,7 +344,7 @@ fn should_keep_existing_bytes_when_generation_precondition_is_unsupported_or_sta
             super::StorageObjectMetadata {
                 size: 3,
                 etag: "ignored-when-generation-is-present".into(),
-                generation: Some("42".into()),
+                generation: Some(crate::ObjectGeneration::Gcs("42".into())),
             },
         ));
 
@@ -693,7 +693,6 @@ fn event_key(event: &StorageEvent) -> String {
         StorageEvent::WriteComplete { key, .. }
         | StorageEvent::DeleteComplete { key, .. }
         | StorageEvent::HeadComplete { key, .. } => key.clone(),
-        other => panic!("unexpected completion event {other:?}"),
     }
 }
 

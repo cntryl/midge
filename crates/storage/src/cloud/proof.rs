@@ -23,8 +23,7 @@ pub(crate) fn validate_object_proof(
             metadata.size
         )));
     }
-    if crate::conditional_object_identity(&metadata.etag, metadata.generation.as_deref()).is_none()
-    {
+    if crate::conditional_object_identity(&metadata.etag, metadata.gcs_generation()).is_none() {
         return Err(cntryl_midge_core::MidgeError::Internal(format!(
             "cloud object '{key}' is missing an identity token"
         )));

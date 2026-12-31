@@ -158,7 +158,7 @@ impl OrderedScratchOwners {
         }
         let (memory, disk) = engine
             .transaction_memory_pool
-            .ordered_scratch_budgets(limits.memory_bytes, engine.lease_state.storage.as_ref());
+            .ordered_scratch_budgets(limits.memory_bytes);
         let handle = memory.reserve(size_of::<Owner>() + 256, "ordered scratch owner handle")?;
         let charge = memory.reserve(size_of::<ScratchSort>() + 768, "ordered scratch workspace")?;
         let id = Uuid::new_v4();

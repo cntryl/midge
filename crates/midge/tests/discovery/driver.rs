@@ -95,6 +95,10 @@ struct Driver {
 }
 
 pub(super) fn options(root: &Path, fixture: Fixture) -> MidgeResult<OpenOptions> {
+    builder(root, fixture).build()
+}
+
+pub(super) fn builder(root: &Path, fixture: Fixture) -> cntryl_midge::OpenOptionsBuilder {
     let builder = match fixture.backend {
         Backend::Local => OpenOptions::local(root),
         Backend::CloudSimulated => OpenOptions::cloud_simulated(root, "discovery", "model/"),
@@ -113,7 +117,7 @@ pub(super) fn options(root: &Path, fixture: Fixture) -> MidgeResult<OpenOptions>
                 Backend::SqrzlGcsJson => CloudProviderConfig::sqrzl_gcs_json(namespace),
                 Backend::Local | Backend::CloudSimulated => unreachable!("native provider fixture"),
             };
-            crate::common::prepare_sqrzl_namespace(&provider).map_err(MidgeError::Internal)?;
+            crate::common::prepare_sqrzl_namespace(&provider).expect("prepare Sqrzl namespace");
             OpenOptions::cloud(
                 root,
                 CloudStorageLocation::new(provider, format!("model/{}/", uuid::Uuid::new_v4())),
@@ -129,7 +133,6 @@ pub(super) fn options(root: &Path, fixture: Fixture) -> MidgeResult<OpenOptions>
         .with_memtable_size_limit(64 * 1024)
         .with_memtable_flush_threshold(64 * 1024)
         .background_compaction(false)
-        .build()
 }
 
 impl Driver {

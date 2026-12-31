@@ -11,6 +11,15 @@ For previously evaluated leads and the evidence needed to reopen them, see
 
 ## Running Benchmarks
 
+For sustained compaction, set `MIDGE_COMPACTION_WRITES_PER_SEC` to a positive
+integer before running `tier4_system_compaction_backpressure`. Omit it for
+unpaced ingestion. The two pressure workloads report the offered rate (zero
+means unpaced), admitted writes per second, commit p99 including retries, L0
+bytes at each quarter of the window, peak engine reservations and the time
+to drain below the configured L0 trigger after ingest stops. Drain includes
+outstanding immutable memtables and active compactions. Compare matched
+rates and retain hard stalls and any throughput shortfall in the report.
+
 Run one suite:
 
 ```bash
@@ -233,39 +242,62 @@ benchmark deadline fail the run.
 
 ## SST Point Layout
 
-The [SST V6 design proposal](sst-v6-design.md) records the layout, measurements and open decisions.
+The [SST V12 design proposal](sst-v12-design.md) records the layout, measurements and open decisions.
 
-Run both targets on the same machine. Repeat each command in three fresh
-processes and keep the timestamped reports in `crates/table/target/stress/`.
+Run all three targets on the same machine. Repeat each command in three fresh
+processes and keep the timestamped reports in each crate's `target/stress/`.
 Treat noisy rows as inconclusive.
 
 ```bash
 cargo bench --locked -j 2 -p cntryl-midge-table --bench tier1_hotpath_sst_layout -- --profile default --samples 7 --warmup-samples 2 --micro-sample-duration-ms 120 --no-progress
 cargo bench --locked -j 2 -p cntryl-midge-table --bench tier2_subsystem_sst_layout -- --profile default --samples 7 --warmup-samples 2 --no-progress
+cargo bench --locked -j 2 -p cntryl-midge --bench tier2_subsystem_sst_verified_open -- --profile default --samples 7 --warmup-samples 2 --no-progress
 ```
 
-For each 8, 16, 32 and 64 KiB page target, the fixture writes 65,536 distinct
-16-byte keys and one additional key with 8,192 versions. Values are seeded
-100-byte payloads. The trial copies the V5 data frames byte for byte and
-rebuilds point routing with sequence-aware upper fences and Bloom filters
-in leaves targeting 32 KiB. Its reader uses the production block cache,
-restart decoder and version resolution. The fixture checks all 512 point
-probes and four snapshots against V5 before timing.
+For each 8, 16, 32 and 64 KiB page target, the
+[shared fixture](../../crates/table/tests/fixtures/layout.rs) writes 65,536
+distinct 16-byte probe keys, a key with 8,192 versions and two additional
+keys for range deletion and expiry. Values are seeded 100-byte payloads.
+Before timing, the fixture verifies the V12 file, checks the deletion and
+expiry boundaries, and compares lookup results with the fixture's reference
+states. Run the pinned V5 baseline separately for a format comparison.
+Run `cargo test --locked -j 2 -p cntryl-midge-table --test sst_layout` to
+check eviction, reopen and memory release without timing the workload.
 
 Tier 1 measures a 50% hit mix and the oldest snapshot with resident data
 and metadata. Tier 2 opens a fresh reader for a single hit, 32 dispersed
 lookups and the oldest snapshot. It disables the engine block cache and
-allows a warm OS cache. Its 32-row and 65,536-row scans use the production
-V5 cursor on an open reader to isolate page-size effects.
+allows a warm OS cache. The snapshot scans cover both directions and emit one
+state per visible point key, including tombstones. The harness checks exact
+equality with the fixture under the same range coverage, snapshot and clock
+before timing the 32-state short scan,
+the 65,539-state full scan and the three-state historical scan. The separate
+V12 raw walk visits 65,536 physical versions and uses its own unit.
 
-Compare `flat` and `partitioned` at the same page size for routing effects.
-Compare page sizes within one layout for geometry effects. The metadata
-observations count unique stored bytes covering the root, footer and loaded
-partitions, including all V5 metadata for the control. The first-hit
+The verified-open benchmark uses one selected V12 file per page size. It
+verifies the publication before timing, then opens a fresh handle and reads
+the same key in each sample. Compare `v12_direct_first` with
+`v12_verified_first` to measure the cost of the selected local open, including
+the full-file digest. The V12 metadata and decoded-byte observations count
+reader traffic after selection.
+The file size reports the additional bytes hashed on each verified open.
+
+Use the Tier 1 `warm_raw_mixed_64k` workload for a matched warm point-routing
+comparison. It uses 65,536 seeded 100-byte values, 512 dispersed probes with
+equal hits and misses, a 48 MiB read budget and a 12 MiB data cache. The setup
+verifies the expected point states and warms the full batch. Compare this row
+with the same fixture and raw lookup on the pinned V5 baseline. The existing
+`warm_64k` row measures the reader API with expiry and range handling.
+
+Compare the separate V5 baseline and `v12_partitioned` at each page size
+with the same workload and timing boundaries. Keep the earlier point-only
+repacker results separate. The V5 metadata metric counts the stored extent
+beyond the last point page. V12 reports the tail request and additional
+index traffic, including repeated reads. The first-hit
 observation uses the first fixture key. The oldest-snapshot page count excludes
-the index. The experiment covers point-only files in the internal testing
-build. A format decision also requires range deletes, writer costs, verification
-and recovery paths, memory limits and provider request counts.
+the index. The timed probes target point keys. A format decision also requires
+measurements of overlapping deletes, writer costs, verification and recovery
+paths, memory limits and provider request counts.
 
 ## Comparing Changes
 

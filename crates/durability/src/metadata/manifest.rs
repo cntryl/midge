@@ -13,9 +13,8 @@ use std::sync::Arc;
 
 mod moves;
 mod transitions;
-pub use moves::validate_sst_move;
+pub use moves::{validate_move_geometry, validate_sst_move};
 pub use transitions::PreparedManifestEdit;
-pub use transitions::{apply_column_family_lifecycle, FamilyLifecycleEdit};
 use transitions::{invalid_transition, EditValidator};
 
 /// Core manifest structure tracking all SSTs and metadata
@@ -46,6 +45,20 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Build the runtime's in-memory family index from a verified selection.
+    /// Dropped IDs remain reserved by the frontier map. The catalog is the
+    /// only persisted representation of these families.
+    pub(crate) fn selected_families(
+        flushed_through: FlushFrontiers,
+        column_families: Vec<ColumnFamilyMeta>,
+    ) -> Self {
+        Self {
+            flushed_through,
+            column_families,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn flush_frontiers(&self) -> &FlushFrontiers {
         &self.flushed_through
@@ -315,6 +328,7 @@ impl Manifest {
         self.column_families
             .iter()
             .map(|cf| cf.id)
+            .chain(self.flushed_through.iter().map(|(id, _)| id))
             .max()
             .unwrap_or(0)
             .checked_add(1)

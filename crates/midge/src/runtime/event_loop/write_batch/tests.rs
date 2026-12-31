@@ -23,6 +23,29 @@ struct EventLoopFixture {
     event_loop: EventLoop,
 }
 
+fn reopen_after_crash(path: &std::path::Path) -> MidgeResult<crate::Engine> {
+    let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
+    clock.advance(Duration::from_mins(5));
+    crate::Engine::open(
+        crate::OpenOptions::local(path)
+            .lease_clock_for_testing(Arc::new(clock))
+            .background_compaction(false)
+            .build()?,
+    )
+}
+
+fn local_state(path: &std::path::Path) -> MidgeResult<RuntimeState> {
+    use crate::runtime::state::LocalStartup;
+    use cntryl_midge_core::common::{resource_budget::ResourceBudget, DEFAULT_STORAGE_IO_TIMEOUT};
+    RuntimeState::try_from(LocalStartup {
+        db_path: path,
+        fs: cntryl_midge_core::io::real::test_root(path),
+        owner: [1; 16],
+        memory: &ResourceBudget::new(32 * 1024 * 1024),
+        timeout: DEFAULT_STORAGE_IO_TIMEOUT,
+    })
+}
+
 impl EventLoopFixture {
     fn batched() -> MidgeResult<Self> {
         Self::with_policy(DurabilityPolicy::Batched)
@@ -35,15 +58,16 @@ impl EventLoopFixture {
         })
     }
 
-    fn with_config(config: RuntimeConfig) -> MidgeResult<Self> {
+    fn with_config(mut config: RuntimeConfig) -> MidgeResult<Self> {
         let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
-        let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+        let state = local_state(temp_dir.path())?;
+        config.writer_epoch = state.writer_epoch;
         let router = Arc::new(ResponseRouter::new());
         let event_loop = EventLoop::new(
             state,
             false,
             Arc::clone(&router),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
 
@@ -311,14 +335,16 @@ fn should_fence_runtime_when_storage_acknowledgement_times_out() -> MidgeResult<
     // Arrange
     let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(ResponseRouter::new());
     let lease_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut event_loop = EventLoop::new(
         state,
         false,
         Arc::clone(&router),
-        RuntimeConfig {
+        &RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
+            writer_epoch,
             ..RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,
@@ -723,13 +749,15 @@ fn should_recover_later_overlapping_strict_write_after_shared_group_crash() -> M
     // Arrange: the child exits immediately after one shared durable group is
     // acknowledged, without dropping or shutting down the event loop.
     if let Some(path) = std::env::var_os(SHARED_STRICT_OVERLAP_CRASH_CHILD) {
-        let state = RuntimeState::new(path.into(), false);
+        let state = local_state(std::path::Path::new(&path))?;
+        let writer_epoch = state.writer_epoch;
         let router = Arc::new(ResponseRouter::new());
         let mut event_loop = EventLoop::new(
             state,
             false,
             Arc::clone(&router),
-            RuntimeConfig {
+            &RuntimeConfig {
+                writer_epoch,
                 wal_durability_policy: DurabilityPolicy::Strict,
                 ..RuntimeConfig::default()
             },
@@ -786,7 +814,7 @@ fn should_recover_later_overlapping_strict_write_after_shared_group_crash() -> M
     );
 
     // Act: recover the synced WAL after the child bypassed all destructors.
-    let mut reopened = crate::Engine::open(crate::OpenOptions::local(directory.path()).build()?)?;
+    let mut reopened = reopen_after_crash(directory.path())?;
 
     // Assert: ordered replay keeps the later same-key write.
     let tx = reopened.begin_tx(0, crate::TransactionMode::ReadOnly)?;
@@ -1744,10 +1772,7 @@ fn reopen_and_read(
         event_loop,
     } = fixture;
     drop(event_loop);
-    let options = crate::OpenOptions::local(directory.path())
-        .background_compaction(false)
-        .build()?;
-    let mut engine = crate::Engine::open(options)?;
+    let mut engine = reopen_after_crash(directory.path())?;
     let found = {
         let tx = engine.begin_tx(0, crate::TransactionMode::ReadOnly)?;
         [
@@ -1896,14 +1921,18 @@ fn should_promise_nothing_for_buffered_units_when_lease_lapses_inside_coalesced_
         },
         memtable,
     ) = lapsed_group_outside_gate(DurabilityPolicy::Batched, [80, 81], keys)?;
+    let state = &fixture.event_loop.state;
+    let root = state.local_selection()?.root();
+    let installed = root.active;
+    let selected =
+        cntryl_midge_durability::selection::local::read(state.fs.as_ref(), root.database)?;
     let recovered = reopen_and_find(fixture, keys)?;
 
-    // Assert: neither frame is synced, so neither caller is told
-    // its unit is applied or not. The first unit is applied and the second
-    // is not. An append returns only once the writer has written the
-    // frames, so both are in the file, unsynced; a restart without a crash
-    // replays both, including the one that was never applied. Fenced for
-    // either unit would have been wrong.
+    // Assert
+    // Only the first unit reached memory. Both callers have unknown outcomes.
+    // FORMAT 12 replays only the selected prefix. Losing the lease before
+    // the group barrier must leave both unsynced frames outside that prefix.
+    assert_eq!(selected.active, installed);
     assert!(
         matches!(
             &first,
@@ -1916,7 +1945,7 @@ fn should_promise_nothing_for_buffered_units_when_lease_lapses_inside_coalesced_
     );
     assert!(is_outcome_unknown(&second, 81), "{second:?}");
     assert_eq!(memtable, vec![keys[0].to_vec()]);
-    assert_eq!(recovered, [true, true]);
+    assert_eq!(recovered, [false, false]);
     Ok(())
 }
 
@@ -2171,8 +2200,20 @@ fn should_stop_strict_group_at_existing_batch_cap() -> MidgeResult<()> {
     Ok(())
 }
 
+/// Fill the queue of frozen memtables, so that every write has to wait.
+fn stall_writes(event_loop: &mut EventLoop) {
+    event_loop.state.limits.max_immutable_memtables = 1;
+    let family = event_loop.state.get_cf_mut(0).expect("default family");
+    if family.immutable_memtables.is_empty() {
+        family.immutable_memtables.push(Arc::new(
+            cntryl_midge_table::memtable::SkipListMemtable::new(),
+        ));
+    }
+    assert!(event_loop.state.should_hard_stall_writes(0));
+}
+
 fn fence_stalled_writer(fixture: &mut EventLoopFixture, expired: bool) {
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     if expired {
         let validity = Arc::new(cntryl_midge_durability::lease::LeaseValidity::new());
         validity
@@ -2249,7 +2290,7 @@ fn should_reject_new_stall_waiter_when_writer_authority_is_lost() -> MidgeResult
 fn should_fail_existing_stall_waiters_when_authority_expires_under_pressure() -> MidgeResult<()> {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     let first_rx = fixture.register(922);
     let second_rx = fixture.register(923);
     fixture.event_loop.handle_wait_for_write_stall_clear(922, 0);
@@ -2304,7 +2345,7 @@ fn should_fail_stall_waiter_when_verification_control_requests_keep_runtime_busy
 {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     let stall_rx = fixture.register(924);
     let metrics_rx = fixture.register(925);
     fixture.event_loop.handle_wait_for_write_stall_clear(924, 0);
@@ -2341,7 +2382,7 @@ fn should_fail_stall_waiter_when_verification_control_requests_keep_runtime_busy
 fn should_remove_cancelled_write_stall_waiter_from_all_indexes() -> MidgeResult<()> {
     // Arrange
     let mut fixture = EventLoopFixture::batched()?;
-    fixture.event_loop.state.set_write_stalled(true);
+    stall_writes(&mut fixture.event_loop);
     fixture.event_loop.handle_wait_for_write_stall_clear(900, 0);
     assert_eq!(
         fixture
@@ -2765,14 +2806,16 @@ fn should_not_fence_runtime_when_no_space_comes_from_outside_the_wal_writer() ->
     // durability, even when its message mentions the wal writer.
     let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(ResponseRouter::new());
     let lease_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut event_loop = EventLoop::new(
         state,
         false,
         Arc::clone(&router),
-        RuntimeConfig {
+        &RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
+            writer_epoch,
             ..RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,
@@ -2804,14 +2847,16 @@ fn should_fence_runtime_when_the_wal_actor_reports_a_fenced_writer() -> MidgeRes
     // error's wording.
     let temp_dir = tempfile::tempdir().map_err(MidgeError::Io)?;
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
+    let writer_epoch = state.writer_epoch;
     let router = Arc::new(ResponseRouter::new());
     let lease_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut event_loop = EventLoop::new(
         state,
         false,
         Arc::clone(&router),
-        RuntimeConfig {
+        &RuntimeConfig {
             lease_healthy: Some(Arc::clone(&lease_healthy)),
+            writer_epoch,
             ..RuntimeConfig::default()
         },
         crate::runtime::event_loop::FlushWorkerMode::Inline,

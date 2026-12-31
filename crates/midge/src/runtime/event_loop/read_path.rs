@@ -20,17 +20,14 @@ impl EventLoop {
 
         let sst_view = self.state.manifest.read_view_for(cf_id);
 
-        let sst_path_prefix = std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR);
         let snapshot = super::super::ReadSnapshot::new_with_view_resources(
             cf_id,
             cf_state.memtable.clone(),
             cf_state.immutable_memtables.clone(),
             sst_view,
-            std::sync::Arc::clone(&self.state.fs),
-            sst_path_prefix,
             self.state.is_memory_mode(),
             self.state.observed_time_millis(),
-            self.authority.read_resources.clone(),
+            self.authority.read_diagnostics.clone(),
         );
         Some(snapshot)
     }
@@ -150,180 +147,9 @@ impl EventLoop {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::create_test_event_loop;
-    use super::super::EventLoop;
-    use crate::runtime::{state::RuntimeState, ResponseRouter};
-    use cntryl_midge_core::types::EntryType;
-    use cntryl_midge_table::sst::traits::SstFactory;
-    use std::sync::Arc;
-
-    struct FakeReader;
-
-    impl cntryl_midge_table::sst::traits::SstStateReader for FakeReader {
-        cntryl_midge_table::sst::traits::test_reader_required_methods!();
-
-        fn range_tombstones(&self) -> Vec<cntryl_midge_core::types::RangeTombstone> {
-            Vec::new()
-        }
-
-        fn range_tombstone_memory_usage(&self) -> usize {
-            0
-        }
-
-        fn get_state(
-            &self,
-            key: &[u8],
-        ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_core::types::KeyState> {
-            Ok(if key == b"a" {
-                cntryl_midge_core::types::KeyState::Value(
-                    bytes::Bytes::copy_from_slice(b"va"),
-                    10,
-                    None,
-                    cntryl_midge_core::types::EntryType::Put,
-                )
-            } else {
-                cntryl_midge_core::types::KeyState::Absent
-            })
-        }
-
-        #[cfg(test)]
-        fn scan_range_state(
-            &self,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-        ) -> cntryl_midge_core::common::MidgeResult<
-            Vec<(bytes::Bytes, cntryl_midge_core::types::KeyState)>,
-        > {
-            let s = start.unwrap_or(&[]);
-            let e = end.unwrap_or(&[255u8]);
-            if s <= &b"a"[..] && &b"a"[..] < e {
-                Ok(vec![(
-                    bytes::Bytes::copy_from_slice(b"a"),
-                    cntryl_midge_core::types::KeyState::Value(
-                        bytes::Bytes::copy_from_slice(b"va"),
-                        10,
-                        None,
-                        cntryl_midge_core::types::EntryType::Put,
-                    ),
-                )])
-            } else {
-                Ok(Vec::new())
-            }
-        }
-
-        #[cfg(test)]
-        fn scan_range_raw_state(
-            &self,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-        ) -> cntryl_midge_core::common::MidgeResult<
-            Vec<(bytes::Bytes, cntryl_midge_core::types::KeyState)>,
-        > {
-            self.scan_range_state(start, end)
-        }
-    }
-
-    struct TestFactory;
-
-    impl cntryl_midge_table::sst::traits::SstFactory for TestFactory {
-        fn output_fs(&self) -> std::sync::Arc<dyn cntryl_midge_core::io::Fs> {
-            std::sync::Arc::new(cntryl_midge_core::io::MockFs::new())
-        }
-
-        fn compaction_scratch_cleanup_verified(&self) -> bool {
-            false
-        }
-
-        fn create_for_compaction(
-            &self,
-            _budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
-        ) -> cntryl_midge_core::common::MidgeResult<
-            Box<dyn cntryl_midge_table::sst::traits::DynSstWriter>,
-        > {
-            Err(cntryl_midge_core::common::MidgeError::NotSupported(
-                "create not supported in test".into(),
-            ))
-        }
-
-        fn open_for_compaction(
-            &self,
-            path: &std::path::Path,
-            _budget: cntryl_midge_core::common::resource_budget::ResourceBudget,
-        ) -> cntryl_midge_core::common::MidgeResult<
-            Box<dyn cntryl_midge_table::sst::traits::SstReaderExt>,
-        > {
-            self.open(path)
-        }
-
-        #[cfg(test)]
-        fn create(
-            &self,
-        ) -> cntryl_midge_core::common::MidgeResult<
-            Box<dyn cntryl_midge_table::sst::traits::DynSstWriter>,
-        > {
-            Err(cntryl_midge_core::common::MidgeError::NotSupported(
-                "create not supported in test".into(),
-            ))
-        }
-
-        fn open(
-            &self,
-            _path: &std::path::Path,
-        ) -> cntryl_midge_core::common::MidgeResult<
-            Box<dyn cntryl_midge_table::sst::traits::SstReaderExt>,
-        > {
-            Ok(Box::new(FakeReader))
-        }
-    }
-
-    fn create_event_loop_with_test_sst(
-    ) -> cntryl_midge_core::common::MidgeResult<(tempfile::TempDir, EventLoop, std::path::PathBuf)>
-    {
-        let tmp = tempfile::tempdir().expect("create tmpdir");
-        let state = RuntimeState::new(tmp.path().to_path_buf(), false);
-        std::fs::create_dir_all(state.host_sst_dir())?;
-
-        let router = Arc::new(ResponseRouter::new());
-        let mut el = EventLoop::new(
-            state,
-            false,
-            router,
-            crate::runtime::RuntimeConfig::default(),
-            crate::runtime::event_loop::FlushWorkerMode::Inline,
-        )?;
-
-        let sst_name = "00000001.sst".to_string();
-        let sst_path = el.state.host_sst_dir().join(&sst_name);
-        let fs = std::sync::Arc::new(
-            cntryl_midge_core::io::RealFs::new(el.state.host_sst_dir())
-                .map_err(cntryl_midge_core::io::FsError::into_midge)?,
-        );
-        let factory =
-            std::sync::Arc::new(cntryl_midge_table::sst::FsSstFactoryIo::new(fs, 64 * 1024));
-        let mut writer = factory.create()?;
-        writer.add_with_meta(b"a", Some(b"va".as_ref()), 10, EntryType::Put, None)?;
-        writer.add_range_tombstone(b"b", b"z", 9)?;
-        cntryl_midge_table::sst::fs::finish_writer_to_path(writer, &sst_path)?;
-
-        el.state
-            .manifest
-            .test_mut()
-            .files
-            .push(cntryl_midge_durability::metadata::FileMeta {
-                name: sst_name,
-                level: 0,
-                size_bytes: std::fs::metadata(&sst_path)?.len(),
-                cf_id: 0,
-                smallest_key: Some(b"a".to_vec()),
-                largest_key: Some(b"a".to_vec()),
-                smallest_seq: Some(10),
-                largest_seq: Some(10),
-                ..Default::default()
-            });
-        el.actors.compaction_actor =
-            crate::runtime::actors::CompactionActor::new(std::sync::Arc::new(TestFactory));
-        Ok((tmp, el, sst_path))
-    }
+    use super::super::tests::{
+        create_test_event_loop, create_test_local_event_loop, publish_test_table,
+    };
 
     #[test]
     fn should_handle_read_return_value_written_to_memtable() {
@@ -379,20 +205,14 @@ mod tests {
     #[test]
     fn should_range_scan_include_keys_from_ssts() -> cntryl_midge_core::common::MidgeResult<()> {
         // Arrange
-        let (_tmp, el, sst_path) = create_event_loop_with_test_sst()?;
-        let reader = el.actors.compaction_actor.open_sst_reader(&sst_path)?;
-        let sst_pairs = reader.scan_range_state(Some(b"a"), Some(b"b"))?;
-        // Act
-        // Assert
-        assert!(sst_pairs
-            .iter()
-            .any(|(k, state)| k.as_ref() == b"a" && matches!(state, cntryl_midge_core::types::KeyState::Value(value, _, _, _) if value.as_ref() == b"va")));
+        let mut el = create_test_local_event_loop()?;
+        publish_test_table(&mut el, 0, 0, &[(b"a", b"va"), (b"c", b"vc")]);
 
+        // Act
         let results = el.handle_range_scan(0, b"a", b"b", u64::MAX);
 
-        assert!(results
-            .iter()
-            .any(|(k, v)| k.as_slice() == b"a" && v.as_slice() == b"va"));
+        // Assert
+        assert_eq!(results, vec![(b"a".to_vec(), b"va".to_vec())]);
 
         Ok(())
     }

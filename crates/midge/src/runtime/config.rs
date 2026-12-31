@@ -2,7 +2,6 @@
 
 use cntryl_midge_durability::wal::policy::BatchConfig;
 use cntryl_midge_durability::wal::DurabilityPolicy;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,9 +41,6 @@ impl Default for CloudRuntimePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeRetryPolicy {
     pub cloud_seal: Duration,
-    pub cloud_wal: Duration,
-    pub cloud_delete: Duration,
-    pub manifest_reclamation: Duration,
 }
 
 impl RuntimeRetryPolicy {
@@ -52,9 +48,6 @@ impl RuntimeRetryPolicy {
     pub(crate) fn fast_for_testing() -> Self {
         Self {
             cloud_seal: Duration::from_millis(10),
-            cloud_wal: Duration::from_millis(10),
-            cloud_delete: Duration::from_millis(10),
-            manifest_reclamation: Duration::from_millis(10),
         }
     }
 }
@@ -63,9 +56,6 @@ impl Default for RuntimeRetryPolicy {
     fn default() -> Self {
         Self {
             cloud_seal: Duration::from_secs(1),
-            cloud_wal: Duration::from_secs(1),
-            cloud_delete: Duration::from_secs(1),
-            manifest_reclamation: Duration::from_secs(1),
         }
     }
 }
@@ -76,16 +66,14 @@ pub struct RuntimeConfig {
     pub(crate) compaction_concurrency: usize,
     pub(crate) flush_concurrency: usize,
     pub(crate) memtable_apply_workers: usize,
-    pub(crate) startup_sst_probes: usize,
     pub(crate) write_backpressure: crate::config::WriteBackpressureConfig,
     pub(crate) compaction_levels: crate::config::CompactionLevelConfig,
-    /// Opt-in amortized WAL sync floor (#904); `None` records every strict
-    /// sync's floor exactly.
-    pub(crate) wal_sync_floor: Option<crate::config::AmortizedSyncFloor>,
     pub(crate) ttl_clock: Arc<cntryl_midge_core::common::time::ObservedClock>,
     pub wal_durability_policy: DurabilityPolicy,
     pub wal_batch_config: BatchConfig,
     pub storage_io_timeout: Duration,
+    /// Whether an unadmitted runtime released its cloud lease.
+    pub(crate) aborted_release: Arc<std::sync::OnceLock<bool>>,
     pub(crate) runtime_response_timeout: Duration,
     /// Maximum time shutdown waits for `CloudAsync` uploads to drain before it
     /// reports an incomplete durability outcome. Production callers keep the
@@ -93,34 +81,8 @@ pub struct RuntimeConfig {
     pub(crate) shutdown_cloud_drain_timeout: Duration,
     pub cloud_runtime_policy: CloudRuntimePolicy,
     pub(crate) retry_policy: RuntimeRetryPolicy,
-    pub hybrid_storage: Option<Arc<cntryl_midge_storage::HybridStorage>>,
-    pub hybrid_storage_events:
-        Option<crossbeam::channel::Receiver<cntryl_midge_storage::StorageEvent>>,
-    pub cloud_metadata_storage: Option<Arc<cntryl_midge_storage::cloud::CloudStorage>>,
-    /// Provider-backed cloud requires a lease-epoch-fenced V2 DDL registry.
-    /// Simulated cloud fixtures may attach metadata storage for mirror tests
-    /// without enabling the provider DDL protocol.
-    pub(crate) provider_ddl_fencing: bool,
-    /// Runtime-owned mutual exclusion for control-location metadata authority.
-    /// It is deliberately independent of a cloud dispatcher so separately
-    /// constructed dispatchers still serialize the same runtime's publication.
-    pub(crate) metadata_publication_lock: crate::runtime::MetadataPublicationLock,
-    /// Immutable SST reads, including compaction inputs, may be backed by
-    /// version-pinned cloud range requests instead of resident local files.
-    pub(crate) sst_read_fs: Option<Arc<dyn cntryl_midge_core::io::Fs>>,
-    /// Remote WAL segments replayed during startup and still eligible for
-    /// manifest-covered cleanup.
-    pub(crate) recovered_cloud_wal_entries:
-        BTreeMap<u64, cntryl_midge_durability::wal::cloud_catalog::CatalogEntry>,
-    pub(crate) recovered_cloud_wal_anchor_sequence: u64,
-    pub recovered_cloud_wal_segments: BTreeMap<u64, u64>,
-    /// Locally recovered sealed WAL segments that were not present in remote
-    /// storage and must resume upload before later segments advance the cloud
-    /// durability frontier.
-    pub(crate) recovered_local_wal_segments: BTreeMap<u64, u64>,
+    pub local_storage: Option<cntryl_midge_storage::LocalStorageBudget>,
     pub compression_policy: cntryl_midge_core::codec::CompressionPolicy,
-    pub block_cache_size: usize,
-    pub block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType,
     pub(crate) target_sst_size: usize,
     pub(crate) compaction_memory_limit: usize,
     pub(crate) flush_memory_limit: usize,
@@ -156,31 +118,19 @@ impl Default for RuntimeConfig {
             compaction_concurrency: 1,
             flush_concurrency: 1,
             memtable_apply_workers: 2,
-            startup_sst_probes: 32,
             write_backpressure: crate::config::WriteBackpressureConfig::default(),
             compaction_levels: crate::config::CompactionLevelConfig::default(),
-            wal_sync_floor: None,
             ttl_clock: Arc::new(cntryl_midge_core::common::time::ObservedClock::default()),
             wal_durability_policy: DurabilityPolicy::Batched,
             wal_batch_config: BatchConfig::default(),
             storage_io_timeout: cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+            aborted_release: Arc::default(),
             runtime_response_timeout: crate::config::DEFAULT_RUNTIME_RESPONSE_TIMEOUT,
             shutdown_cloud_drain_timeout: crate::config::DEFAULT_CLOUD_SHUTDOWN_DRAIN_TIMEOUT,
             cloud_runtime_policy: CloudRuntimePolicy::default(),
             retry_policy: RuntimeRetryPolicy::default(),
-            hybrid_storage: None,
-            hybrid_storage_events: None,
-            cloud_metadata_storage: None,
-            provider_ddl_fencing: false,
-            metadata_publication_lock: crate::runtime::MetadataPublicationLock::default(),
-            sst_read_fs: None,
-            recovered_cloud_wal_entries: BTreeMap::new(),
-            recovered_cloud_wal_anchor_sequence: 0,
-            recovered_cloud_wal_segments: BTreeMap::new(),
-            recovered_local_wal_segments: BTreeMap::new(),
+            local_storage: None,
             compression_policy: cntryl_midge_core::codec::CompressionPolicy::default(),
-            block_cache_size: 128 * 1024 * 1024,
-            block_cache_policy: cntryl_midge_table::sst::cache::CachePolicyType::Lru,
             target_sst_size: crate::compaction::DEFAULT_TARGET_SST_SIZE,
             compaction_memory_limit: crate::compaction::DEFAULT_COMPACTION_MEMORY_LIMIT,
             flush_memory_limit: 256 * 1024 * 1024,

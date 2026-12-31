@@ -11,10 +11,8 @@ use std::collections::HashMap;
 impl EventLoop {
     pub(super) fn cloud_flush_staging_window(&self) -> Option<u64> {
         self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
-            .filter(|storage| storage.ephemeral_sst_cache_enabled())
+            .wal_actor
+            .storage_budget()
             // Leave room for the WAL and concurrent local staging.
             .map(|storage| storage.budget_snapshot().max_local_bytes / 2)
     }
@@ -75,11 +73,9 @@ impl EventLoop {
         {
             return Ok(false);
         }
-        // A freeze stamps `state.sequence`, which already covers every staged
-        // member's commit. Those members are not in the memtable yet, so the
-        // frozen generation's flush frontier would outrun its records. End
-        // the group instead; the member is re-admitted once they are applied.
-        // Growth is no proxy: an empty-range delete stages a commit with none.
+        // End the group before freezing so its prepared members can apply.
+        // The frozen generation must contain the writes covered by its frontier.
+        // The prepared-member check does not depend on the growth estimate.
         if !self.admit_cloud_memtable_growth(&growth, window, !group_has_prepared_member)? {
             return Ok(false);
         }
@@ -130,9 +126,8 @@ impl EventLoop {
         }
         let required = self.pending_cloud_flush_headroom(growth, window);
         self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
+            .wal_actor
+            .storage_budget()
             .expect("cloud staging storage")
             .admit_write_flush_headroom(required, || {
                 self.actors
@@ -142,7 +137,8 @@ impl EventLoop {
         for cf_id in freeze {
             self.freeze_active_memtable(cf_id)?;
         }
-        self.schedule_next_flush_worker();
+        // The turn that ends this commit starts the flush. Started here, the
+        // flush would seal the WAL segment that the commit still has to use.
         Ok(true)
     }
 
@@ -173,12 +169,9 @@ impl EventLoop {
                     }
                 };
                 std::iter::once(active).chain(
-                    cf.immutable_flushes
-                        .iter()
-                        .filter(|flush| flush.built.is_none())
-                        .map(|flush| {
-                            flush_staging_bytes(flush.memtable.encoded_size_upper_bound())
-                        }),
+                    cf.immutable_flushes.iter().map(|flush| {
+                        flush_staging_bytes(flush.memtable.encoded_size_upper_bound())
+                    }),
                 )
             })
             .max()
@@ -191,9 +184,8 @@ impl EventLoop {
         };
         let required = self.pending_cloud_flush_headroom(&HashMap::new(), window);
         self.actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()
+            .wal_actor
+            .storage_budget()
             .expect("cloud staging storage")
             .set_flush_headroom(required)
     }
@@ -262,30 +254,22 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn fixture() -> MidgeResult<(
-        tempfile::TempDir,
-        EventLoop,
-        Arc<cntryl_midge_storage::HybridStorage>,
-    )> {
+    fn fixture() -> MidgeResult<(tempfile::TempDir, EventLoop)> {
         let directory = tempfile::tempdir()?;
-        let setup = cntryl_midge_storage::simulated::host_simulated_cloud(
-            directory.path(),
-            Some(256 * 1024),
-        )?;
-        setup.hybrid_storage.enable_ephemeral_sst_cache(256 * 1024);
         let state = crate::runtime::RuntimeState::new(directory.path().to_path_buf(), false);
         let config = crate::runtime::RuntimeConfig {
-            hybrid_storage: Some(Arc::clone(&setup.hybrid_storage)),
+            local_storage: Some(cntryl_midge_storage::LocalStorageBudget::new(256 * 1024, 0)),
+            writer_epoch: state.writer_epoch,
             ..crate::runtime::RuntimeConfig::default()
         };
         let event_loop = EventLoop::new(
             state,
             false,
             Arc::new(crate::runtime::ResponseRouter::new()),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
-        Ok((directory, event_loop, setup.hybrid_storage))
+        Ok((directory, event_loop))
     }
 
     #[test]
@@ -300,7 +284,7 @@ mod tests {
             {
                 // Arrange: the first family fits. The queued follower either
                 // cannot fit alone or cannot freeze its already full family.
-                let (_directory, mut event_loop, _hybrid) = fixture()?;
+                let (_directory, mut event_loop) = fixture()?;
                 let other = event_loop.state.create_cf("follower".into())?;
                 if stalled {
                     event_loop.state.limits.max_immutable_memtables = 1;
@@ -400,7 +384,7 @@ mod tests {
         ] {
             // Arrange: small transactions fit together; larger ones fit alone
             // but exceed the conservative staging window when combined.
-            let (_directory, mut event_loop, _hybrid) = fixture()?;
+            let (_directory, mut event_loop) = fixture()?;
             let put = |key: &'static [u8]| TransactionOp::Put {
                 cf_id: 0,
                 key: bytes::Bytes::from_static(key),
@@ -472,7 +456,7 @@ mod tests {
         for policy in [DurabilityPolicy::Strict, DurabilityPolicy::Batched] {
             // Arrange: the seeded memtable plus both members exceed the window,
             // but the members alone fit, so only the follower's admission freezes.
-            let (_directory, mut event_loop, _hybrid) = fixture()?;
+            let (_directory, mut event_loop) = fixture()?;
             event_loop.state.get_cf(0).unwrap().memtable.put_with_seq(
                 b"seed".to_vec(),
                 vec![1; 12 * 1024],
@@ -554,15 +538,15 @@ mod tests {
     }
 
     #[test]
-    fn should_not_freeze_while_member_with_no_growth_is_staged_when_follower_needs_freeze(
+    fn should_defer_a_follower_freeze_when_staged_growth_is_empty_but_a_commit_is_prepared(
     ) -> MidgeResult<()> {
-        use super::super::wal::ApplyTransactionRequest;
-        use crate::runtime::{ConflictPolicy, RuntimeMsg, RuntimeResponse};
+        use crate::runtime::actors::wal::TransactionAppendParams;
+        use crate::runtime::ConflictPolicy;
         use cntryl_midge_durability::wal::DurabilityPolicy;
 
-        // Arrange: an empty-range delete stages a commit sequence but adds no
-        // growth; the follower alone fits the window but not beside the seed.
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        // Arrange: prepare a real commit without recording its growth in the
+        // collector. The follower alone fits the window, but not beside the seed.
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.get_cf(0).unwrap().memtable.put_with_seq(
             b"seed".to_vec(),
             vec![1; 20 * 1024],
@@ -570,58 +554,61 @@ mod tests {
             None,
         )?;
         event_loop.state.sequence = 1;
-        let (messages, message_rx) = crossbeam::channel::unbounded();
-        let first_rx = event_loop.routing.router.register(7501, "ApplyTransaction");
-        let second_rx = event_loop.routing.router.register(7502, "ApplyTransaction");
-        messages
-            .send(RuntimeMsg::ApplyTransaction {
-                charge: None,
-                request_id: 7502,
-                ops: vec![TransactionOp::Put {
-                    cf_id: 0,
-                    key: bytes::Bytes::from_static(b"second"),
-                    value: bytes::Bytes::from(vec![3; 18 * 1024]),
-                    ttl_seconds: None,
-                    insert_only: false,
-                }],
-                assertions: Vec::new(),
-                durability_policy: Some(DurabilityPolicy::Strict),
-                start_sequence: None,
-                conflict_policy: ConflictPolicy::LastWriteWins,
-                response_tx: None,
-                caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
-            })
-            .unwrap();
+        let put = |key: &'static [u8], len| TransactionOp::Put {
+            cf_id: 0,
+            key: bytes::Bytes::from_static(key),
+            value: bytes::Bytes::from(vec![3; len]),
+            ttl_seconds: None,
+            insert_only: false,
+        };
+        let params = |request_id, op| TransactionAppendParams {
+            request_id,
+            ops: vec![op],
+            assertions: Vec::new(),
+            durability_policy: Some(DurabilityPolicy::Strict),
+            start_sequence: None,
+            conflict_policy: ConflictPolicy::LastWriteWins,
+        };
+        let prepared = event_loop
+            .actors
+            .wal_actor
+            .prepare_transaction_append(&mut event_loop.state, params(7501, put(b"first", 1)))?;
+        let follower = put(b"second", 18 * 1024);
+        let mut staged_growth = HashMap::new();
 
         // Act
-        event_loop.apply_transaction_with_coalescing(
-            &message_rx,
-            ApplyTransactionRequest {
-                charge: None,
-                validation: None,
-                request_id: 7501,
-                ops: vec![TransactionOp::DeleteRange {
-                    cf_id: 0,
-                    start_key: bytes::Bytes::from_static(b"b"),
-                    end_key: bytes::Bytes::from_static(b"a"),
-                }],
-                assertions: Vec::new(),
-                durability_policy: Some(DurabilityPolicy::Strict),
-                start_sequence: None,
-                conflict_policy: ConflictPolicy::LastWriteWins,
-                caller: cntryl_midge_core::telemetry::CallerSpan::default(),
-            },
-            2,
-        );
+        let follower_ops = std::slice::from_ref(&follower);
+        let admitted_while_prepared =
+            event_loop.prepare_coalesced_cloud_memtables(follower_ops, true, &mut staged_growth)?;
+        let generations_before_apply = event_loop.state.get_cf(0).unwrap().immutable_flushes.len();
+        let first = event_loop
+            .actors
+            .wal_actor
+            .append_prepared_transactions(&mut event_loop.state, vec![prepared])?;
+        let admitted_after_apply = event_loop.prepare_coalesced_cloud_memtables(
+            follower_ops,
+            false,
+            &mut staged_growth,
+        )?;
+        let (follower_sequence, _, _) = event_loop
+            .actors
+            .wal_actor
+            .append_transaction(&mut event_loop.state, params(7502, follower))?;
 
-        // Assert: the follower was not coalesced behind the staged member, so
-        // no freeze could stamp a frontier past it; each append stands alone.
-        for response in [first_rx, second_rx] {
-            assert!(matches!(
-                response.try_recv(),
-                Ok(RuntimeResponse::TransactionApplied { .. })
-            ));
-        }
+        // Assert
+        assert!(!admitted_while_prepared);
+        assert_eq!(generations_before_apply, 0);
+        assert!(admitted_after_apply);
+        assert_eq!(first.len(), 1);
+        let cf = event_loop.state.get_cf(0).unwrap();
+        let flush = cf
+            .immutable_flushes
+            .first()
+            .expect("follower required a freeze");
+        assert_eq!(flush.sequence, first[0].last_sequence);
+        assert!(flush.memtable.get(b"first")?.is_some());
+        assert!(follower_sequence > flush.sequence);
+        assert!(cf.memtable.get(b"second")?.is_some());
         assert_eq!(event_loop.actors.wal_actor.append_calls(), 2);
         Ok(())
     }
@@ -630,7 +617,7 @@ mod tests {
     fn should_not_freeze_for_staging_pressure_held_by_partly_applied_family() -> MidgeResult<()> {
         // Arrange: a family holding a partly applied unit cannot freeze until
         // restart, so its memtable never needs flush staging before then.
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         let cf = event_loop.state.get_cf_mut(0).unwrap();
         cf.memtable
             .put_with_seq(b"partial".to_vec(), vec![1; 80 * 1024], 1, None)?;
@@ -650,7 +637,7 @@ mod tests {
     ) -> MidgeResult<()> {
         // Arrange: the exemption covers only the marked family; an unmarked
         // family over half the staging window still freezes.
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         let other = event_loop.state.create_cf("other".into())?;
         let cf = event_loop.state.get_cf_mut(0).unwrap();
         cf.memtable
@@ -687,7 +674,9 @@ mod tests {
     #[test]
     fn should_preserve_flush_capacity_before_admitting_cloud_transaction_wal() -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
+        let storage = event_loop.actors.wal_actor.storage_budget().cloned();
+        let storage = storage.expect("local budget");
         let ops = [TransactionOp::Put {
             cf_id: 0,
             key: bytes::Bytes::from_static(b"key"),
@@ -697,20 +686,20 @@ mod tests {
         }];
         // Act
         event_loop.prepare_cloud_transaction_memtables(&ops)?;
-        let append = hybrid.admit_local_wal_bytes(256 * 1024 - 1);
+        let append = storage.admit_local_scratch_bytes(256 * 1024 - 1);
         // Assert
         assert!(
             matches!(append, Err(MidgeError::NoSpace(_))),
             "WAL must not consume the last flush staging bytes"
         );
-        assert!(hybrid.budget_snapshot().total_committed_bytes > 0);
+        assert!(storage.budget_snapshot().total_committed_bytes > 0);
         Ok(())
     }
 
     #[test]
     fn should_count_only_rejected_cloud_transactions_when_pressure_clears() -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.limits.max_immutable_memtables = 1;
         let cf = event_loop.state.get_cf(0).unwrap();
         cf.memtable
@@ -819,7 +808,7 @@ mod tests {
     fn should_freeze_small_cloud_families_when_combined_staging_pressure_is_high() -> MidgeResult<()>
     {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         let window = event_loop
             .cloud_flush_staging_window()
             .expect("cloud window");
@@ -844,7 +833,7 @@ mod tests {
     fn should_report_near_limit_freeze_error_when_flush_identity_space_is_exhausted(
     ) -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.next_flush_id = u64::MAX;
         event_loop
             .state
@@ -869,7 +858,7 @@ mod tests {
     #[test]
     fn should_preserve_active_memtable_when_flush_identity_space_is_exhausted() -> MidgeResult<()> {
         // Arrange
-        let (_directory, mut event_loop, _hybrid) = fixture()?;
+        let (_directory, mut event_loop) = fixture()?;
         event_loop.state.next_flush_id = u64::MAX;
         let cf = event_loop.state.get_cf(0).expect("family");
         cf.memtable

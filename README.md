@@ -71,6 +71,7 @@ cargo run -p cntryl-midge --example documented_quick_start
 - [Architecture](docs/development/architecture.md), [recovery](docs/development/recovery-internals.md), and [testing](docs/development/testing.md)
 - [Documentation index](docs/README.md)
 
-The [workspace manifest](Cargo.toml) lists the minimum Rust version. See the
-[changelog](CHANGELOG.md) for release notes and the
-[migration guide](docs/operations/migration-guide.md) for upgrade instructions.
+The [workspace manifest](Cargo.toml) lists the minimum Rust version. When
+replacing a 0.11.x deployment, start 0.12.0 with fresh FORMAT 12 storage.
+See the [changelog](CHANGELOG.md) and
+[release compatibility guidance](docs/operations/migration-guide.md#0120-hard-break).

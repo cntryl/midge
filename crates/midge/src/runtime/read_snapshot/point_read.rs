@@ -9,7 +9,7 @@
 //! that cannot be ordered against each other are visited together so the
 //! equal-sequence conflict check still sees both.
 
-use super::{Arc, FileMeta, KeyState, MidgeResult, ReadSnapshot, SkipListMemtable, SstStateReader};
+use super::{Arc, FileMeta, KeyState, MidgeResult, ReadSnapshot, SkipListMemtable};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 
 /// Whether a walk records read heat and read-path diagnostics. Conflict checks
@@ -116,15 +116,13 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_candidate_sst_file_checked();
         }
-        let reader = snapshot.sst_reader(file_meta)?;
-        let (state, read_stats) = reader.get_raw_state_at_with_stats(key, self.snapshot_seq)?;
-        if read_stats.sst_touched {
-            self.ssts_touched = self.ssts_touched.saturating_add(1);
-            if file_meta.level == 0 {
-                self.l0_ssts_touched = self.l0_ssts_touched.saturating_add(1);
-            }
+        let reader = snapshot.scan_reader(file_meta)?;
+        let (state, covered, blocks) = reader.raw_state_at_with_stats(key, self.snapshot_seq)?;
+        self.ssts_touched = self.ssts_touched.saturating_add(1);
+        if file_meta.level == 0 {
+            self.l0_ssts_touched = self.l0_ssts_touched.saturating_add(1);
         }
-        self.blocks_read = self.blocks_read.saturating_add(read_stats.blocks_read);
+        self.blocks_read = self.blocks_read.saturating_add(blocks);
         ReadSnapshot::merge_best_state(&mut self.best_state, state)?;
 
         if self.observe == Observe::Reads {
@@ -133,9 +131,7 @@ impl PointReadWalk {
                 .sst_metrics()
                 .record_range_tombstone_scan();
         }
-        self.covering_tombstone_seq = self
-            .covering_tombstone_seq
-            .max(reader.max_covering_tombstone_seq(key, self.snapshot_seq));
+        self.covering_tombstone_seq = self.covering_tombstone_seq.max(covered);
         Ok(())
     }
 
@@ -237,7 +233,11 @@ impl ReadSnapshot {
         extent: Extent,
     ) -> MidgeResult<PointReadWalk> {
         let mut walk = PointReadWalk::new(snapshot_seq, observe);
-        let stop = |walk: &PointReadWalk| extent == Extent::FirstHit && walk.decided();
+        // A selected V12 catalog proves membership. Merge every matching
+        // source until the catalog also proves level-wide sequence order.
+        let stop = |walk: &PointReadWalk| {
+            self.sst_view.selected.is_none() && extent == Extent::FirstHit && walk.decided()
+        };
 
         walk.visit_memtable(&self.memtable, key)?;
         for imm in self.immutable_memtables.iter().rev() {
@@ -252,7 +252,26 @@ impl ReadSnapshot {
 
         // Complete manifest bounds drive indexed selection. Legacy bounds stay
         // in the view's fallback bucket and are still opened conservatively.
-        let candidates = self.sst_view.point_candidates(key);
+        let mut candidates = self.sst_view.point_candidates(key);
+        if self.sst_view.selected.is_some() {
+            // The verified upper bound includes both points and ranges.
+            // Ties must participate in equal-sequence conflict detection.
+            candidates.sort_unstable_by_key(|file| {
+                std::cmp::Reverse(file.largest_seq.unwrap_or(u64::MAX))
+            });
+            for file in &candidates {
+                if extent == Extent::FirstHit
+                    && file
+                        .largest_seq
+                        .zip(walk.decided_sequence())
+                        .is_some_and(|(max, best)| best > max)
+                {
+                    break;
+                }
+                walk.visit_sst(self, file, key)?;
+            }
+            return Ok(walk);
+        }
         let mut start = 0;
         while start < candidates.len() && !stop(&walk) {
             let end = point_group_end(&candidates, start);

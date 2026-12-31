@@ -19,16 +19,8 @@ use cntryl_stress::{stress, stress_main, StressContext};
 use std::time::{Duration, Instant};
 
 use cntryl_midge::{Engine, OpenOptions, TransactionMode, WriteOptions};
-use cntryl_midge_core::io::{FsPath, RealFs};
-use cntryl_midge_durability::wal::{
-    ledger_store::LedgerStore,
-    recovery::{
-        streaming::{replay_wal_with_options, ReplayOptions, StreamingReplayLimits},
-        ReplayPolicy, ReplaySegments,
-    },
-    replay::ReplaySelection,
-    segment_file_name,
-};
+use cntryl_midge_core::{common::resource_budget::ResourceBudget, io::RealFs};
+use cntryl_midge_durability::selection::{local, Root};
 use rand::{RngExt, SeedableRng};
 use stress_config::MidgeOptions;
 
@@ -56,9 +48,7 @@ fn recovery_opts_for_mode(mode: &str) -> MidgeOptions {
     opts
 }
 
-fn write_some(engine: &Engine, num_keys: usize) {
-    let cf = engine.create_column_family("cf1").unwrap();
-    let cf_id = cf.id();
+fn write_some(engine: &Engine, cf_id: u32, num_keys: usize) {
     let write_opts = cntryl_midge::WriteOptions::best_effort(); // Fast setup: skip WAL I/O
     let total = num_keys;
 
@@ -106,7 +96,7 @@ fn run_reopen_after_flush_case(
     {
         let e = setup_engine(opts.clone());
         let cf = e.create_column_family("cf1").unwrap();
-        write_some(&e, 5_000);
+        write_some(&e, cf.id(), 5_000);
         e.flush_cf(&cf).unwrap(); // Ensure durability before measurement
         let mut e = e;
         e.shutdown(Duration::from_secs(10))
@@ -128,9 +118,9 @@ fn run_reopen_after_compaction_case(
     {
         let e = setup_engine(opts.clone());
         let cf = e.create_column_family("cf1").unwrap();
-        write_some(&e, 3_000);
+        write_some(&e, cf.id(), 3_000);
         e.flush_cf(&cf).unwrap();
-        write_some(&e, 3_000);
+        write_some(&e, cf.id(), 3_000);
         e.flush_cf(&cf).unwrap(); // Ensure durability before compaction
         e.compact_all().unwrap();
         let mut e = e;
@@ -184,7 +174,7 @@ fn run_cloud_inventory_case(ctx: &mut StressContext) {
     );
 }
 
-fn prepare_unflushed_wal(root: &std::path::Path) -> u32 {
+fn prepare_unflushed_wal(root: &std::path::Path) -> (u32, u64) {
     let options = OpenOptions::local(root)
         .background_compaction(false)
         .with_memtable_size_limit(64 * 1024 * 1024)
@@ -193,6 +183,7 @@ fn prepare_unflushed_wal(root: &std::path::Path) -> u32 {
     let mut engine = Engine::open(options).expect("open WAL replay fixture");
     let cf = engine.get_column_family("default").expect("default family");
     let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+    let mut through = 0;
     for batch in 0..WAL_REPLAY_BATCHES {
         let start = batch * WAL_REPLAY_WRITES_PER_BATCH;
         let mut tx = engine
@@ -205,35 +196,32 @@ fn prepare_unflushed_wal(root: &std::path::Path) -> u32 {
             tx.put(key.to_vec(), value, None)
                 .expect("write fixture key");
         }
-        tx.commit(WriteOptions::sync())
+        through = tx
+            .commit_with_sequence(WriteOptions::sync())
             .expect("persist fixture batch");
     }
     engine
         .shutdown(Duration::from_secs(10))
         .expect("close WAL fixture without a flush");
-    cf.id()
+    (cf.id(), through)
 }
 
-fn replay_unflushed_wal(fs: &RealFs, segments: &ReplaySegments, family: u32) -> Duration {
-    let mut tables = std::collections::HashMap::new();
-    let mut options = ReplayOptions::new(ReplaySelection::All);
-    options.spill_pending_txns = true;
+fn replay_unflushed_wal(fs: &RealFs, selection: &Root, family: u32, through: u64) -> Duration {
+    let memory = ResourceBudget::new(64 * 1024 * 1024);
     let started = Instant::now();
-    let stats = replay_wal_with_options(
-        fs,
-        segments,
-        &mut tables,
-        ReplayPolicy::Strict,
-        StreamingReplayLimits::local(),
-        options,
-        &mut |_, _| unreachable!("unbounded local replay cannot checkpoint"),
-    )
-    .expect("replay fixture WAL");
+    let recovered = local::recover_memtables(fs, selection.database, &memory)
+        .expect("replay selected fixture WAL");
     let elapsed = started.elapsed();
 
-    assert!(!stats.had_corruption);
-    let table = tables.get(&family).expect("recovered family memtable");
+    assert!(!recovered.stats.had_corruption);
+    assert_eq!(&recovered.root, selection);
+    assert_eq!(recovered.through, through);
+    let table = recovered
+        .memtables
+        .get(&family)
+        .expect("recovered family memtable");
     let writes = WAL_REPLAY_BATCHES * WAL_REPLAY_WRITES_PER_BATCH;
+    assert_eq!(recovered.stats.record_count, writes);
     assert_eq!(table.iter_all().len() as u64, writes);
     elapsed
 }
@@ -243,21 +231,18 @@ fn tier4_recovery_replay_unflushed_local(ctx: &mut StressContext) {
     use cntryl_stress::{LogicalUnit, OperationOutcome};
 
     let dir = tempfile::tempdir().expect("create WAL replay fixture root");
-    let family = prepare_unflushed_wal(dir.path());
-    let fs = RealFs::open_existing(dir.path().join("wal")).expect("open fixture WAL root");
-    let (ledger, _) = LedgerStore::load(&fs)
-        .expect("read fixture WAL ledger")
-        .expect("fixture WAL ledger exists");
-    let segments = ReplaySegments::from_ledger(&ledger, |id| FsPath::new(segment_file_name(id)));
+    let (family, through) = prepare_unflushed_wal(dir.path());
+    let fs = RealFs::open_existing(dir.path()).expect("open fixture database root");
+    let selection = local::salvage_wal(&fs, |_| Ok(())).expect("read fixture selection");
     ctx.parameter("fixture_setup_measured", false);
-    ctx.parameter("cache_state", "warm_after_fixture_write");
+    ctx.parameter("cache_state", "warm_after_fixture_validation");
     ctx.parameter("replays_per_sample", WAL_REPLAYS_PER_SAMPLE);
     ctx.parameter("writes_per_batch", WAL_REPLAY_WRITES_PER_BATCH);
     ctx.parameter("value_bytes", WAL_REPLAY_VALUE_BYTES);
     stress_config::mark_capped_probe(ctx, "fixed_unflushed_local_wal");
 
     let elapsed = (0..WAL_REPLAYS_PER_SAMPLE)
-        .map(|_| replay_unflushed_wal(&fs, &segments, family))
+        .map(|_| replay_unflushed_wal(&fs, &selection, family, through))
         .sum();
     ctx.record_external_outcome(
         "tier4_recovery_replay_unflushed_local",

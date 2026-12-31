@@ -1,8 +1,8 @@
 //! `OpenOptions` defaults, validation, and derived settings for each workload.
 
 use cntryl_midge::{
-    BlockCachePolicy, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, OpenOptionsBuilder,
-    Storage, WorkloadProfile,
+    Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, OpenOptionsBuilder, Storage,
+    WorkloadProfile,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -240,21 +240,6 @@ fn should_build_config_given_minimal_defaults_when_only_path_provided() {
     assert_eq!(opts.goal(), Goal::Latency);
     assert_eq!(opts.memory_budget(), MemoryBudget::Auto);
     assert_eq!(opts.workload(), WorkloadProfile::Mixed);
-    assert_eq!(opts.block_cache_policy_value(), BlockCachePolicy::Lru);
-}
-
-#[test]
-fn should_set_block_cache_policy_given_override_when_building() {
-    // Arrange
-
-    // Act
-    let opts = OpenOptions::in_memory()
-        .block_cache_policy(BlockCachePolicy::TinyLfu)
-        .build()
-        .expect("build options");
-
-    // Assert
-    assert_eq!(opts.block_cache_policy_value(), BlockCachePolicy::TinyLfu);
 }
 
 // ============================================================================
@@ -599,9 +584,5 @@ fn should_clone_options_preserving_all_settings_given_configured_opts_when_cloni
     assert_eq!(
         cloned.runtime_response_timeout(),
         original.runtime_response_timeout()
-    );
-    assert_eq!(
-        cloned.block_cache_policy_value(),
-        original.block_cache_policy_value()
     );
 }

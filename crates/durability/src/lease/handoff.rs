@@ -45,9 +45,16 @@ pub trait HandoffStore: Send + Sync {
 
 #[must_use]
 pub fn writer_generation(holder: &str) -> Option<u64> {
+    writer_identity(holder).map(|(generation, _)| generation)
+}
+
+#[must_use]
+pub(crate) fn writer_identity(holder: &str) -> Option<(u64, [u8; 16])> {
     let (generation, instance) = holder.strip_prefix("midge-handoff-v1/")?.split_once('/')?;
-    uuid::Uuid::parse_str(instance).ok()?;
-    generation.parse().ok()
+    Some((
+        generation.parse().ok()?,
+        *uuid::Uuid::parse_str(instance).ok()?.as_bytes(),
+    ))
 }
 
 pub(super) fn validate_assignment(holder: &str, successor: &str) -> Result<(), LeaseError> {

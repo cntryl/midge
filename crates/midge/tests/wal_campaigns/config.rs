@@ -26,7 +26,8 @@ pub(crate) const RENEWING_LEASE_TTL_MILLIS: u64 = 250;
 /// must exceed the provider write margin. Both cloud modes hold the cloud
 /// lease.
 const CLOUD_LEASE_TTL_MILLIS: u64 = 18_000;
-/// Every cloud campaign names its objects below this prefix.
+/// Configured provider objects live below this prefix. Injected simulators
+/// provide a dedicated object namespace directly.
 const PREFIX: &str = "campaign";
 /// Cloud campaigns seal an asynchronous WAL segment every few writes, so
 /// several segments upload at once.
@@ -51,8 +52,7 @@ const STORE_FATES: &[Fate] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Mode {
     Local,
-    /// Objects in the store; the lease and shared metadata in the cache, so
-    /// a fresh cache would lose this mode's whole cloud.
+    /// The simulator uses an injected object store and private cache.
     SimulatedCloud,
     /// Objects, the lease and shared metadata in the store.
     ProviderCloud,
@@ -127,8 +127,6 @@ impl Mode {
 /// it copes with #811.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Config {
-    /// Report a reused WAL segment name (`restarted-segment-id`).
-    pub(crate) segment_reuse: bool,
     /// After a power loss, remove a resurrected lease or writer-effect lock
     /// as an operator would (#811) instead of reporting the refused open.
     pub(crate) clear_stale_lease_lock: bool,
@@ -144,8 +142,7 @@ pub(crate) enum StoreFaults {
     None,
     /// Draw each request's fate from [`STORE_FATES`] by the workload's seed.
     Seeded,
-    /// The first `attempts` uploads of WAL segment `segment` fail, in every
-    /// writer epoch.
+    /// The first `attempts` uploads of WAL segment `segment` fail.
     FailSegment {
         segment: u64,
         attempts: u64,
@@ -155,7 +152,6 @@ pub(crate) enum StoreFaults {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            segment_reuse: true,
             clear_stale_lease_lock: true,
             lease_ttl_millis: LEASE_TTL_MILLIS,
             mode: Mode::Local,
@@ -189,28 +185,30 @@ impl Config {
 
     /// How the store decides fates for a workload drawn from `seed`.
     pub(crate) fn schedule(self, seed: u64) -> Schedule {
+        let prefix = if self.mode == Mode::ProviderCloud {
+            format!("{PREFIX}/")
+        } else {
+            String::new()
+        };
         match self.store_faults {
             StoreFaults::None => Schedule::Eager,
             StoreFaults::Seeded => Schedule::Seeded {
                 seed,
                 fates: STORE_FATES.to_vec(),
-                scope: vec![format!("{PREFIX}/wal/epochs/"), format!("{PREFIX}/sst/")],
+                scope: vec![format!("{prefix}wal/"), format!("{prefix}sst/")],
                 operations: vec![Operation::Put, Operation::Delete],
             },
             StoreFaults::FailSegment { segment, attempts } => Schedule::Scripted(
-                (1..=8u64)
-                    .flat_map(|epoch| {
-                        (0..attempts).map(move |occurrence| {
-                            let key = format!("{PREFIX}/wal/epochs/{epoch:020}/{segment:020}.wal");
-                            (
-                                RequestId {
-                                    operation: Operation::Put,
-                                    key,
-                                    occurrence,
-                                },
-                                Fate::FailBefore(Failure::Server),
-                            )
-                        })
+                (0..attempts)
+                    .map(|occurrence| {
+                        (
+                            RequestId {
+                                operation: Operation::Put,
+                                key: format!("{prefix}wal/{segment:020}-*"),
+                                occurrence,
+                            },
+                            Fate::FailBefore(Failure::Server),
+                        )
                     })
                     .collect(),
             ),

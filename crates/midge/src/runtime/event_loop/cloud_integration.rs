@@ -1,15 +1,9 @@
-//! Cloud / hybrid storage integration
-//!
-//! Handles `CloudAsync` WAL flush, cloud upload ack/fail events,
-//! and hybrid storage polling/push-channel draining.
+//! Seal and acknowledge cloud WAL segments.
 
 use super::EventLoop;
 use std::convert::TryFrom;
 
 mod ack;
-mod metadata;
-mod publication;
-pub(super) mod publication_worker;
 pub(super) mod sealing;
 
 impl EventLoop {
@@ -17,6 +11,3 @@ impl EventLoop {
         u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
     }
 }
-
-#[cfg(test)]
-mod tests;

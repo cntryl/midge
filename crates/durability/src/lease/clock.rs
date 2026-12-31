@@ -27,8 +27,15 @@ impl std::fmt::Debug for LeaseClock {
 }
 
 impl LeaseClock {
+    /// Use the lease's configured time source for a selected cloud writer.
+    #[must_use]
+    pub fn into_clock(self) -> Arc<dyn Clock> {
+        self.0
+            .unwrap_or_else(|| Arc::new(cntryl_midge_core::common::time::SystemClock))
+    }
+
     /// A lease clock that reads `clock`, in milliseconds.
-    #[cfg(feature = "internal-testing")]
+    #[cfg(any(feature = "internal-testing", feature = "failpoints"))]
     pub fn injected(clock: Arc<dyn Clock>) -> Self {
         Self(Some(clock))
     }

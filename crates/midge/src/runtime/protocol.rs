@@ -3,8 +3,6 @@
 use bytes::Bytes;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
-#[cfg(test)]
-use cntryl_midge_durability::metadata::intent::FileMeta;
 use cntryl_midge_durability::wal::DurabilityPolicy;
 use crossbeam::channel::Sender;
 use std::sync::{
@@ -133,8 +131,17 @@ pub(crate) enum VerificationBarrierAction {
     /// The `request_id` the rejection must be addressed to is carried here on
     /// purpose: classification and delivery live in different modules, and this
     /// makes it a compile error to classify a message that has no `request_id`
-    /// (`Shutdown`, `RetryGc`, `CancelWaitForWriteStallClear`, …) as `Reject`.
+    /// (`Shutdown`, `CancelWaitForWriteStallClear`, …) as `Reject`.
     Reject { request_id: u64 },
+}
+
+/// A directed decision for one parked writer. Dropping the decision sender
+/// without submitting continues service under the existing grant.
+#[derive(Debug)]
+pub struct CloudHandoff {
+    pub target: cntryl_midge_durability::selection::Identity,
+    pub through: u64,
+    pub receipt: Sender<MidgeResult<cntryl_midge_durability::selection::Root>>,
 }
 
 /// Messages that can be sent to the runtime.
@@ -223,11 +230,6 @@ pub enum RuntimeMsg {
     },
 
     // === Manifest Actor ===
-    /// Persist manifest to disk.
-    ManifestPersist {
-        request_id: u64,
-        origin: cntryl_midge_durability::metadata::accounting::Origin,
-    },
 
     // === Column Family Lifecycle ===
     /// Create a new column family.
@@ -278,7 +280,7 @@ pub enum RuntimeMsg {
         unlogged: std::sync::Arc<[u32]>,
         request_id: u64,
         deadline: cntryl_midge_core::common::OperationDeadline,
-        resume: crossbeam::channel::Receiver<()>,
+        resume: crossbeam::channel::Receiver<CloudHandoff>,
         submitted: std::sync::Arc<super::WriterFreezeGate>,
     },
 
@@ -322,8 +324,6 @@ pub enum RuntimeMsg {
     /// Used by timeout/cancellation-aware callers (e.g. stress harness).
     /// Fire-and-forget.
     CancelWaitForWriteStallClear { wait_request_id: u64 },
-    /// Retry obsolete SST deletion after a snapshot pin is released.
-    RetryGc,
 
     /// Test-only actor entry point; see [`TestRuntimeMsg`].
     ///
@@ -348,15 +348,6 @@ pub enum RuntimeMsg {
 #[cfg(test)]
 #[derive(Debug)]
 pub enum TestRuntimeMsg {
-    // === Flush Actor ===
-    /// Memtable flush completed.
-    FlushComplete {
-        request_id: u64,
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        sst_name: String,
-        sequence: u64,
-    },
-
     // === Compaction Actor ===
     /// Trigger compaction check.
     CheckCompaction { request_id: u64 },
@@ -386,28 +377,6 @@ pub enum TestRuntimeMsg {
     },
     /// Rotate WAL segment.
     WalRotate { request_id: u64 },
-
-    // === GC Actor ===
-    /// Check for garbage collection opportunities.
-    CheckGc { request_id: u64 },
-    /// Delete obsolete SST files.
-    DeleteObsoleteSsts {
-        request_id: u64,
-        sst_names: Vec<String>,
-    },
-
-    // === Manifest Actor ===
-    /// Update manifest with new SST.
-    ManifestAddSst {
-        request_id: u64,
-        file_meta: FileMeta,
-    },
-    /// Update manifest after compaction.
-    ManifestCompactionComplete {
-        request_id: u64,
-        removed: Vec<String>,
-        added: Vec<FileMeta>,
-    },
 
     /// Get runtime configuration snapshot.
     GetRuntimeConfig { request_id: u64 },
@@ -520,12 +489,10 @@ impl RuntimeMsg {
     /// rather than let it mutate the layout mid-publication.
     pub(crate) fn defers_under_publication_gate(&self) -> bool {
         match self {
-            RuntimeMsg::ManifestPersist { .. }
-            | RuntimeMsg::ManifestCreateColumnFamily { .. }
+            RuntimeMsg::ManifestCreateColumnFamily { .. }
             | RuntimeMsg::ManifestDropColumnFamily { .. }
             | RuntimeMsg::CompactionComplete { .. }
-            | RuntimeMsg::CompactAll { .. }
-            | RuntimeMsg::RetryGc => true,
+            | RuntimeMsg::CompactAll { .. } => true,
             RuntimeMsg::Test(msg) => msg.defers_under_publication_gate(),
             _ => false,
         }
@@ -534,16 +501,13 @@ impl RuntimeMsg {
     /// How an active storage-verification barrier must treat this message.
     pub(crate) fn verification_barrier_action(&self) -> VerificationBarrierAction {
         match self {
-            RuntimeMsg::CompactionComplete { .. } | RuntimeMsg::RetryGc => {
-                VerificationBarrierAction::Defer
-            }
+            RuntimeMsg::CompactionComplete { .. } => VerificationBarrierAction::Defer,
             RuntimeMsg::ApplyTransaction { request_id, .. }
             | RuntimeMsg::ApplySpilledTransaction { request_id, .. }
             | RuntimeMsg::FlushMemtable { request_id, .. }
             | RuntimeMsg::WalSync { request_id }
             | RuntimeMsg::SealWalForCloud { request_id, .. }
             | RuntimeMsg::WaitCloudDurable { request_id, .. }
-            | RuntimeMsg::ManifestPersist { request_id, .. }
             | RuntimeMsg::ManifestCreateColumnFamily { request_id, .. }
             | RuntimeMsg::ManifestDropColumnFamily { request_id, .. }
             | RuntimeMsg::CompactAll { request_id } => VerificationBarrierAction::Reject {
@@ -570,7 +534,6 @@ impl RuntimeMsg {
             | RuntimeMsg::WalSync { request_id }
             | RuntimeMsg::SealWalForCloud { request_id, .. }
             | RuntimeMsg::WaitCloudDurable { request_id, .. }
-            | RuntimeMsg::ManifestPersist { request_id, .. }
             | RuntimeMsg::ManifestCreateColumnFamily { request_id, .. }
             | RuntimeMsg::ManifestDropColumnFamily { request_id, .. }
             | RuntimeMsg::GetReadAmpMetrics { request_id }
@@ -592,8 +555,7 @@ impl RuntimeMsg {
 
             RuntimeMsg::CompactionComplete { .. }
             | RuntimeMsg::CancelWaitForWriteStallClear { .. }
-            | RuntimeMsg::Shutdown
-            | RuntimeMsg::RetryGc => None,
+            | RuntimeMsg::Shutdown => None,
 
             RuntimeMsg::Test(msg) => msg.request_id(),
         }
@@ -608,7 +570,6 @@ impl RuntimeMsg {
             RuntimeMsg::WalSync { .. } => "WalSync",
             RuntimeMsg::SealWalForCloud { .. } => "SealWalForCloud",
             RuntimeMsg::WaitCloudDurable { .. } => "WaitCloudDurable",
-            RuntimeMsg::ManifestPersist { .. } => "ManifestPersist",
             RuntimeMsg::ManifestCreateColumnFamily { .. } => "ManifestCreateColumnFamily",
             RuntimeMsg::ManifestDropColumnFamily { .. } => "ManifestDropColumnFamily",
             RuntimeMsg::GetReadAmpMetrics { .. } => "GetReadAmpMetrics",
@@ -628,7 +589,6 @@ impl RuntimeMsg {
             RuntimeMsg::CheckWriteStall { .. } => "CheckWriteStall",
             RuntimeMsg::WaitForWriteStallClear { .. } => "WaitForWriteStallClear",
             RuntimeMsg::CancelWaitForWriteStallClear { .. } => "CancelWaitForWriteStallClear",
-            RuntimeMsg::RetryGc => "RetryGc",
             RuntimeMsg::Test(msg) => msg.kind_name(),
         }
     }
@@ -641,25 +601,15 @@ impl TestRuntimeMsg {
     /// These are the test-only hooks that mutate the manifest or run a
     /// compaction, mirroring the production messages the gate defers.
     fn defers_under_publication_gate(&self) -> bool {
-        matches!(
-            self,
-            TestRuntimeMsg::ManifestAddSst { .. }
-                | TestRuntimeMsg::ManifestCompactionComplete { .. }
-                | TestRuntimeMsg::RunCompaction { .. }
-        )
+        matches!(self, TestRuntimeMsg::RunCompaction { .. })
     }
 
     /// How an active storage-verification barrier must treat this hook.
     fn verification_barrier_action(&self) -> VerificationBarrierAction {
         match self {
-            TestRuntimeMsg::FlushComplete { .. }
-            | TestRuntimeMsg::DeleteObsoleteSsts { .. }
-            | TestRuntimeMsg::ManifestAddSst { .. }
-            | TestRuntimeMsg::ManifestCompactionComplete { .. } => VerificationBarrierAction::Defer,
             TestRuntimeMsg::WalAppend { request_id, .. }
             | TestRuntimeMsg::WalAppendDeleteRange { request_id, .. }
             | TestRuntimeMsg::WalRotate { request_id }
-            | TestRuntimeMsg::CheckGc { request_id }
             | TestRuntimeMsg::RunCompaction { request_id, .. } => {
                 VerificationBarrierAction::Reject {
                     request_id: *request_id,
@@ -671,16 +621,11 @@ impl TestRuntimeMsg {
 
     fn request_id(&self) -> Option<u64> {
         match self {
-            TestRuntimeMsg::FlushComplete { request_id, .. }
-            | TestRuntimeMsg::CheckCompaction { request_id }
+            TestRuntimeMsg::CheckCompaction { request_id }
             | TestRuntimeMsg::RunCompaction { request_id, .. }
             | TestRuntimeMsg::WalAppend { request_id, .. }
             | TestRuntimeMsg::WalAppendDeleteRange { request_id, .. }
             | TestRuntimeMsg::WalRotate { request_id }
-            | TestRuntimeMsg::CheckGc { request_id }
-            | TestRuntimeMsg::DeleteObsoleteSsts { request_id, .. }
-            | TestRuntimeMsg::ManifestAddSst { request_id, .. }
-            | TestRuntimeMsg::ManifestCompactionComplete { request_id, .. }
             | TestRuntimeMsg::Read { request_id, .. }
             | TestRuntimeMsg::RangeScan { request_id, .. }
             | TestRuntimeMsg::GetCurrentSequence { request_id }
@@ -696,16 +641,11 @@ impl TestRuntimeMsg {
 
     fn kind_name(&self) -> &'static str {
         match self {
-            TestRuntimeMsg::FlushComplete { .. } => "FlushComplete",
             TestRuntimeMsg::CheckCompaction { .. } => "CheckCompaction",
             TestRuntimeMsg::RunCompaction { .. } => "RunCompaction",
             TestRuntimeMsg::WalAppend { .. } => "WalAppend",
             TestRuntimeMsg::WalAppendDeleteRange { .. } => "WalAppendDeleteRange",
             TestRuntimeMsg::WalRotate { .. } => "WalRotate",
-            TestRuntimeMsg::CheckGc { .. } => "CheckGc",
-            TestRuntimeMsg::DeleteObsoleteSsts { .. } => "DeleteObsoleteSsts",
-            TestRuntimeMsg::ManifestAddSst { .. } => "ManifestAddSst",
-            TestRuntimeMsg::ManifestCompactionComplete { .. } => "ManifestCompactionComplete",
             TestRuntimeMsg::Read { .. } => "Read",
             TestRuntimeMsg::RangeScan { .. } => "RangeScan",
             TestRuntimeMsg::GetCurrentSequence { .. } => "GetCurrentSequence",
@@ -716,6 +656,48 @@ impl TestRuntimeMsg {
             TestRuntimeMsg::Noop { .. } => "Noop",
             TestRuntimeMsg::StartupPing { .. } => "StartupPing",
         }
+    }
+}
+
+/// The worker and WAL prefix observed together at a storage barrier.
+/// The caller reads the worker's verified selection while the barrier is held.
+pub struct LocalCapture {
+    pub(super) catalog: cntryl_midge_durability::selection::local::CatalogHandle,
+    pub(super) prefix: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+    pub(super) allow_synced_tail: bool,
+    pub(crate) memory: cntryl_midge_core::common::resource_budget::ResourceBudget,
+}
+
+impl LocalCapture {
+    pub(crate) fn selected(
+        &self,
+        timeout: std::time::Duration,
+    ) -> MidgeResult<cntryl_midge_durability::selection::local::LocalSelection> {
+        let selected = self.catalog.selected(timeout)?;
+        let root = selected.root();
+        let prefix = self.prefix;
+        if root.epoch != prefix.writer_epoch
+            || root.sequence_limit != prefix.sequence_limit
+            || !root.active.is_some_and(|active| {
+                active.segment == prefix.segment_id
+                    && (active.end == prefix.end_offset
+                        || (self.allow_synced_tail && active.end > prefix.end_offset))
+            })
+        {
+            return Err(MidgeError::Fenced(
+                "storage barrier WAL selection changed".into(),
+            ));
+        }
+        Ok(selected)
+    }
+}
+
+impl std::fmt::Debug for LocalCapture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalCapture")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
     }
 }
 
@@ -807,6 +789,25 @@ pub enum RuntimeResponse {
         health: cntryl_midge_core::types::EngineHealth,
         sequence: u64,
     },
+    LocalStorageBarrier {
+        request_id: u64,
+        health: cntryl_midge_core::types::EngineHealth,
+        sequence: u64,
+        capture: Box<LocalCapture>,
+    },
+    CloudInspectionBarrier {
+        request_id: u64,
+        health: cntryl_midge_core::types::EngineHealth,
+        capture: crossbeam::channel::Receiver<
+            MidgeResult<cntryl_midge_durability::selection::remote::CloudInspection>,
+        >,
+    },
+    CloudBackupBarrier {
+        request_id: u64,
+        capture: crossbeam::channel::Receiver<
+            MidgeResult<cntryl_midge_durability::selection::remote::CloudBackupCut>,
+        >,
+    },
 
     /// Current authoritative runtime sequence.
     #[cfg(test)]
@@ -862,6 +863,9 @@ impl RuntimeResponse {
             | RuntimeResponse::StorageLayoutSnapshot { request_id, .. }
             | RuntimeResponse::HandoffFlushRequired { request_id }
             | RuntimeResponse::StorageVerificationBarrier { request_id, .. }
+            | RuntimeResponse::LocalStorageBarrier { request_id, .. }
+            | RuntimeResponse::CloudInspectionBarrier { request_id, .. }
+            | RuntimeResponse::CloudBackupBarrier { request_id, .. }
             | RuntimeResponse::BeginTransactionResult { request_id, .. }
             | RuntimeResponse::WriteStallStatus { request_id, .. } => *request_id,
             #[cfg(test)]
@@ -888,6 +892,9 @@ impl RuntimeResponse {
             RuntimeResponse::StorageLayoutSnapshot { .. } => "StorageLayoutSnapshot",
             RuntimeResponse::HandoffFlushRequired { .. } => "HandoffFlushRequired",
             RuntimeResponse::StorageVerificationBarrier { .. } => "StorageVerificationBarrier",
+            RuntimeResponse::LocalStorageBarrier { .. } => "LocalStorageBarrier",
+            RuntimeResponse::CloudInspectionBarrier { .. } => "CloudInspectionBarrier",
+            RuntimeResponse::CloudBackupBarrier { .. } => "CloudBackupBarrier",
             RuntimeResponse::BeginTransactionResult { .. } => "BeginTransactionResult",
             RuntimeResponse::WriteStallStatus { .. } => "WriteStallStatus",
             #[cfg(test)]

@@ -454,10 +454,7 @@ impl EventLoop {
 
     fn validation_completion_blocked(&self) -> bool {
         self.wal_group_in_flight()
-            || self
-                .publication
-                .publication_gate
-                .blocks_validation_completion()
+            || self.publication.publication_gate.is_active()
             || self.publication.verification_barrier.is_active()
     }
 

@@ -8,8 +8,9 @@ use super::super::OpenOptions;
 use super::super::IN_MEMORY_OPEN_COUNTER;
 use super::StartupStoragePath;
 use crate::config::Storage;
-use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
+use cntryl_midge_durability::selection::namespace::Namespace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -19,6 +20,55 @@ impl StartupStoragePath {
     /// and each missing parent directory, is made durable before startup
     /// writes anything below it.
     pub(super) fn resolve(opts: &OpenOptions) -> MidgeResult<Self> {
+        Self::resolve_scoped(opts, None)
+    }
+
+    pub(super) fn resolve_scoped(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        if matches!(opts.storage(), Storage::Local { .. }) {
+            return Self::resolve_selected_local(opts, scope);
+        }
+        Self::resolve_with_probe(opts, scope, |_, _| Ok(()))
+    }
+
+    /// A new local selection can claim only an empty directory. Probe an
+    /// existing root before syncing any host directory. `open_leased` checks
+    /// the complete selected history again before acquiring authority.
+    pub(super) fn resolve_selected_local(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+    ) -> MidgeResult<Self> {
+        if !matches!(opts.storage(), Storage::Local { .. }) {
+            return Err(MidgeError::InvalidArgument(
+                "local selection requires an independent local database".into(),
+            ));
+        }
+        Self::resolve_with_probe(opts, scope, |fs, path| {
+            if Namespace::read_local(fs)?.is_none()
+                && !fs
+                    .list_dir(&FsPath::new("."))
+                    .map_err(FsError::into_midge)?
+                    .is_empty()
+            {
+                return Err(MidgeError::CompatibilityError(format!(
+                    "occupied local directory without a FORMAT 12 namespace at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn resolve_with_probe(
+        opts: &OpenOptions,
+        scope: Option<&DeadlineScope>,
+        probe: impl Fn(&dyn Fs, &Path) -> MidgeResult<()>,
+    ) -> MidgeResult<Self> {
+        if let Some(scope) = scope {
+            scope.check("local storage admission")?;
+        }
         let (db_path, memory_mode) = match opts.storage() {
             Storage::InMemory => {
                 let counter = IN_MEMORY_OPEN_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -34,20 +84,26 @@ impl StartupStoragePath {
                 (path, true)
             }
             Storage::Local { path } => (path.clone(), false),
-            Storage::Cloud {
-                local_cache_path, ..
+            Storage::Cloud { .. } | Storage::CloudSimulated { .. } => {
+                return Err(MidgeError::InvalidArgument(
+                    "cloud cache requires a verified remote selection".into(),
+                ));
             }
-            | Storage::CloudSimulated {
-                local_cache_path, ..
-            } => (local_cache_path.clone(), false),
         };
         let root: Arc<dyn Fs> = if let Some(injected) = opts.injected_filesystem() {
+            if !memory_mode {
+                probe(injected.as_ref(), &db_path)?;
+            }
             injected
         } else if memory_mode {
             Arc::new(cntryl_midge_core::io::MockFs::new())
         } else {
-            // Create durably first so a failure keeps its operating-system
-            // error kind; the root then already exists.
+            // Probe an existing host root before even syncing its parent.
+            // Never use host addressing for an injected filesystem.
+            if db_path.is_dir() {
+                let existing = existing_host_root(&db_path)?;
+                probe(existing.as_ref(), &db_path)?;
+            }
             cntryl_midge_core::io::durable_dir::create_path_durably(&db_path)?;
             Arc::new(
                 cntryl_midge_core::io::RealFs::open_existing(&db_path)
@@ -55,26 +111,10 @@ impl StartupStoragePath {
             )
         };
         Ok(Self {
-            prepared: opts.prepared.clone(),
             db_path,
             memory_mode,
             root,
-            held_database: false,
         })
-    }
-
-    /// Note whether the directory already holds a database. The caller owns
-    /// the writer lease, so no other process can create one meanwhile, and
-    /// has not written a FORMAT marker yet.
-    pub(super) fn detect_database(&mut self) -> MidgeResult<()> {
-        self.held_database = !self.memory_mode
-            && self
-                .root
-                .exists(&FsPath::new(
-                    cntryl_midge_durability::metadata::files::FORMAT,
-                ))
-                .map_err(FsError::into_midge)?;
-        Ok(())
     }
 }
 

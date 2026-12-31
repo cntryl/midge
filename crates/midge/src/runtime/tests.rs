@@ -23,6 +23,7 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
             max_admission_delay: delay,
             ..Default::default()
         },
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (mut runtime, handle) = runtime.start_with_config(state, config)?;
@@ -173,7 +174,11 @@ impl SpilledRuntime {
         std::fs::create_dir_all(&db_path).expect("create db directory");
         let state = RuntimeState::new(db_path.clone(), false);
         let (runtime, _) = Runtime::new();
-        let (runtime, handle) = runtime.start_with_config(state, RuntimeConfig::default())?;
+        let config = RuntimeConfig {
+            writer_epoch: state.writer_epoch,
+            ..RuntimeConfig::default()
+        };
+        let (runtime, handle) = runtime.start_with_config(state, config)?;
         Ok(Self {
             runtime,
             handle,
@@ -210,81 +215,70 @@ impl SpilledRuntime {
     }
 }
 
+/// The state of a fresh FORMAT 12 database in a simulated versioned store.
+pub(in crate::runtime) fn create_test_cloud_state(
+    db_path: &std::path::Path,
+) -> cntryl_midge_core::common::MidgeResult<RuntimeState> {
+    use cntryl_midge_core::{
+        common::OperationDeadline,
+        io::Fs,
+        simulation::{clock::SimulatedClock, crash_fs::CrashDevice},
+    };
+    use cntryl_midge_durability::selection::{remote::ControlStore, Genesis};
+    use cntryl_midge_storage::{
+        cloud::CloudStorage,
+        simulation::{Schedule, SimulatedObjectStore},
+    };
+
+    let timeout = Duration::from_secs(30);
+    let database = [9; 16];
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = ControlStore::new(
+        Arc::new(CloudStorage::new(Arc::new(objects.process()), "db".into())),
+        database,
+        Arc::new(SimulatedClock::new()),
+        Duration::from_mins(1),
+        Duration::from_secs(1),
+    )?;
+    let genesis = Genesis {
+        database,
+        owner: [1; 16],
+        epoch: 1,
+        publication: [2; 16],
+        sequence_limit: 4096,
+        segment_limit: 64,
+    };
+    let memory =
+        crate::runtime::memory::EngineMemory::new(&crate::OpenOptions::local(db_path).build()?);
+    let deadline = OperationDeadline::from_budget(timeout);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([3; 16], genesis, &deadline)?;
+    let cache = writer.start_cache(fs.clone(), [4; 16])?;
+    let replay = store.recover_memtables(None, &deadline, memory.recovery_memtables())?;
+    RuntimeState::try_from(crate::runtime::state::CloudStartup {
+        db_path,
+        fs,
+        writer,
+        cache,
+        replay,
+        memory: &memory,
+        timeout,
+        deadline,
+    })
+}
+
 #[cfg(feature = "failpoints")]
 struct CloudAsyncRuntime {
     runtime: Option<Runtime>,
     handle: RuntimeHandle,
-    db_path: std::path::PathBuf,
-    store: Arc<cntryl_midge_durability::lease::fs_leader_store::FsLeaderStore>,
     _directory: tempfile::TempDir,
 }
 
 #[cfg(feature = "failpoints")]
 impl CloudAsyncRuntime {
     fn new() -> cntryl_midge_core::common::MidgeResult<Self> {
-        use cntryl_midge_durability::lease::LeaderStore as _;
-
         let directory = tempfile::tempdir().expect("CloudAsync runtime directory");
-        let db_path = directory.path().join("db");
-        std::fs::create_dir_all(&db_path).expect("create CloudAsync database");
-        let state = RuntimeState::new_in_epoch(&db_path, false, 1);
-        let cloud = Arc::new(cntryl_midge_storage::filesystem::FileSystem::new(
-            db_path.join("cloud-store"),
-        )?);
-        let shared_metadata = Arc::new(
-            cntryl_midge_storage::cloud::CloudStorage::from_object_store(
-                cloud.clone(),
-                Duration::from_secs(5),
-            ),
-        );
-        let inventory: Arc<dyn cntryl_midge_storage::inventory::ObjectInventory> = cloud.clone();
-        let hybrid = Arc::new(cntryl_midge_storage::HybridStorage::with_policy(
-            cloud,
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        ));
-        hybrid.configure_object_inventories(Arc::clone(&inventory), inventory)?;
-        let store = Arc::new(
-            cntryl_midge_durability::lease::fs_leader_store::FsLeaderStore::new(
-                cntryl_midge_core::io::real::test_root(db_path.join("cloud-store")),
-                cntryl_midge_durability::lease::LeaseClock::default(),
-            ),
-        );
-        let leader_store: Arc<dyn cntryl_midge_durability::lease::LeaderStore> = store.clone();
-        store.acquire_leadership("test-writer")?;
-        cntryl_midge_durability::metadata::ensure_or_create_format_marker(&state.fs, &db_path)?;
-        cntryl_midge_durability::metadata::ManifestPersistence::save_with_fs(
-            &state.fs,
-            &state.manifest,
-        )
-        .map_err(cntryl_midge_core::common::MidgeError::Internal)?;
-        let deadline =
-            cntryl_midge_core::common::OperationDeadline::from_budget(Duration::from_secs(5));
-        crate::runtime::ddl::fence_remote_registry_on_startup(
-            &hybrid,
-            &crate::runtime::ddl::DdlLeaseAuthority {
-                store: Arc::clone(&leader_store),
-                holder_id: "test-writer".into(),
-                writer_epoch: 1,
-            },
-            &deadline,
-        )?;
-        crate::runtime::hybrid_persistence::mirror_control_metadata_within(
-            crate::runtime::hybrid_persistence::CloudMetadataMirrorContext {
-                cloud: &shared_metadata,
-                fs: state.fs.as_ref(),
-                publication_lock: &crate::runtime::MetadataPublicationLock::default(),
-                lock_wait_budget: Duration::from_secs(5),
-                deadline: &deadline,
-                authority: crate::runtime::hybrid_persistence::CloudMetadataMirrorAuthority {
-                    store: store.as_ref(),
-                    holder_id: "test-writer",
-                    writer_epoch: 1,
-                },
-            },
-            |_| Ok(()),
-        )?;
-        crate::runtime::hybrid_persistence::CloudPersistence::new(Arc::clone(&hybrid))
-            .fence_cloud_wal_catalog(1)?;
+        let state = create_test_cloud_state(&directory.path().join("db"))?;
         let policy = crate::runtime::CloudRuntimePolicy {
             wal_seal: crate::runtime::CloudWalSealPolicy {
                 min_segment_bytes: 0,
@@ -295,13 +289,8 @@ impl CloudAsyncRuntime {
         };
         let config = RuntimeConfig {
             wal_durability_policy: DurabilityPolicy::CloudAsync,
-            hybrid_storage: Some(hybrid),
-            cloud_metadata_storage: Some(shared_metadata),
             cloud_runtime_policy: policy,
-            provider_ddl_fencing: true,
-            leader_store: Some(Arc::clone(&leader_store)),
-            leader_holder_id: Some("test-writer".into()),
-            writer_epoch: 1,
+            writer_epoch: state.writer_epoch,
             retry_policy: RuntimeRetryPolicy::fast_for_testing(),
             ..RuntimeConfig::default()
         };
@@ -310,8 +299,6 @@ impl CloudAsyncRuntime {
         Ok(Self {
             runtime: Some(runtime),
             handle,
-            db_path,
-            store,
             _directory: directory,
         })
     }
@@ -617,92 +604,6 @@ fn cloud_seal_control_and_read(
 }
 
 #[cfg(feature = "failpoints")]
-#[test]
-fn should_cancel_cloud_footer_when_lease_is_lost_after_prefix_sync(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: append a CloudAsync record and release its lease after the
-    // accepted prefix sync, before the event loop admits the footer. The loop
-    // may start that seal by itself right after the write.
-    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let fixture = CloudAsyncRuntime::new()?;
-    let store = Arc::clone(&fixture.store);
-    let (released, release_observed) = crossbeam::channel::bounded(1);
-    fail::cfg_callback(
-        "midge::cloud::inject_fail_after_wal_flush_before_rotate",
-        move || {
-            let result = store.release_if_owner("test-writer", 1);
-            let _ = released.send(result.is_ok_and(|released| released));
-        },
-    )
-    .expect("release leadership between prefix sync and footer admission");
-    let sequence = apply_cloud_async_put(&fixture, 96_300, b"stale-footer-lease")?;
-    let wal_path = fixture
-        .db_path
-        .join(cntryl_midge_durability::wal::WAL_DIR)
-        .join(cntryl_midge_durability::wal::segment_file_name(1));
-    let before = std::fs::metadata(&wal_path)?.len();
-
-    // Act: request cloud durability. The callback releases the lease only
-    // after the accepted prefix sync reaches the reversible cancellation edge.
-    let seal = request_cloud_async_seal(&fixture, 96_301, sequence)?;
-    let response = seal.recv_timeout(Duration::from_secs(5));
-    let was_released = release_observed.recv_timeout(Duration::from_secs(5));
-    fail::remove("midge::cloud::inject_fail_after_wal_flush_before_rotate");
-    let after = std::fs::metadata(&wal_path)?.len();
-    let _ = fixture.shutdown();
-
-    // Assert: lease loss cancels the reversible CloudFlush and no footer bytes
-    // or successful seal receipt escape.
-    assert_eq!(
-        was_released,
-        Ok(true),
-        "test takeover did not release the lease"
-    );
-    assert!(matches!(
-        response,
-        Ok(RuntimeResponse::Error {
-            request_id: 96_301,
-            ..
-        })
-    ));
-    assert_eq!(after, before, "stale authority appended WAL footer bytes");
-    Ok(())
-}
-
-#[cfg(feature = "failpoints")]
-#[test]
-fn should_fence_cloud_seal_when_footer_transition_fails_after_async_sync(
-) -> cntryl_midge_core::common::MidgeResult<()> {
-    // Arrange: fail after the accepted footer append and its durability barrier.
-    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
-    let fixture = CloudAsyncRuntime::new()?;
-    let sequence = apply_cloud_async_put(&fixture, 96_310, b"footer-accepted-failure")?;
-    fail::cfg("midge::wal_transition::after_footer", "return")
-        .expect("configure post-footer failure");
-
-    // Act
-    let seal = request_cloud_async_seal(&fixture, 96_311, sequence)?;
-    let response = seal.recv_timeout(Duration::from_secs(5));
-    fail::remove("midge::wal_transition::after_footer");
-    let shutdown = fixture.shutdown();
-
-    // Assert: the accepted footer is retained as a recovery obligation and no
-    // successful seal acknowledgement escapes the failed rotation transition.
-    assert!(matches!(
-        response,
-        Ok(RuntimeResponse::Error {
-            request_id: 96_311,
-            ..
-        })
-    ));
-    assert!(
-        shutdown.is_err(),
-        "fenced footer failure reported clean shutdown"
-    );
-    Ok(())
-}
-
-#[cfg(feature = "failpoints")]
 fn spilled_strict_message(
     request_id: u64,
     source: crate::runtime::transaction_spill::TransactionOpSource,
@@ -876,22 +777,9 @@ fn should_recover_spilled_strict_commit_after_post_sync_apply_failure(
 
     // Assert: cold recovery replays the complete synced spill as one unit.
     fixture.runtime.shutdown();
-    let recovered = RuntimeState::try_new(
-        fixture.db_path.clone(),
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Strict,
-    )?;
+    let recovered = RuntimeState::try_new(fixture.db_path.clone(), false)?;
     assert_eq!(recovered.applied_sequence, 3);
-    let family = recovered.get_cf(0).expect("recovered column family");
-    let snapshot = crate::runtime::read_snapshot::ReadSnapshot::new(
-        Arc::clone(&family.memtable),
-        family.immutable_memtables.clone(),
-        recovered.manifest.files.clone(),
-        Arc::clone(&recovered.fs),
-        std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
-        false,
-        u64::MAX,
-    );
+    let snapshot = crate::runtime::read_snapshot::table_fixture::snapshot_of(&recovered, 0);
     assert_eq!(
         snapshot.get(b"spill-recovered", recovered.applied_sequence)?,
         Some(b"durable-before-apply".to_vec())
@@ -947,6 +835,7 @@ fn should_report_compaction_debt_when_pending_bytes_reach_the_hard_limit(
             pending_compaction_hard_limit: Some(1024),
             ..Default::default()
         },
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (runtime, _) = Runtime::new();
@@ -981,7 +870,7 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
     let mask = crate::runtime::write_admission::PRESSURE_MEMORY
-        | crate::runtime::write_admission::PRESSURE_CLOUD_PENDING;
+        | crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY;
 
     // Act
     let rejected = thread::scope(|scope| {
@@ -999,11 +888,11 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
 
     // Assert: overlapping causes describe one rejected preflight.
     assert!(matches!(&rejected, Err(MidgeError::WriteStall(message))
-        if message.contains("memtable memory pressure") && message.contains("cloud WAL backlog")));
+        if message.contains("memtable memory pressure") && message.contains("cloud storage capacity")));
     let counts = handle.diagnostics.write_admission_snapshot();
     assert_eq!(counts.ingest_hint_total, 1);
     assert_eq!(counts.hint_memory_total, 1);
-    assert_eq!(counts.hint_cloud_pending_total, 1);
+    assert_eq!(counts.hint_upload_stalled_total, 1);
     assert_eq!(counts.hint_unknown_total, 0);
     assert_eq!(counts.commit_write_stall_total, 0);
     assert_eq!(handle.router.pending_len(), 0);
@@ -1090,7 +979,7 @@ fn should_count_preflight_queue_pressure_when_ingest_cannot_submit_its_check() {
     let (_runtime, mut handle) = Runtime::new();
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
-    handle.send(RuntimeMsg::RetryGc).unwrap();
+    handle.send(RuntimeMsg::Shutdown).unwrap();
     // Act
     let rejected = handle.check_ingest_write_stall(0);
     let operator = handle.check_write_stall(0);
@@ -1101,7 +990,7 @@ fn should_count_preflight_queue_pressure_when_ingest_cannot_submit_its_check() {
     assert_eq!(counts.queue_total, 1);
     assert_eq!(counts.ingest_hint_total, 0);
     assert_eq!(handle.router.pending_len(), 0);
-    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
+    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::Shutdown)));
     assert!(rx.try_recv().is_err());
 }
 
@@ -1111,7 +1000,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
     let (_runtime, mut handle) = Runtime::new();
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
-    handle.send(RuntimeMsg::RetryGc).expect("fill queue");
+    handle.send(RuntimeMsg::Shutdown).expect("fill queue");
     let op = TransactionOp::Put {
         cf_id: 0,
         key: bytes::Bytes::from_static(b"rejected"),
@@ -1130,7 +1019,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
 
     // Act
     let rejected = handle.send_apply_transaction_and_wait(7001, submission());
-    let control = handle.send(RuntimeMsg::RetryGc);
+    let control = handle.send(RuntimeMsg::Shutdown);
 
     // Assert
     assert!(matches!(rejected, Err(MidgeError::WriteStall(_))));
@@ -1168,7 +1057,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
     assert!(matches!(spilled, Err(MidgeError::WriteStall(_))));
     assert_eq!(handle.diagnostics.write_admission_snapshot().queue_total, 2);
     assert_eq!(handle.router.pending_len(), 0);
-    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
+    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::Shutdown)));
     assert!(
         rx.try_recv().is_err(),
         "rejected writes never enter the queue"
@@ -1191,7 +1080,7 @@ fn should_keep_ddl_rejection_definite_when_the_runtime_queue_is_full() {
     let (_runtime, mut handle) = Runtime::new();
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
-    handle.send(RuntimeMsg::RetryGc).expect("fill queue");
+    handle.send(RuntimeMsg::Shutdown).expect("fill queue");
 
     // Act
     let create = handle.send_ddl_and_wait(RuntimeMsg::ManifestCreateColumnFamily {
@@ -1208,7 +1097,7 @@ fn should_keep_ddl_rejection_definite_when_the_runtime_queue_is_full() {
     // be converted to an unknown outcome.
     assert!(matches!(create, Err(MidgeError::WriteStall(_))));
     assert!(matches!(drop, Err(MidgeError::WriteStall(_))));
-    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
+    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::Shutdown)));
     assert!(rx.try_recv().is_err());
 }
 
@@ -1502,12 +1391,12 @@ fn verify_shutdown_during_continuous_write_flood() {
     );
     // The shutdown was answered. Its worker may still be closing.
     assert!(matches!(
-        handle.send(RuntimeMsg::RetryGc),
+        handle.send(RuntimeMsg::Shutdown),
         Err(MidgeError::Busy(_) | MidgeError::Closed(_))
     ));
     assert!(runtime.wait_for_exit(HANG_LIMIT));
     assert!(matches!(
-        handle.send(RuntimeMsg::RetryGc),
+        handle.send(RuntimeMsg::Shutdown),
         Err(MidgeError::Closed(_))
     ));
 }
@@ -1589,6 +1478,7 @@ fn should_answer_outcome_unknown_for_pending_apply_transaction_given_event_loop_
     let state = RuntimeState::new(temp_dir.path().to_path_buf(), false);
     let config = RuntimeConfig {
         wal_durability_policy: DurabilityPolicy::Strict,
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (mut runtime, handle) = runtime
@@ -1669,6 +1559,7 @@ fn should_finish_accepted_transaction_given_caller_times_out_before_event_loop_r
     let config = RuntimeConfig {
         wal_durability_policy: DurabilityPolicy::Strict,
         runtime_response_timeout: Duration::from_millis(20),
+        writer_epoch: state.writer_epoch,
         ..RuntimeConfig::default()
     };
     let (mut runtime, handle) = runtime
@@ -1802,7 +1693,7 @@ fn should_not_block_snapshot_release_when_closing_queue_is_full() {
     for _ in 0..RUNTIME_QUEUE_CAPACITY {
         handle
             .msg_tx
-            .try_send(RuntimeMsg::RetryGc)
+            .try_send(RuntimeMsg::Shutdown)
             .expect("fill bounded runtime queue");
     }
     handle.lifecycle.begin_shutdown();
@@ -1818,39 +1709,6 @@ fn should_not_block_snapshot_release_when_closing_queue_is_full() {
         "snapshot release blocked on the full closing queue"
     );
     drop(runtime);
-}
-
-#[test]
-fn should_coalesce_gc_retries_when_snapshots_release_while_event_loop_is_busy() {
-    // Arrange: nothing drains the queue, as when the event loop is busy with a
-    // slow request, and every snapshot holds a distinct last SST pin.
-    let (_runtime, mut handle) = Runtime::new();
-    let (tx, rx) = crossbeam::channel::bounded(RUNTIME_QUEUE_CAPACITY);
-    handle.msg_tx = tx;
-    let releases = RUNTIME_QUEUE_CAPACITY as u64 * 2;
-    for id in 0..releases {
-        assert!(handle
-            .snapshot_pins
-            .register(id, 1, vec![format!("{id}.sst")]));
-    }
-
-    // Act
-    for id in 0..releases {
-        assert!(handle.unregister_snapshot_pin(id));
-    }
-
-    // Assert: releases cannot starve unrelated requests of queue capacity.
-    assert_eq!(rx.len(), 1, "one queued retry covers every release");
-    assert!(handle.send(RuntimeMsg::RetryGc).is_ok());
-    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
-
-    // Act: once the event loop starts the retry, a later release queues again.
-    handle.snapshot_pins.begin_queued_gc_retry();
-    assert!(handle
-        .snapshot_pins
-        .register(releases, 1, vec!["late.sst".into()]));
-    assert!(handle.unregister_snapshot_pin(releases));
-    assert!(matches!(rx.try_recv(), Ok(RuntimeMsg::RetryGc)));
 }
 
 // =========== next_request_id Tests ===========
@@ -1974,19 +1832,6 @@ fn should_return_none_for_shutdown_message() {
 }
 
 fn write_side_request_response_messages() -> Vec<RuntimeMsg> {
-    let file_meta = FileMeta {
-        name: "contract.sst".to_string(),
-        level: 0,
-        size_bytes: 1,
-        content_crc32c: None,
-        cf_id: 0,
-        smallest_key: None,
-        largest_key: None,
-        smallest_seq: None,
-        largest_seq: None,
-        key_bounds_complete: false,
-        earliest_expiration_millis: None,
-    };
     let compaction_plan = CompactionPlan {
         input_files: vec!["input.sst".to_string()],
         source_level: 0,
@@ -1999,12 +1844,6 @@ fn write_side_request_response_messages() -> Vec<RuntimeMsg> {
             cf_id: 0,
             caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
         },
-        RuntimeMsg::Test(TestRuntimeMsg::FlushComplete {
-            request_id: 2,
-            cf_id: 0,
-            sst_name: "flushed.sst".to_string(),
-            sequence: 10,
-        }),
         RuntimeMsg::Test(TestRuntimeMsg::CheckCompaction { request_id: 3 }),
         RuntimeMsg::Test(TestRuntimeMsg::RunCompaction {
             request_id: 4,
@@ -2026,20 +1865,6 @@ fn write_side_request_response_messages() -> Vec<RuntimeMsg> {
             durability_policy: None,
         }),
         RuntimeMsg::Test(TestRuntimeMsg::WalRotate { request_id: 7 }),
-        RuntimeMsg::Test(TestRuntimeMsg::CheckGc { request_id: 12 }),
-        RuntimeMsg::Test(TestRuntimeMsg::DeleteObsoleteSsts {
-            request_id: 13,
-            sst_names: vec!["old.sst".to_string()],
-        }),
-        RuntimeMsg::Test(TestRuntimeMsg::ManifestAddSst {
-            request_id: 14,
-            file_meta: file_meta.clone(),
-        }),
-        RuntimeMsg::Test(TestRuntimeMsg::ManifestCompactionComplete {
-            request_id: 15,
-            removed: vec!["old.sst".to_string()],
-            added: vec![file_meta],
-        }),
         RuntimeMsg::Test(TestRuntimeMsg::GetRuntimeConfig { request_id: 19 }),
     ]
 }
@@ -2147,15 +1972,10 @@ fn should_extract_request_id_from_response() {
 }
 
 fn runtime_response_fixtures() -> Vec<RuntimeResponse> {
-    let snapshot = Arc::new(crate::runtime::read_snapshot::ReadSnapshot::new(
+    let snapshot = crate::runtime::read_snapshot::table_fixture::memory_snapshot(
         Arc::new(cntryl_midge_table::memtable::SkipListMemtable::new()),
-        vec![],
-        vec![],
-        Arc::new(cntryl_midge_core::io::MockFs::new()),
-        std::path::PathBuf::new(),
-        true,
-        0,
-    ));
+        Vec::new(),
+    );
     vec![
         RuntimeResponse::Ok { request_id: 1 },
         RuntimeResponse::Error {
@@ -2512,39 +2332,6 @@ fn should_clone_compaction_plan_preserving_all_fields() {
 // =========== FileMeta Tests ===========
 
 #[test]
-fn should_clone_file_meta_preserving_all_fields() {
-    // Arrange
-    let meta = FileMeta {
-        name: "sst.sst".to_string(),
-        level: 2,
-        size_bytes: 100,
-        content_crc32c: Some(0xdead_beef),
-        cf_id: 4,
-        smallest_key: Some(b"a".to_vec()),
-        largest_key: Some(b"z".to_vec()),
-        smallest_seq: Some(1),
-        largest_seq: Some(100),
-        key_bounds_complete: true,
-        earliest_expiration_millis: None,
-    };
-
-    // Act
-    let cloned = meta.clone();
-
-    // Assert - clone must be an independent, field-complete copy
-    assert_eq!(cloned.name, meta.name);
-    assert_eq!(cloned.level, meta.level);
-    assert_eq!(cloned.size_bytes, meta.size_bytes);
-    assert_eq!(cloned.content_crc32c, meta.content_crc32c);
-    assert_eq!(cloned.cf_id, meta.cf_id);
-    assert_eq!(cloned.smallest_key, meta.smallest_key);
-    assert_eq!(cloned.largest_key, meta.largest_key);
-    assert_eq!(cloned.smallest_seq, meta.smallest_seq);
-    assert_eq!(cloned.largest_seq, meta.largest_seq);
-    assert_eq!(cloned.key_bounds_complete, meta.key_bounds_complete);
-}
-
-#[test]
 fn should_report_runtime_timeout_counters_when_callers_time_out() {
     // Arrange
     let temp_dir = tempfile::TempDir::new().expect("create runtime directory");
@@ -2637,9 +2424,9 @@ fn should_count_abandoned_request_given_routed_transaction_when_caller_times_out
 fn should_defer_layout_mutating_messages_when_publication_gate_classifies() {
     // Arrange
     let deferred = vec![
-        RuntimeMsg::ManifestPersist {
+        RuntimeMsg::ManifestCreateColumnFamily {
             request_id: 1,
-            origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
+            name: "held".into(),
         },
         RuntimeMsg::ManifestCreateColumnFamily {
             request_id: 2,
@@ -2659,7 +2446,6 @@ fn should_defer_layout_mutating_messages_when_publication_gate_classifies() {
             succeeded: true,
         },
         RuntimeMsg::CompactAll { request_id: 5 },
-        RuntimeMsg::RetryGc,
     ];
     let passed = vec![
         RuntimeMsg::WalSync { request_id: 6 },
@@ -2701,36 +2487,6 @@ fn should_defer_layout_mutating_messages_when_publication_gate_classifies() {
 }
 
 #[test]
-fn should_classify_test_hooks_through_the_test_table_when_publication_gate_classifies() {
-    // Arrange
-    let manifest_hook = RuntimeMsg::Test(TestRuntimeMsg::ManifestAddSst {
-        request_id: 1,
-        file_meta: FileMeta {
-            name: "a.sst".to_string(),
-            level: 0,
-            size_bytes: 1,
-            content_crc32c: None,
-            cf_id: 0,
-            smallest_key: None,
-            largest_key: None,
-            smallest_seq: None,
-            largest_seq: None,
-            key_bounds_complete: false,
-            earliest_expiration_millis: None,
-        },
-    });
-    let inert_hook = RuntimeMsg::Test(TestRuntimeMsg::Noop { request_id: 2 });
-
-    // Act
-    let manifest_hook_is_deferred = manifest_hook.defers_under_publication_gate();
-    let inert_hook_is_deferred = inert_hook.defers_under_publication_gate();
-
-    // Assert
-    assert!(manifest_hook_is_deferred);
-    assert!(!inert_hook_is_deferred);
-}
-
-#[test]
 fn should_classify_messages_when_verification_barrier_is_active() {
     // Arrange
     let rejected = vec![
@@ -2756,23 +2512,20 @@ fn should_classify_messages_when_verification_barrier_is_active() {
             sequence: 1,
             wait_for_ack: false,
         },
-        RuntimeMsg::ManifestPersist {
+        RuntimeMsg::ManifestCreateColumnFamily {
             request_id: 5,
-            origin: cntryl_midge_durability::metadata::accounting::Origin::Unclassified,
+            name: "held".into(),
         },
         RuntimeMsg::CompactAll { request_id: 6 },
     ];
-    let deferred = vec![
-        RuntimeMsg::CompactionComplete {
-            request_id: 7,
-            input_ssts: Vec::new(),
-            output_ssts: Vec::new(),
-            cf_id: 0,
-            target_level: 1,
-            succeeded: true,
-        },
-        RuntimeMsg::RetryGc,
-    ];
+    let deferred = vec![RuntimeMsg::CompactionComplete {
+        request_id: 7,
+        input_ssts: Vec::new(),
+        output_ssts: Vec::new(),
+        cf_id: 0,
+        target_level: 1,
+        succeeded: true,
+    }];
     let allowed = vec![
         RuntimeMsg::GetRuntimeMetrics { request_id: 8 },
         RuntimeMsg::BeginTransaction {
@@ -2836,15 +2589,10 @@ fn should_classify_messages_when_verification_barrier_is_active() {
 fn should_classify_test_hooks_through_the_test_table_when_verification_barrier_classifies() {
     // Arrange
     let rejected = RuntimeMsg::Test(TestRuntimeMsg::WalRotate { request_id: 1 });
-    let deferred = RuntimeMsg::Test(TestRuntimeMsg::DeleteObsoleteSsts {
-        request_id: 2,
-        sst_names: Vec::new(),
-    });
     let allowed = RuntimeMsg::Test(TestRuntimeMsg::Noop { request_id: 3 });
 
     // Act
     let rejected_action = rejected.verification_barrier_action();
-    let deferred_action = deferred.verification_barrier_action();
     let allowed_action = allowed.verification_barrier_action();
 
     // Assert
@@ -2852,7 +2600,6 @@ fn should_classify_test_hooks_through_the_test_table_when_verification_barrier_c
         rejected_action,
         VerificationBarrierAction::Reject { request_id: 1 }
     ));
-    assert_eq!(deferred_action, VerificationBarrierAction::Defer);
     assert_eq!(allowed_action, VerificationBarrierAction::Allow);
 }
 
@@ -2863,8 +2610,10 @@ fn row_after_shutdown_and_lost_disk(
     panic: bool,
 ) -> (crate::MidgeResult<()>, Duration, Option<bytes::Bytes>) {
     let directory = tempfile::tempdir().expect("engine directory");
+    let clock = Arc::new(cntryl_midge_core::simulation::clock::SimulatedClock::new());
     let options = || {
         crate::OpenOptions::cloud_simulated(directory.path(), "shutdown-panic", "db")
+            .lease_clock_for_testing(clock.clone())
             .background_compaction(false)
             .build()
             .expect("cloud options")
@@ -2910,7 +2659,8 @@ fn row_after_shutdown_and_lost_disk(
             std::fs::remove_file(&path).expect("lose local file");
         }
     }
-    // The lease may be released by a detached worker after shutdown returns.
+    // A panicked owner cannot publish a release. Expire its cloud claim.
+    clock.advance(Duration::from_mins(5));
     let deadline = Instant::now() + Duration::from_secs(20);
     let engine = loop {
         match crate::Engine::open(options()) {
@@ -3015,7 +2765,10 @@ fn should_keep_the_panic_result_when_a_shutdown_caller_is_waiting() {
         handle.msg_tx = requests;
         handle.lifecycle.mark_running();
         if queue_is_full {
-            handle.msg_tx.send(RuntimeMsg::RetryGc).expect("fill queue");
+            handle
+                .msg_tx
+                .send(RuntimeMsg::Shutdown)
+                .expect("fill queue");
         }
         let caller = handle.clone();
         let waiting = thread::spawn(move || caller.shutdown(Duration::from_secs(1)));

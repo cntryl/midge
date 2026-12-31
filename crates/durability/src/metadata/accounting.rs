@@ -92,7 +92,6 @@ impl Payload {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OperationKind {
     Checkpoint,
-    JournalAppend,
 }
 
 #[derive(Clone, Default, Debug, Serialize)]
@@ -279,8 +278,16 @@ pub struct Bucket {
     pub active_operations: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountingVersion {
+    JournalTruncationV1,
+    SelectedRootV1,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
+    pub accounting_version: AccountingVersion,
     pub owner_id: u64,
     pub buckets: Vec<Bucket>,
     pub overflow: bool,
@@ -305,7 +312,8 @@ impl Snapshot {
     /// histograms, overflow, escaped mutations and incomplete observations.
     #[cfg(any(test, feature = "internal-testing"))]
     pub fn delta(&self, before: &Self) -> Result<Self, &'static str> {
-        if self.owner_id != before.owner_id
+        if self.accounting_version != before.accounting_version
+            || self.owner_id != before.owner_id
             || self.buckets.len() != ORIGINS * MEDIA
             || before.buckets.len() != ORIGINS * MEDIA
         {
@@ -374,7 +382,17 @@ impl MetricsHandle {
 pub struct Owner(MetricsHandle);
 
 impl Owner {
+    #[must_use]
     pub fn new() -> Self {
+        Self::selected_root()
+    }
+
+    #[must_use]
+    pub fn selected_root() -> Self {
+        Self::with_version(AccountingVersion::SelectedRootV1)
+    }
+
+    fn with_version(accounting_version: AccountingVersion) -> Self {
         let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         let mut buckets = Vec::with_capacity(ORIGINS * MEDIA);
         for origin in Origin::ALL {
@@ -392,6 +410,7 @@ impl Owner {
         }
         Self(MetricsHandle(
             Arc::new(Mutex::new(Snapshot {
+                accounting_version,
                 owner_id,
                 buckets,
                 overflow: owner_id == 0,
@@ -480,6 +499,14 @@ impl Owner {
         });
     }
 
+    /// A selected root replaces the older manifest checkpoint operation.
+    /// Credit it only after its table and family frontier are installed.
+    pub fn selected_checkpoint_committed(&self, origin: Origin, medium: Medium) {
+        self.update(origin, medium, |bucket| {
+            add(&mut bucket.counters.checkpoint_complete_count, 1)
+        });
+    }
+
     pub fn compaction_committed(&self, medium: Medium, bytes: u64) {
         self.update(Origin::CompactionBeforeGc, medium, |bucket| {
             bucket.counters.fold(&Counters {
@@ -563,14 +590,6 @@ impl Operation {
         ledger.counters.snapshot_durable_bytes = bytes;
     }
 
-    pub(crate) fn journal_durable(&self, bytes: u64) {
-        self.ledger.lock().counters.journal_durable_bytes = bytes;
-    }
-
-    pub(crate) fn checkpoint_complete(&self) {
-        self.ledger.lock().counters.checkpoint_complete_count = 1;
-    }
-
     pub(crate) fn finish(mut self, succeeded: bool) {
         self.fold(succeeded, false);
         self.finished = true;
@@ -583,16 +602,9 @@ impl Operation {
         ledger.counters.operation_attempts = 1;
         ledger.counters.operation_failures = u64::from(!succeeded);
         ledger.counters.abandoned_operations = u64::from(abandoned);
-        match self.kind {
-            OperationKind::Checkpoint => {
-                ledger.counters.checkpoint_attempts = 1;
-                ledger.counters.checkpoint_elapsed_ns = ns;
-            }
-            OperationKind::JournalAppend => {
-                ledger.counters.journal_append_attempts = 1;
-                ledger.counters.journal_elapsed_ns = ns;
-            }
-        }
+        let OperationKind::Checkpoint = self.kind;
+        ledger.counters.checkpoint_attempts = 1;
+        ledger.counters.checkpoint_elapsed_ns = ns;
         self.owner.update(self.origin, self.medium, |bucket| {
             let active = bucket.active_operations.checked_sub(1);
             bucket.active_operations = active.unwrap_or(0);
@@ -600,9 +612,7 @@ impl Operation {
                 | ledger.overflow
                 | active.is_none()
                 | bucket.counters.fold(&ledger.counters)
-                | matches!(self.kind, OperationKind::Checkpoint)
-                    .then(|| bucket.checkpoint_latency.record(ns))
-                    .unwrap_or(false)
+                | bucket.checkpoint_latency.record(ns)
         });
     }
 }

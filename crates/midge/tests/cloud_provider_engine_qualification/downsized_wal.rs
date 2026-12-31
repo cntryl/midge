@@ -1,6 +1,6 @@
-use super::{crash, ensure_sqrzl_namespace, require_sqrzl};
+use super::{crash, ensure_sqrzl_namespace, require_sqrzl, sqrzl_selected_root};
+use cntryl_midge::__internal::simulation::SimulatedClock;
 use cntryl_midge::__internal::startup::{StartupEvent, StartupObserver};
-use cntryl_midge::__internal::{recovery::ManifestPersistence, simulation::SimulatedClock};
 use cntryl_midge::{
     CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget, MidgeError, OpenOptions,
     SharedMemoryBudget, TransactionMode, WriteOptions,
@@ -17,7 +17,7 @@ const ROOT: &str = "MIDGE_DOWNSIZED_WAL_ROOT";
 const PREFIX: &str = "MIDGE_DOWNSIZED_WAL_PREFIX";
 const MODE: &str = "MIDGE_DOWNSIZED_WAL_MODE";
 const ACKNOWLEDGED: &str = "downsized-wal::after-cluster-acknowledgement";
-const STAGED_PART: &str = "midge::recovery::after_staging_checkpoint_part";
+const CHECKPOINT: &str = "midge::recovery::after_checkpoint";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const QUALIFICATION_PHASE: &str = "MIDGE_DOWNSIZED_WAL_QUALIFICATION_PHASE";
 
@@ -32,14 +32,15 @@ fn should_recover_large_acknowledged_wal_when_a_sqrzl_checkpoint_is_interrupted(
         let root = tempfile::tempdir().unwrap();
         let prefix = format!("engine/downsized-wal/{mode}/{}/", uuid::Uuid::new_v4());
         run_child(root.path(), &prefix, mode, ACKNOWLEDGED);
-        let writer = ManifestPersistence::load(&root.path().join("writer")).unwrap();
-        assert!(writer.files.is_empty());
-        run_child(root.path(), &prefix, "interrupt", STAGED_PART);
-        let staged = ManifestPersistence::load(&root.path().join("interrupted")).unwrap();
+        let provider = CloudProviderConfig::sqrzl_s3(BUCKET);
+        let written = sqrzl_selected_root(&provider, &prefix);
+        assert_eq!(cached_table_count(&root.path().join("writer"), &prefix), 0);
+        run_child(root.path(), &prefix, "interrupt", CHECKPOINT);
+        let checkpointed = sqrzl_selected_root(&provider, &prefix);
 
         // Assert
-        assert!(staged.files.is_empty());
-        assert_eq!(staged.flush_frontiers(), writer.flush_frontiers());
+        assert!(checkpointed.epoch > written.epoch);
+        assert_ne!(checkpointed.manifest, written.manifest);
         check_recovered(&root.path().join("recovered"), &prefix);
         check_recovered(&root.path().join("second-fresh"), &prefix);
     }
@@ -58,13 +59,13 @@ fn should_abort_at_native_wal_recovery_boundary_in_child() {
 
     // Act at the requested durable boundary.
     if mode == "interrupt" {
-        fail::cfg_callback(STAGED_PART, || {
-            crash::abort_at_trigger("interrupt", STAGED_PART)
+        fail::cfg_callback(CHECKPOINT, || {
+            crash::abort_at_trigger("interrupt", CHECKPOINT)
         })
         .unwrap();
         let _engine = Engine::open(options(&root.join("interrupted"), &prefix, &mode)).unwrap();
         // Assert
-        panic!("startup did not stage a bounded checkpoint part");
+        panic!("startup did not publish a recovery checkpoint");
     }
     // Hold concurrent flush work before it can create an SST. The real WAL
     // upload must acknowledge the transaction before the child exits.
@@ -122,14 +123,9 @@ fn should_recover_acknowledged_sqrzl_wal_with_independent_memory_allowances() {
     if phase.as_deref() == Some("seed") {
         return;
     }
-    let writer = ManifestPersistence::load(&path.join("writer")).unwrap();
-    let wal = cntryl_midge_core::io::RealFs::new(path.join("writer/wal")).unwrap();
-    let predecessor_epoch = cntryl_midge_durability::wal::ledger_store::LedgerStore::load(&wal)
-        .unwrap()
-        .unwrap()
-        .0
-        .newest_epoch();
-    assert!(writer.files.is_empty());
+    let provider = CloudProviderConfig::sqrzl_s3(BUCKET);
+    let predecessor = sqrzl_selected_root(&provider, &prefix);
+    assert_eq!(cached_table_count(&path.join("writer"), &prefix), 0);
 
     let shared = SharedMemoryBudget::new(256 * MIB);
     let rejected_epoch = Arc::new(LeaseEpoch::default());
@@ -144,15 +140,19 @@ fn should_recover_acknowledged_sqrzl_wal_with_independent_memory_allowances() {
 
     // Assert
     assert!(matches!(refused, Err(MidgeError::ResourceLimit(_))));
-    let rejected_epoch = rejected_epoch.0.load(Ordering::Acquire);
-    assert!(rejected_epoch > predecessor_epoch);
+    assert_eq!(rejected_epoch.0.load(Ordering::Acquire), 0);
+    assert_eq!(
+        sqrzl_selected_root(&provider, &prefix),
+        predecessor,
+        "insufficient replay memory must leave the predecessor's selection intact"
+    );
     assert_eq!(shared.used_bytes(), 0);
     let recovered_epoch = verify_independent_reopen(
         &path.join("recovered"),
         &prefix,
         270,
         &shared,
-        rejected_epoch,
+        predecessor.epoch,
     );
     verify_independent_reopen(
         &path.join("second-fresh"),
@@ -294,8 +294,9 @@ fn run_child(path: &Path, prefix: &str, mode: &str, trigger: &str) {
 
 fn check_recovered(path: &Path, prefix: &str) {
     let mut engine = Engine::open(options(path, prefix, "recover")).unwrap();
-    let state = ManifestPersistence::load(path).unwrap();
-    assert!(state.files.len() > 1);
+    let layout = engine.metrics().get_storage_layout().unwrap();
+    let tables: usize = layout.levels.iter().map(|level| level.file_count).sum();
+    assert!(tables > 1);
     let txn = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
     for row in 1..=ROWS {
         assert_eq!(
@@ -305,6 +306,19 @@ fn check_recovered(path: &Path, prefix: &str) {
     }
     drop(txn);
     engine.shutdown(TIMEOUT).unwrap();
+}
+
+/// Count the tables named by the catalog in one private cache.
+fn cached_table_count(cache: &Path, prefix: &str) -> usize {
+    use cntryl_midge_durability::selection::{local, Catalog};
+
+    let database = sqrzl_selected_root(&CloudProviderConfig::sqrzl_s3(BUCKET), prefix).database;
+    let fs = cntryl_midge_core::io::RealFs::open_existing(cache).unwrap();
+    let root = local::read(&fs, database).expect("private cache selection");
+    Catalog::read(&fs, &root)
+        .expect("private cache catalog")
+        .tables()
+        .count()
 }
 
 fn value(row: u64) -> Vec<u8> {

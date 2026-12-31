@@ -1,6 +1,6 @@
-use super::{EventLoop, HandleOutcome};
+use super::{cloud_integration::sealing::CloudDrain, EventLoop, HandleOutcome};
 use crate::runtime::durability::{DurabilityWaiter, TestDurabilityWaiter};
-use crate::runtime::{RuntimeMsg, RuntimeResponse};
+use crate::runtime::{CloudHandoff, RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
 
 impl EventLoop {
@@ -8,7 +8,7 @@ impl EventLoop {
         &mut self,
         request_id: u64,
         deadline: &cntryl_midge_core::common::OperationDeadline,
-        resume: &crossbeam::channel::Receiver<()>,
+        resume: &crossbeam::channel::Receiver<CloudHandoff>,
         submitted: &crate::runtime::WriterFreezeGate,
         unlogged: &[u32],
     ) -> HandleOutcome {
@@ -42,12 +42,43 @@ impl EventLoop {
         );
         // Only this event loop schedules storage work. It stays parked until
         // the incumbent either abandons preparation or fences itself for CAS.
-        let _ = resume.recv_timeout(deadline.remaining());
+        if let Ok(decision) = resume.recv_timeout(deadline.remaining()) {
+            let result = self.offer_cloud_handoff(&decision, submitted, deadline);
+            let _ = decision.receipt.send_timeout(result, deadline.remaining());
+        }
         if submitted.close() {
             HandleOutcome::Break
         } else {
             HandleOutcome::Continue
         }
+    }
+
+    fn offer_cloud_handoff(
+        &mut self,
+        decision: &CloudHandoff,
+        submitted: &crate::runtime::WriterFreezeGate,
+        deadline: &cntryl_midge_core::common::OperationDeadline,
+    ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::selection::Root> {
+        self.check_lease_health()?;
+        let checkpoint = self.state.cloud_checkpoint(*deadline)?;
+        if decision.through != checkpoint.applied
+            || decision.target == [0; 16]
+            || decision.target == checkpoint.installed.root().owner
+        {
+            return Err(MidgeError::InvalidArgument(
+                "invalid cloud handoff cut or target".into(),
+            ));
+        }
+        // Win the incumbent deadline before closing the private writer.
+        // Once this succeeds even an uncertain reply retires this runtime.
+        if deadline.is_expired() || !submitted.try_submit().map_err(MidgeError::from)? {
+            return Err(MidgeError::Fenced("cloud handoff is no longer open".into()));
+        }
+        self.actors.wal_actor.close_private_wal(&self.state)?;
+        self.state
+            .wal
+            .take_cloud_owner()?
+            .offer_handoff(decision.target, checkpoint)
     }
 
     pub(super) fn settle_writer_handoff(
@@ -58,11 +89,6 @@ impl EventLoop {
         if self.actors.wal_actor.is_fenced() || self.pipeline.wal_transition.is_fenced() {
             return Err(MidgeError::Fenced("WAL requires recovery".into()));
         }
-        // The deletes must settle before the handoff, and reading a large file
-        // back could take longer than the handoff has.
-        self.actors
-            .gc_actor
-            .limit_read_backs(std::time::Duration::ZERO);
         if self.handoff_work_pending() {
             return Err(MidgeError::Busy(
                 "writer handoff is waiting for admitted work".into(),
@@ -70,12 +96,7 @@ impl EventLoop {
         }
         self.sync_current_wal()?;
         if self.actors.wal_actor.is_cloud_async() {
-            self.seal_current_cloud_segment_for_handoff(deadline)?;
-            if let Some(error) = self.drain_shutdown_cloud_uploads_within(deadline) {
-                return Err(error);
-            }
-            self.drain_cloud_publication_within(deadline)?;
-            self.drain_committed_ddl_mirror_within(deadline)?;
+            self.seal_current_cloud_segment_within(deadline, CloudDrain::Handoff)?;
         }
         // Upload and publication completions can admit further housekeeping.
         // Leave the loop runnable until those admitted effects have settled.
@@ -104,21 +125,9 @@ impl EventLoop {
                 .load(std::sync::atomic::Ordering::Acquire)
                 != 0
             || !self.state.compaction.compacting_ssts.is_empty()
-            || self.actors.compaction_publish_actor.is_inflight()
+            || self.actors.compaction_publisher.is_inflight()
             || self.has_deferred_wal_messages()
             || !self.publication.flush_barrier_waiters.is_empty()
-            || !self.actors.gc_actor.cloud_deletes_settled()
-            || self
-                .actors
-                .cloud_coordinator
-                .cloud_wal_prune_worker
-                .is_some()
-            || self
-                .actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .is_some_and(|s| !s.prune_workers_settled())
     }
 
     pub(super) fn handle_shutdown_request(&mut self, request_id: Option<u64>) -> HandleOutcome {
@@ -148,9 +157,6 @@ impl EventLoop {
         // held work is rejected below. CloudAsync seals its segment later.
         trace_shutdown_phase("strict-wal-pipeline-drain", None, || {
             self.drain_shutdown_wal_pipeline();
-        });
-        trace_shutdown_phase("ddl-recovery", None, || {
-            self.settle_ambiguous_ddl_for_shutdown();
         });
         if let Err(error) =
             trace_shutdown_phase("sync-current-wal", None, || self.sync_current_wal())
@@ -200,28 +206,25 @@ impl EventLoop {
             });
         }
 
-        let cloud_uploads_ready_for_final_seal = self.drain_cloud_uploads_before_final_seal(
-            cloud_async,
-            &cloud_shutdown_deadline,
-            &mut shutdown_error,
-        );
-
         // Establish authoritative remote WAL durability before replacing that
         // recovery authority with an SST/manifest checkpoint.
         // Shutdown has stopped admitting requests and no longer services the
         // event loop for ordinary reads or controls. Keep this final seal as a
-        // bounded synchronous drain under `cloud_shutdown_deadline`. Older
-        // segments must leave the runtime backlog first because a seal cannot
-        // rotate behind them. Active CloudAsync seals use the pending
-        // writer-runner path instead.
-        if cloud_uploads_ready_for_final_seal && self.state.wal.pending_writes > 0 {
+        // bounded synchronous drain under `cloud_shutdown_deadline`. Active
+        // CloudAsync seals use the pending writer-runner path instead.
+        if cloud_async && self.state.wal.pending_writes > 0 {
             match trace_shutdown_phase(
                 "final-cloud-wal-seal",
                 Some(&cloud_shutdown_deadline),
-                || self.seal_current_cloud_segment_within(&cloud_shutdown_deadline),
+                || {
+                    self.seal_current_cloud_segment_within(
+                        &cloud_shutdown_deadline,
+                        CloudDrain::Shutdown,
+                    )
+                },
             ) {
                 Ok(Some((segment_id, _max_sequence))) => {
-                    tracing::info!(segment_id, "Enqueued final CloudAsync segment on shutdown");
+                    tracing::info!(segment_id, "Published final CloudAsync segment on shutdown");
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -235,8 +238,6 @@ impl EventLoop {
                 }
             }
         }
-
-        self.drain_final_cloud_uploads(cloud_async, &cloud_shutdown_deadline, &mut shutdown_error);
 
         // Short-lived cloud writers can remain below the normal memtable
         // threshold forever. Checkpoint their active memtables during a clean
@@ -254,12 +255,21 @@ impl EventLoop {
             }
         }
 
+        if cloud_async && shutdown_error.is_some() && cloud_shutdown_deadline.is_expired() {
+            cntryl_midge_core::failpoints::fail_point!(
+                "midge::shutdown::after_cloud_upload_drain_timeout"
+            );
+        }
+
         self.join_shutdown_storage_workers(
             cloud_async,
             &cloud_shutdown_deadline,
             &mut shutdown_error,
         );
         self.state.invalidate_unsettled_flush_accounting();
+        if self.state.wal.cloud_owner().is_some() && shutdown_error.is_none() {
+            shutdown_error = self.release_selected_cloud(&cloud_shutdown_deadline).err();
+        }
 
         // Flush completion and other worker progress can restore a deferred
         // caller into `pending_msg` while shutdown drains. The run loop exits
@@ -280,45 +290,45 @@ impl EventLoop {
         HandleOutcome::Break
     }
 
-    fn drain_cloud_uploads_before_final_seal(
+    /// Give up the lease of a runtime that never accepted a write. Recovery
+    /// already shared every private row, or closing the WAL refuses.
+    pub(crate) fn release_unadmitted_cloud(
         &mut self,
-        cloud_async: bool,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-        shutdown_error: &mut Option<MidgeError>,
-    ) -> bool {
-        if !cloud_async {
-            return false;
+        timeout: std::time::Duration,
+    ) -> Option<cntryl_midge_core::common::MidgeResult<()>> {
+        self.state.wal.cloud_owner()?;
+        let deadline = cntryl_midge_core::common::OperationDeadline::from_budget(timeout);
+        let result = self
+            .actors
+            .wal_actor
+            .close_private_wal(&self.state)
+            .and_then(|()| self.state.wal.take_cloud_owner()?.release(&deadline));
+        if let Err(error) = &result {
+            tracing::warn!(%error, "cloud lease of an aborted open stays until it expires");
         }
-        if let Some(error) =
-            trace_shutdown_phase("pre-final-cloud-upload-drain", Some(deadline), || {
-                self.drain_shutdown_cloud_uploads_within(deadline)
-            })
-        {
-            if shutdown_error.is_none() {
-                *shutdown_error = Some(error);
-            }
-            return false;
-        }
-        true
+        Some(result)
     }
 
-    fn drain_final_cloud_uploads(
+    fn release_selected_cloud(
         &mut self,
-        cloud_async: bool,
         deadline: &cntryl_midge_core::common::OperationDeadline,
-        shutdown_error: &mut Option<MidgeError>,
-    ) {
-        if !cloud_async {
-            return;
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        // A committed edit may have failed to install its readers, even
+        // when there are no outstanding immutable memtables to drain.
+        self.state.ensure_metadata_current()?;
+        if self.state.column_families.keys().any(|&family| {
+            self.state
+                .family_awaits_flush_for_durability(family, self.state.applied_sequence)
+        }) {
+            return Err(MidgeError::WriteStall(
+                "unlogged cloud writes require a flush".into(),
+            ));
         }
-        let result = trace_shutdown_phase("cloud-upload-drain", Some(deadline), || {
-            self.drain_shutdown_cloud_uploads_within(deadline)
-        });
-        if let Some(error) = result {
-            if shutdown_error.is_none() {
-                *shutdown_error = Some(error);
-            }
+        if let Some(owner) = self.state.wal.cloud_owner() {
+            owner.reclaim_before_close(deadline);
         }
+        self.actors.wal_actor.close_private_wal(&self.state)?;
+        self.state.wal.take_cloud_owner()?.release(deadline)
     }
 
     fn drain_shutdown_wal_pipeline(&mut self) {
@@ -335,12 +345,12 @@ impl EventLoop {
     }
 
     fn drain_local_shutdown_flush_pipeline(&mut self) {
-        while self.actors.flush_actor.is_inflight()
-            || !self.pipeline.pending_flush_mirrors.is_empty()
-        {
-            self.reap_cloud_wal_prune_worker();
+        loop {
             self.drain_flush_worker_results();
-            self.retry_flush_mirrors_if_due();
+            self.schedule_next_flush_worker_during_shutdown();
+            if !self.actors.flush_actor.is_inflight() {
+                break;
+            }
             match self
                 .pipeline
                 .flush_worker_result_rx
@@ -364,22 +374,8 @@ impl EventLoop {
                 .map(|cf| cf.immutable_flushes.len())
                 .sum::<usize>(),
             flush_worker_inflight = self.actors.flush_actor.is_inflight(),
-            compaction_publisher_inflight = self.actors.compaction_publish_actor.is_inflight(),
+            compaction_publisher_inflight = self.actors.compaction_publisher.is_inflight(),
             wal_pending_writes = self.state.wal.pending_writes,
-            runtime_uploads_pending = self.actors.cloud_coordinator.cloud_wal.backlog().len(),
-            storage_uploads_pending = self
-                .actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .map_or(0, |storage| storage.pending_upload_count()),
-            wal_segments_acked = self.actors.cloud_coordinator.cloud_wal.acks().len(),
-            wal_prunes_inflight = self.actors.cloud_coordinator.cloud_wal.prunes().len(),
-            wal_preflight_worker_owned = self
-                .actors
-                .cloud_coordinator
-                .cloud_wal_prune_worker
-                .is_some(),
             "Runtime shutdown started"
         );
     }
@@ -400,147 +396,41 @@ impl EventLoop {
         shutdown_error: &mut Option<MidgeError>,
     ) {
         let join_deadline = cloud_async.then_some(cloud_shutdown_deadline);
-        if let Err(error) =
-            trace_shutdown_phase("cloud-catalog-publication-drain", join_deadline, || {
-                self.drain_cloud_publication_within(cloud_shutdown_deadline)
-            })
-        {
-            if shutdown_error.is_none() {
-                *shutdown_error = Some(error);
-            }
-        }
         if let Err(error) = trace_shutdown_phase("flush-worker-join", join_deadline, || {
             self.actors.flush_actor.shutdown_and_join()
         }) {
             if shutdown_error.is_none() {
                 *shutdown_error = Some(error);
             }
+        } else if !cloud_async && shutdown_error.is_none() {
+            self.discard_unpublished_local_flushes();
         }
 
         // Stop compaction only after the final checkpoint has settled. Its
         // worker owns staged SST output and must finish while this lease epoch
         // is still valid.
-        let compaction_storage =
-            self.actors
-                .cloud_coordinator
-                .hybrid_storage
-                .as_ref()
-                .map(|storage| {
-                    std::sync::Arc::clone(storage)
-                        as std::sync::Arc<dyn crate::runtime::actors::compaction::CompactionStorage>
-                });
         trace_shutdown_phase("compaction-worker-join", join_deadline, || {
             self.actors
                 .compaction_actor
-                .cancel_and_join_worker(&mut self.state, compaction_storage.as_ref());
+                .cancel_and_join_worker(&mut self.state);
         });
-
-        // GC and remote WAL-prune workers can mutate local/cloud storage.
-        // Join them before the event loop exits; Engine releases its lease
-        // only after this runtime has quiesced.
-        trace_shutdown_phase("sst-gc-worker-join", join_deadline, || {
-            if let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage {
-                let budget = storage.storage_io_timeout();
-                self.actors.gc_actor.limit_read_backs(budget);
-            }
-            self.actors.gc_actor.shutdown_workers();
-        });
-        trace_shutdown_phase("wal-preflight-worker-join", join_deadline, || {
-            self.join_cloud_wal_prune_worker();
-        });
-        if let Err(error) =
-            trace_shutdown_phase("committed-ddl-mirror-drain", join_deadline, || {
-                self.drain_committed_ddl_mirror_within(cloud_shutdown_deadline)
-            })
-        {
-            if shutdown_error.is_none() {
-                *shutdown_error = Some(error);
-            }
-        }
-        if cloud_async {
-            self.drain_hybrid_storage_events_within(cloud_shutdown_deadline);
-        }
-        if let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage {
-            trace_shutdown_phase("storage-prune-worker-join", join_deadline, || {
-                storage.shutdown_background_workers();
-            });
-        }
-    }
-
-    fn drain_shutdown_cloud_uploads_within(
-        &mut self,
-        deadline: &cntryl_midge_core::common::OperationDeadline,
-    ) -> Option<MidgeError> {
-        let storage = self
-            .actors
-            .cloud_coordinator
-            .hybrid_storage
-            .as_ref()?
-            .clone();
-        while (storage.pending_upload_count() > 0
-            || !self.actors.cloud_coordinator.cloud_wal.backlog().is_empty()
-            || !self.actors.cloud_coordinator.cloud_publication.is_idle())
-            && !deadline.is_expired()
-        {
-            // UploadQueue, publication workers, and the runtime backlog are
-            // ownership domains for the same accepted WAL obligation. A
-            // failed readback or publication transfers work between them, so
-            // shutdown must drive each until durability closes or the
-            // configured drain deadline expires.
-            self.drain_cloud_wal_upload_backlog_within(deadline);
-            self.tick_hybrid_storage_within(deadline);
-            self.drain_hybrid_storage_events_within(deadline);
-            if let Err(error) = self.drain_cloud_publication_within(deadline) {
-                return Some(error);
-            }
-            if !deadline.is_expired() {
-                self.drain_cloud_wal_upload_backlog_within(deadline);
-            }
-
-            let sleep_for = deadline
-                .remaining()
-                .min(std::time::Duration::from_millis(10));
-            if !sleep_for.is_zero() {
-                std::thread::sleep(sleep_for);
-            }
-        }
-
-        let storage_pending = storage.pending_upload_count();
-        let runtime_pending = self.actors.cloud_coordinator.cloud_wal.backlog().len();
-        let publication_pending = !self.actors.cloud_coordinator.cloud_publication.is_idle();
-        if storage_pending > 0 || runtime_pending > 0 || publication_pending {
-            cntryl_midge_core::failpoints::fail_point!(
-                "midge::shutdown::after_cloud_upload_drain_timeout"
-            );
-            tracing::warn!(
-                storage_pending,
-                runtime_pending,
-                publication_pending,
-                "Shutdown timeout: CloudAsync uploads remain owned"
-            );
-            Some(MidgeError::Timeout(format!(
-                "shutdown timed out with {storage_pending} storage-owned, {runtime_pending} runtime-owned, and publication_pending={publication_pending} cloud uploads"
-            )))
-        } else {
-            tracing::info!("All CloudAsync uploads completed on shutdown");
-            None
-        }
     }
 
     fn drain_shutdown_compaction_publication(
         &mut self,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
-        crate::runtime::event_loop::compaction::CompactionCoordinator::abandon_waiting_phase(self);
-        while self.actors.compaction_publish_actor.is_inflight()
+        crate::runtime::event_loop::compaction::CompactionCoordinator::abandon_waiting_publication(
+            self,
+        );
+        while self.actors.compaction_publisher.is_inflight()
             || crate::runtime::event_loop::compaction::CompactionCoordinator::has_pending_capture(
                 self,
             )
         {
-            self.reap_cloud_wal_prune_worker();
             crate::runtime::event_loop::compaction::CompactionCoordinator::drain_publish_results(
                 self,
             );
-            if !self.actors.compaction_publish_actor.is_inflight()
+            if !self.actors.compaction_publisher.is_inflight()
                 && !crate::runtime::event_loop::compaction::CompactionCoordinator::has_pending_capture(self)
             {
                 break;
@@ -570,7 +460,7 @@ impl EventLoop {
                     .to_string(),
             ));
         }
-        self.actors.compaction_publish_actor.shutdown_and_join()
+        self.actors.compaction_publisher.shutdown_and_join()
     }
 
     fn checkpoint_active_cloud_memtables_within(
@@ -578,6 +468,9 @@ impl EventLoop {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         let mut cf_ids: Vec<_> = self.state.column_families.keys().copied().collect();
+        if self.state.wal.cloud_owner().is_some() {
+            self.state.ensure_metadata_current()?;
+        }
         cf_ids.sort_unstable();
         for cf_id in cf_ids {
             if deadline.is_expired() {
@@ -598,10 +491,7 @@ impl EventLoop {
         deadline: &cntryl_midge_core::common::OperationDeadline,
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         loop {
-            self.reap_cloud_wal_prune_worker();
-            self.reap_metadata_mirror();
             self.drain_flush_worker_results();
-            self.retry_flush_mirrors_if_due();
             let pending = self
                 .state
                 .column_families
@@ -611,6 +501,12 @@ impl EventLoop {
             if pending == 0 && !self.actors.flush_actor.is_inflight() {
                 return Ok(());
             }
+            // A selected cloud flush cannot retry against stale metadata.
+            // Leave the immutable and cache for recovery without releasing
+            // the shared claim or waiting out an unusable retry deadline.
+            if self.state.wal.cloud_owner().is_some() && !self.actors.flush_actor.is_inflight() {
+                self.state.ensure_metadata_current()?;
+            }
             if deadline.is_expired() {
                 return Err(MidgeError::Timeout(format!(
                     "cloud shutdown checkpoint timed out with {pending} immutable memtable(s) pending"
@@ -618,6 +514,13 @@ impl EventLoop {
             }
 
             self.schedule_next_flush_worker_during_shutdown();
+            if self.state.wal.cloud_owner().is_some()
+                && (self.pipeline.pending_cloud_seal.is_some()
+                    || self.pipeline.selected_publication.is_some())
+            {
+                self.drain_selected_cloud_within(deadline, CloudDrain::Shutdown)?;
+                continue;
+            }
             if self.actors.flush_actor.is_inflight() {
                 let wait_for = deadline
                     .remaining()
@@ -634,16 +537,7 @@ impl EventLoop {
                 continue;
             }
 
-            // First-use SST names can be waiting on an admitted immutable
-            // reservation cut while no flush task or long gate is owned.
-            // Its exact completion resumes the queued flush on the next turn.
-            if self.actors.cloud_coordinator.metadata_mirror.is_running() {
-                self.drain_metadata_mirror_within(deadline)?;
-                continue;
-            }
-
             if self.publication.publication_gate.is_active() {
-                self.reap_cloud_wal_prune_worker();
                 let sleep_for = deadline
                     .remaining()
                     .min(std::time::Duration::from_millis(10));
@@ -653,14 +547,7 @@ impl EventLoop {
                 continue;
             }
 
-            // A flush waiting for metadata capture owns its immutable but
-            // has no worker in flight. Honor its separate retry timer (#1394).
-            let retry = self
-                .flush_retry_timeout(true)
-                .into_iter()
-                .chain(self.flush_mirror_retry_timeout())
-                .min();
-            if let Some(retry_after) = retry {
+            if let Some(retry_after) = self.flush_retry_timeout(true) {
                 let sleep_for = deadline.remaining().min(retry_after);
                 if !sleep_for.is_zero() {
                     std::thread::sleep(sleep_for);
@@ -792,119 +679,115 @@ fn shutdown_error() -> MidgeError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::create_test_state;
     use super::*;
-    use crate::runtime::{ResponseRouter, RuntimeConfig};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::runtime::{
+        actors::wal::TransactionAppendParams, state::LocalStartup, ConflictPolicy, ResponseRouter,
+        RuntimeConfig, RuntimeState, TransactionOp,
+    };
+    use cntryl_midge_core::{
+        common::{resource_budget::ResourceBudget, MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT},
+        simulation::crash_fs::CrashDevice,
+    };
+    use cntryl_midge_durability::selection::local::{self, WalEvidence};
     use std::sync::Arc;
     use std::time::Duration;
 
-    struct CountingSyncWriter(Arc<AtomicUsize>);
-
-    impl cntryl_midge_durability::wal::WalWriter for CountingSyncWriter {
-        fn append_record_accounted(
-            &self,
-            _record: &cntryl_midge_durability::wal::WalRecord,
-        ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
-            Ok(0)
-        }
-
-        fn append_batch_accounted(
-            &self,
-            _records: &[cntryl_midge_durability::wal::WalRecord],
-        ) -> Result<u64, cntryl_midge_durability::wal::traits::WalAppendError> {
-            Ok(0)
-        }
-
-        fn sync_with_timeout(
-            &self,
-            _timeout: Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn current_pos(&self) -> u64 {
-            0
-        }
-
-        fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
-            cntryl_midge_durability::wal::traits::unsealable::tail()
-        }
-
-        fn seal_facts(
-            &self,
-            _timeout: std::time::Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::wal::format::SealedFacts>
-        {
-            cntryl_midge_durability::wal::traits::unsealable::seal()
-        }
-
-        fn write_footer(
-            &self,
-            _facts: &cntryl_midge_durability::wal::format::SealedFacts,
-            _timeout: std::time::Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<()> {
-            cntryl_midge_durability::wal::traits::unsealable::write_footer()
-        }
-    }
-
-    fn local_event_loop_with_counting_writer() -> (EventLoop, Arc<AtomicUsize>) {
-        let router = Arc::new(ResponseRouter::new());
+    fn local_event_loop_with_buffered_commit(
+        directory: &std::path::Path,
+        device: &CrashDevice,
+    ) -> MidgeResult<(EventLoop, u64)> {
+        let state = RuntimeState::try_from(LocalStartup {
+            db_path: directory,
+            fs: Arc::new(device.fs()),
+            owner: [1; 16],
+            memory: &ResourceBudget::new(64 * 1024 * 1024),
+            timeout: DEFAULT_STORAGE_IO_TIMEOUT,
+        })?;
         let config = RuntimeConfig {
-            wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+            writer_epoch: state.writer_epoch,
             ..RuntimeConfig::default()
         };
         let mut event_loop = EventLoop::new(
-            create_test_state(),
+            state,
             false,
-            router,
-            config,
+            Arc::new(ResponseRouter::new()),
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
-        )
-        .expect("create event loop");
-        let syncs = Arc::new(AtomicUsize::new(0));
-        event_loop
-            .actors
-            .wal_actor
-            .replace_writer_for_test(Box::new(CountingSyncWriter(Arc::clone(&syncs))));
-        (event_loop, syncs)
+        )?;
+        let (sequence, _, deferred) = event_loop.actors.wal_actor.append_transaction(
+            &mut event_loop.state,
+            TransactionAppendParams {
+                request_id: 42,
+                ops: vec![TransactionOp::Put {
+                    cf_id: 0,
+                    key: bytes::Bytes::from_static(b"buffered"),
+                    value: bytes::Bytes::from_static(b"pending shutdown"),
+                    ttl_seconds: None,
+                    insert_only: false,
+                }],
+                assertions: Vec::new(),
+                durability_policy: None,
+                start_sequence: None,
+                conflict_policy: ConflictPolicy::LastWriteWins,
+            },
+        )?;
+        assert!(deferred);
+        assert!(event_loop.state.wal.frontiers.last_synced() < sequence);
+        Ok((event_loop, sequence))
     }
 
     #[test]
-    fn should_fsync_wal_on_clean_shutdown_when_buffered_commits_are_pending() {
+    fn should_recover_buffered_commits_when_power_is_lost_after_clean_shutdown() -> MidgeResult<()>
+    {
         // Arrange
-        let (mut event_loop, syncs) = local_event_loop_with_counting_writer();
-        event_loop.state.wal.pending_writes = 1;
+        let directory = tempfile::tempdir()?;
+        let device = CrashDevice::new();
+        let (mut event_loop, sequence) =
+            local_event_loop_with_buffered_commit(directory.path(), &device)?;
         let response = event_loop.routing.router.register(1, "Shutdown");
 
         // Act
         let outcome = event_loop.handle_shutdown(Some(1));
+        drop(event_loop);
+        device.power_loss_with(|_| 0);
 
         // Assert
         assert!(matches!(outcome, HandleOutcome::Break));
-        assert!(
-            syncs.load(Ordering::SeqCst) >= 1,
-            "shutdown must fsync the WAL tail"
-        );
         assert!(matches!(
             response.recv_timeout(Duration::from_secs(1)),
             Ok(RuntimeResponse::Ok { request_id: 1 })
         ));
+        let mut transactions = Vec::new();
+        local::salvage_wal(&device.fs(), |item| {
+            let WalEvidence::Record(record) = item else {
+                panic!("shutdown selected an unreadable journal");
+            };
+            assert_eq!(record.record.key.as_ref(), b"buffered");
+            assert_eq!(
+                record.record.value.as_deref(),
+                Some(b"pending shutdown".as_slice())
+            );
+            transactions.push(record.transaction.commit);
+            Ok(())
+        })?;
+        assert_eq!(transactions, [sequence]);
+        Ok(())
     }
 
     #[test]
-    fn should_complete_wal_durability_waiters_when_local_shutdown_syncs() {
+    fn should_complete_wal_durability_waiters_when_local_shutdown_syncs() -> MidgeResult<()> {
         // Arrange
-        let (mut event_loop, _syncs) = local_event_loop_with_counting_writer();
-        event_loop.state.wal.pending_writes = 1;
+        let directory = tempfile::tempdir()?;
+        let device = CrashDevice::new();
+        let (mut event_loop, sequence) =
+            local_event_loop_with_buffered_commit(directory.path(), &device)?;
         let waiter = event_loop.routing.router.register(7, "WalAppend");
         event_loop
             .pipeline
             .durability
             .queue_waiter(DurabilityWaiter::Test(TestDurabilityWaiter::WalAppend {
                 request_id: 7,
-                sequence: 1,
+                sequence,
             }));
 
         // Act
@@ -913,11 +796,11 @@ mod tests {
         // Assert
         assert!(matches!(
             waiter.recv_timeout(Duration::from_secs(1)),
-            Ok(RuntimeResponse::WalAppended {
-                request_id: 7,
-                sequence: 1,
-            })
+            Ok(RuntimeResponse::WalAppended { request_id: 7, sequence: confirmed })
+                if confirmed == sequence
         ));
+        assert_eq!(event_loop.state.wal.frontiers.last_synced(), sequence);
+        Ok(())
     }
 
     #[test]

@@ -38,7 +38,7 @@ mod engine_gc {
     }
 
     fn local_sst_names(db_path: &std::path::Path) -> Vec<String> {
-        let mut names = std::fs::read_dir(db_path.join("sst"))
+        let mut names = std::fs::read_dir(db_path)
             .expect("read local SST directory")
             .map(|entry| entry.expect("read SST directory entry"))
             .filter_map(|entry| entry.file_name().into_string().ok())
@@ -85,11 +85,19 @@ mod engine_gc {
             engine.compact_all().expect("compact L0 generations");
 
             // Assert
+            // The journal rechecks reader pins after the published cut
+            // replaces the old snapshot. Its unlink can follow the reply.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while input_names.iter().any(|name| db_path.join(name).exists())
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
             let remaining_names = local_sst_names(&db_path);
             assert_ne!(remaining_names, [] as [std::string::String; 0]);
             let retained_input_count = input_names
                 .iter()
-                .filter(|input_name| db_path.join("sst").join(input_name).exists())
+                .filter(|input_name| db_path.join(input_name).exists())
                 .count();
             assert_eq!(
                 retained_input_count, 0,
@@ -98,7 +106,7 @@ mod engine_gc {
             assert!(
                 input_names
                     .iter()
-                    .any(|input_name| !db_path.join("sst").join(input_name).exists()),
+                    .any(|input_name| !db_path.join(input_name).exists()),
                 "at least one obsolete compaction input must be absent on disk"
             );
             let tx = engine
@@ -179,16 +187,8 @@ mod engine_gc {
         .expect("open engine");
         let cf = engine.create_column_family("test").expect("create cf");
 
-        // Four overlapping-key L0 generations cross the default L0 file-count
-        // compaction trigger. Background compaction is scheduled immediately
-        // after each flush publication, so it can start collecting earlier
-        // generations before this loop even finishes — record each newly
-        // flushed L0 input's name as it's created rather than assuming all
-        // four coexist once the loop completes. SST names encode their level
-        // as `<cf>_<level>_<seq>.sst`, so an L0 flush output is always tagged
-        // `_00_`, distinguishing it from a compacted (level >= 1) output that
-        // might already exist by the time we check.
-        let is_l0_output = |name: &String| name.split('_').nth(1) == Some("00");
+        // The first three generations are all L0. The fourth crosses the
+        // trigger and may finish compaction before the next directory read.
         let mut input_names = std::collections::BTreeSet::new();
         for batch in 0..4 {
             let mut tx = engine
@@ -201,7 +201,9 @@ mod engine_gc {
             }
             tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush L0 generation");
-            input_names.extend(local_sst_names(db_path).into_iter().filter(is_l0_output));
+            if batch < 3 {
+                input_names.extend(local_sst_names(db_path));
+            }
         }
         assert!(
             !input_names.is_empty(),
@@ -211,11 +213,8 @@ mod engine_gc {
         // Act: wait for background GC/compaction to run on its own; poll
         // rather than sleep a fixed amount so this doesn't depend on exactly
         // when the trigger fires while still bounding total runtime.
-        let any_input_collected = |db_path: &std::path::Path| {
-            input_names
-                .iter()
-                .any(|name| !db_path.join("sst").join(name).exists())
-        };
+        let any_input_collected =
+            |db_path: &std::path::Path| input_names.iter().any(|name| !db_path.join(name).exists());
         let deadline = std::time::Instant::now() + Duration::from_secs(45);
         while !any_input_collected(db_path) {
             assert!(
@@ -1540,6 +1539,7 @@ mod backpressure {
     use cntryl_midge::{
         ColumnFamilyId, Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
@@ -1597,6 +1597,66 @@ mod backpressure {
         }
 
         observed_stalls
+    }
+
+    /// Keep the WAL busy with synced and buffered commits during `work`.
+    fn under_steady_writes(engine: &Engine, work: impl FnOnce()) {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for writer in 0..6_u32 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut round = 0_u32;
+                    while !stop.load(Ordering::Acquire) {
+                        round += 1;
+                        let options = if writer % 3 == 0 || round.is_multiple_of(7) {
+                            WriteOptions::sync()
+                        } else {
+                            WriteOptions::buffered()
+                        };
+                        let mut write = engine
+                            .begin_tx(0, TransactionMode::ReadWrite)
+                            .expect("begin write");
+                        write
+                            .put(vec![u8::try_from(writer).unwrap()], vec![7; 2000], None)
+                            .expect("stage write");
+                        write.commit(options).expect("commit write");
+                    }
+                });
+            }
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            stop.store(true, Ordering::Release);
+            if let Err(panic) = finished {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    #[test]
+    fn should_finish_table_maintenance_when_commits_never_pause() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let options = OpenOptions::local(dir.path())
+            .storage_io_timeout(Duration::from_secs(5))
+            .runtime_response_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let engine = Engine::open(options).unwrap();
+        let family = engine.get_column_family("default").unwrap();
+        let mut finished = Vec::new();
+
+        // Act
+        under_steady_writes(&engine, || {
+            for _ in 0..10 {
+                finished.push(engine.flush_cf(&family));
+                finished.push(engine.compact_all());
+            }
+        });
+
+        // Assert
+        for result in finished {
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 
     #[test]
@@ -2069,12 +2129,12 @@ mod column_family_reclamation_hardening {
     fn object_paths(root: &Path, storage: TestStorage, names: &[String]) -> Vec<PathBuf> {
         names
             .iter()
-            .flat_map(|name| {
-                let mut paths = vec![root.join("sst").join(name)];
-                if matches!(storage, TestStorage::SimulatedCloud) {
-                    paths.push(root.join("cloud_store").join("sst").join(name));
-                }
-                paths
+            .flat_map(|name| match storage {
+                TestStorage::Local => vec![root.join(name)],
+                TestStorage::SimulatedCloud => vec![
+                    root.join("cache").join(name),
+                    root.join("cloud_store").join("sst").join(name),
+                ],
             })
             .filter(|path| path.exists())
             .collect()
@@ -2182,13 +2242,15 @@ mod column_family_reclamation_hardening {
                 snapshot.get(b"retained-key").expect("read pinned value"),
                 Some(Bytes::from(vec![b'x'; 32 * 1024]))
             );
+            assert!(engine.get_column_family("reclaim-pinned").is_none());
             assert!(
-                manifest_contains_cf_files(&engine, cf.id()),
-                "authoritative manifest must retain dropped-CF SSTs while a snapshot can read them"
-            );
-            assert!(
-                !object_paths(temp.path(), storage, &files).is_empty(),
-                "dropped-CF objects must remain while pinned"
+                files.iter().all(|name| !object_paths(
+                    temp.path(),
+                    storage,
+                    std::slice::from_ref(name)
+                )
+                .is_empty()),
+                "every retired SST must remain readable through the pinned catalog"
             );
 
             drop(snapshot);
@@ -2213,6 +2275,7 @@ mod local_wal_retention {
         CrashDevice, Fault, FaultEffect, FaultError, FaultOp,
     };
     use cntryl_midge::{ColumnFamilyHandle, Engine, OpenOptions, TransactionMode, WriteOptions};
+    use cntryl_midge_durability::selection::{local, Root};
     use std::path::Path;
     use std::time::Duration;
 
@@ -2264,28 +2327,61 @@ mod local_wal_retention {
         tx.get(key).expect("get").map(|value| value.to_vec())
     }
 
-    /// Sealed WAL segments on disk: every segment but the newest, which is
-    /// the open one.
-    fn sealed_segments(path: &Path) -> usize {
-        std::fs::read_dir(path.join("wal"))
-            .expect("read wal dir")
-            .map(|entry| entry.expect("read WAL directory entry"))
-            .filter(|entry| {
-                cntryl_midge::__internal::wal::parse_segment_file_name(
-                    &entry.file_name().to_string_lossy(),
-                )
-                .is_some()
-            })
-            .count()
-            .saturating_sub(1)
+    fn selected(fs: &dyn cntryl_midge_core::io::ReadFs) -> Root {
+        local::salvage_wal(fs, |event| {
+            assert!(matches!(event, local::WalEvidence::Record(_)));
+            Ok(())
+        })
+        .expect("read selected WAL through its verified chain")
     }
 
-    /// Copies a live database directory as a crash image, leaving out the
-    /// leader record so the image opens as a takeover.
+    fn selected_root(path: &Path) -> Root {
+        let fs = cntryl_midge_core::io::RealFs::open_existing(path).unwrap();
+        selected(&fs)
+    }
+
+    /// A retired segment can remain on disk for a reader holding the old cut.
+    fn sealed_segments(path: &Path) -> usize {
+        let root = selected_root(path);
+        let active = root.active.unwrap().segment;
+        assert!(root.retired > 0, "no retirement progress");
+        let count = crate::common::wal_segment_files(path)
+            .iter()
+            .filter(|(id, _)| root.retired < *id && *id < active)
+            .count();
+        assert_eq!(root.wal.is_some(), count > 0);
+        count
+    }
+
+    /// Copies a live database directory as a crash image. The journal removes
+    /// retired files in the background, and a crash never mixes two moments:
+    /// keep only a copy during which no file went away and ROOT stayed equal.
     fn crash_image(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).expect("create image dir");
-        for entry in std::fs::read_dir(from).expect("read live dir") {
-            let entry = entry.expect("entry");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let before = std::fs::read(from.join("ROOT")).expect("read live ROOT");
+            let copied = copy_live_directory(from, to);
+            let after = std::fs::read(from.join("ROOT")).expect("read live ROOT");
+            match copied {
+                Ok(()) if before == after => return,
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    panic!("copy crash image: {error}")
+                }
+                _ => {}
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the live directory never settled"
+            );
+            std::fs::remove_dir_all(to).expect("discard torn image");
+        }
+    }
+
+    /// Leaves out the leader record so that the image opens as a takeover.
+    fn copy_live_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
             if entry
                 .file_name()
                 .to_string_lossy()
@@ -2294,12 +2390,13 @@ mod local_wal_retention {
                 continue;
             }
             let target = to.join(entry.file_name());
-            if entry.file_type().expect("file type").is_dir() {
-                crash_image(&entry.path(), &target);
+            if entry.file_type()?.is_dir() {
+                copy_live_directory(&entry.path(), &target)?;
             } else {
-                std::fs::copy(entry.path(), &target).expect("copy");
+                std::fs::copy(entry.path(), &target)?;
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -2488,27 +2585,6 @@ mod local_wal_retention {
 
     // ---- audit V1 (LT-A) ----
 
-    /// Ids of the sealed WAL segments on disk: every segment but the
-    /// newest, which is the open one.
-    fn wal_segment_ids(path: &Path) -> Vec<u64> {
-        let mut ids: Vec<u64> = std::fs::read_dir(path.join("wal"))
-            .expect("read wal dir")
-            .map(|entry| entry.expect("read WAL directory entry"))
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().to_string();
-                name.strip_suffix(".wal")?.parse::<u64>().ok()
-            })
-            .collect();
-        ids.sort_unstable();
-        ids.pop();
-        ids
-    }
-
-    #[cfg(feature = "internal-testing")]
-    fn segment_path(path: &Path, id: u64) -> std::path::PathBuf {
-        path.join("wal").join(format!("{id:020}.wal"))
-    }
-
     #[cfg(feature = "internal-testing")]
     fn device_options(named: &Path, device: &CrashDevice) -> OpenOptions {
         let root: std::sync::Arc<dyn Fs> = std::sync::Arc::new(device.fs());
@@ -2521,29 +2597,22 @@ mod local_wal_retention {
     }
 
     #[cfg(feature = "internal-testing")]
-    /// Ids of the sealed WAL segments on `device`: every segment but the
-    /// newest, which is the open one.
+    /// Physical sealed WAL files, including any deferred unlinks.
     fn device_segment_ids(device: &CrashDevice) -> Vec<u64> {
+        let active = selected(&device.fs()).active.unwrap().segment;
         let mut ids: Vec<u64> = device
             .files()
             .keys()
-            .filter_map(|path| {
-                path.strip_prefix("wal/")?
-                    .strip_suffix(".wal")?
-                    .parse::<u64>()
-                    .ok()
-            })
+            .filter_map(|path| path.strip_prefix("WAL-")?.parse::<u64>().ok())
+            .filter(|&id| id < active)
             .collect();
         ids.sort_unstable();
-        ids.pop();
         ids
     }
 
-    /// LT-A, removal-failure variant. Segment 1 holds `put k`; segment 2 holds
-    /// `delete k`. Compaction drops both from the SSTs. The idle family's
-    /// flush then lifts the floor past both segments. Removing segment 1
-    /// fails with an injected I/O error; the pass must not then remove
-    /// segment 2.
+    /// Interrupt cleanup after ROOT retired both the put and delete.
+    /// A stale put left behind by a failed unlink cannot resurrect the key,
+    /// even when the later segment with its tombstone is already gone.
     #[cfg(feature = "internal-testing")]
     fn deleted_key_after_failed_floor_retirement(
         fail_older_removal: bool,
@@ -2561,28 +2630,33 @@ mod local_wal_retention {
         engine.compact_all().expect("compact");
         assert_eq!(get(&engine, "default", b"k"), None, "live engine");
         let before = device_segment_ids(&device);
+        assert!(before.len() >= 2, "put and delete require two sealed files");
         let older = *before.first().expect("an older sealed segment is retained");
         let fault = fail_older_removal.then(|| {
             device.inject(Fault {
                 op: FaultOp::RemoveFile,
-                path: format!("wal/{older:020}.wal"),
+                path: local::segment_path(older).0,
                 nth: 1,
                 effect: FaultEffect::Before,
                 error: FaultError::Io,
             })
         });
         engine.flush_cf(&idle).expect("flush idle");
-        // flush_cf returns before the post-publication prune; shutdown
-        // drains the event loop, so list the segments after it.
         engine.shutdown(Duration::from_secs(10)).expect("shutdown");
         drop(engine);
+        let root = selected(&device.fs());
+        assert!(root.retired >= *before.last().unwrap());
+        assert!(root.anchor_sequence > 0);
         if let Some(fault) = fault {
             assert!(device.fired(fault), "the older segment's unlink must fail");
         }
         // The fault was transient; the file is ordinary again on restart.
         device.disarm_faults();
         let after = device_segment_ids(&device);
+        assert_eq!(after.contains(&older), fail_older_removal);
+        assert!(!after.contains(before.last().unwrap()));
         let reopened = Engine::open(device_options(named.path(), &device)).expect("reopen");
+        assert!(get(&reopened, "idle", b"idle-key").is_some());
         (get(&reopened, "default", b"k"), before, after)
     }
 
@@ -2619,14 +2693,7 @@ mod local_wal_retention {
         assert_eq!(value, None);
     }
 
-    /// The writer epoch in the header of the segment file `file` (#843).
-    #[cfg(feature = "internal-testing")]
-    fn segment_epoch(file: &Path) -> u64 {
-        let bytes = std::fs::read(file).expect("read WAL file");
-        cntryl_midge::__internal::wal::segment::header_epoch(&bytes).expect("segment header")
-    }
-
-    /// LT-C: segment ids come from the WAL ledger (#842), so a full prune
+    /// LT-C: segment ids come from ROOT reservations (#842), so a full prune
     /// followed by a restart never hands out an id an earlier run used.
     #[test]
     #[cfg(feature = "internal-testing")]
@@ -2643,7 +2710,13 @@ mod local_wal_retention {
             .shutdown(Duration::from_secs(10))
             .expect("shutdown run 1");
         drop(engine);
-        let after_run1 = wal_segment_ids(temp.path());
+        let after_run1 = selected_root(temp.path());
+        assert!(after_run1.wal.is_none());
+        assert!(after_run1.retired >= 2);
+        assert_eq!(
+            crate::common::sealed_wal_segment_files(temp.path()),
+            [] as [std::path::PathBuf; 0]
+        );
 
         // Act: run 2 seals one segment that an idle family keeps.
         let mut engine = Engine::open(options(temp.path())).expect("reopen");
@@ -2652,30 +2725,30 @@ mod local_wal_retention {
         put(&engine, &idle, b"idle-key");
         put(&engine, &default, b"run2-a");
         engine.flush_cf(&default).expect("flush run 2");
+        let after_run2 = selected_root(temp.path());
+        let sealed: Vec<_> = crate::common::wal_segment_files(temp.path())
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| *id > after_run2.retired && *id < after_run2.active.unwrap().segment)
+            .collect();
         engine
             .shutdown(Duration::from_secs(10))
             .expect("shutdown run 2");
         drop(engine);
-        let after_run2 = wal_segment_ids(temp.path());
-        assert!(
-            !after_run2.is_empty(),
-            "the idle family must retain a run-2 segment"
-        );
-        let epochs: Vec<_> = after_run2
-            .iter()
-            .map(|id| (id, segment_epoch(&segment_path(temp.path(), *id))))
-            .collect();
 
         // Assert
-        eprintln!("after run 1: {after_run1:?}; after run 2: {after_run2:?}; epochs {epochs:?}");
+        assert!(after_run2.epoch > after_run1.epoch);
+        assert!(after_run2.wal.is_some());
+        assert!(!sealed.is_empty(), "the idle family must pin run 2");
         assert!(
-            after_run1.is_empty(),
-            "run 1 must retire every sealed segment"
+            sealed.iter().all(|id| *id > after_run1.segment_limit),
+            "run 2 reused a reserved segment id from run 1: {sealed:?}"
         );
-        assert!(
-            after_run2.iter().all(|id| *id > 2),
-            "run 2 reused a segment id from run 1: {after_run2:?}"
-        );
+        let reopened = Engine::open(options(temp.path())).expect("verify new chain");
+        for key in [b"run1-a", b"run1-b", b"run2-a"] {
+            assert!(get(&reopened, "default", key).is_some());
+        }
+        assert!(get(&reopened, "idle", b"idle-key").is_some());
     }
 }
 
@@ -2773,7 +2846,9 @@ mod fresh_cache_sequence_floor {
     //! still start above it.
 
     use cntryl_midge::__internal::io::Fs;
-    use cntryl_midge::__internal::simulation::{CrashDevice, SimulatedClock, SimulatedObjectStore};
+    use cntryl_midge::__internal::simulation::{
+        CrashDevice, Schedule, SimulatedClock, SimulatedObjectStore,
+    };
     use cntryl_midge::{
         CloudProviderConfig, CloudStorageLocation, Engine, OpenOptions, TransactionMode,
         WriteOptions,
@@ -2890,7 +2965,7 @@ mod fresh_cache_sequence_floor {
     fn should_keep_strict_put_when_a_fresh_cache_takes_over_after_a_flush() {
         // Arrange
         let named = tempfile::TempDir::new().expect("named directory");
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let (flushed_through, host, engine) = take_over_after_flush(named.path(), &store, &clock);
         let written = commit(&engine, b"after");
@@ -2922,7 +2997,7 @@ mod fresh_cache_sequence_floor {
     fn should_flush_strict_put_when_a_fresh_cache_takes_over_after_a_flush() {
         // Arrange
         let named = tempfile::TempDir::new().expect("named directory");
-        let store = SimulatedObjectStore::eager();
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let (_, host, mut engine) = take_over_after_flush(named.path(), &store, &clock);
         commit(&engine, b"after");

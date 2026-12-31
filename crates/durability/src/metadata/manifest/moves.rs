@@ -22,6 +22,22 @@ pub fn validate_sst_move(
     captured: &[FileMeta],
     target: u32,
 ) -> MidgeResult<bool> {
+    if captured.iter().any(|file| file.content_crc32c.is_none()) {
+        return Err(invalid_transition("SST move lacks a content checksum"));
+    }
+    validate_move_geometry(files, captured, target)
+}
+
+/// Revalidate the complete placement and overlap proof. A selected publication
+/// separately checks immutable V12 digests and generations in its catalog.
+///
+/// # Errors
+/// Rejects stale source metadata, incomplete bounds and conflicting coverage.
+pub fn validate_move_geometry(
+    files: &[FileMeta],
+    captured: &[FileMeta],
+    target: u32,
+) -> MidgeResult<bool> {
     let Some(first) = captured.first() else {
         return Err(invalid_transition("empty SST move"));
     };
@@ -37,7 +53,6 @@ pub fn validate_sst_move(
             || file.level != first.level
             || !names.insert(file.name.as_str())
             || bounds(file).is_none()
-            || file.content_crc32c.is_none()
         {
             return Err(invalid_transition(
                 "SST move lacks complete source identity and bounds",
@@ -122,18 +137,14 @@ mod tests {
     }
 
     fn rejected_unchanged(mut manifest: Manifest, captured: Vec<FileMeta>) {
-        let before =
-            crate::metadata::codec::encode(crate::metadata::codec::MANIFEST, &manifest).unwrap();
+        let before = serde_json::to_value(&manifest).unwrap();
         assert!(manifest
             .apply_edit(&ManifestEdit::MoveSsts {
                 captured,
                 target_level: 1
             })
             .is_err());
-        assert_eq!(
-            crate::metadata::codec::encode(crate::metadata::codec::MANIFEST, &manifest).unwrap(),
-            before
-        );
+        assert_eq!(serde_json::to_value(&manifest).unwrap(), before);
         assert!(manifest.retired_ssts.is_empty());
     }
 

@@ -1,8 +1,10 @@
 #![cfg(all(feature = "cloud-all", feature = "sqrzl-tests"))]
 
+#[path = "common/mod.rs"]
+mod common;
+
 #[cfg(feature = "failpoints")]
-#[path = "common/crash.rs"]
-pub mod crash;
+use common::crash;
 
 #[cfg(feature = "failpoints")]
 #[path = "cloud_provider_engine_qualification/streamed_compaction_crash.rs"]
@@ -20,11 +22,9 @@ mod downsized_wal;
 #[path = "cloud_provider_engine_qualification/overlapped_memory.rs"]
 mod overlapped_memory;
 
-#[cfg(feature = "failpoints")]
-use cntryl_midge::MidgeError;
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudStorageTopology, ColumnFamilyHandle,
-    Engine, MemoryBudget, OciCredentialSource, OpenOptions, RecoveryPolicy, TransactionMode,
+    Engine, MemoryBudget, MidgeError, OciCredentialSource, OpenOptions, TransactionMode,
     WriteOptions,
 };
 use std::path::PathBuf;
@@ -42,27 +42,27 @@ mod startup_deadline;
 mod authority_publication;
 
 #[test]
-fn should_recover_upgraded_format_10_from_a_fresh_provider_cache() {
+fn should_recover_the_active_format_from_a_fresh_provider_cache() {
     // Arrange
-    let label = "sqrzl-format-10-upgrade";
+    let label = "sqrzl-active-format-recovery";
     require_sqrzl(label);
     let providers = [
-        CloudProviderConfig::sqrzl_s3("midge-sqrzl-format-10-s3"),
-        CloudProviderConfig::sqrzl_azure("midge-sqrzl-format-10-azure"),
-        CloudProviderConfig::sqrzl_gcs_json("midge-sqrzl-format-10-gcs-json"),
-        CloudProviderConfig::sqrzl_gcs("midge-sqrzl-format-10-gcs-xml"),
+        CloudProviderConfig::sqrzl_s3("midge-sqrzl-active-format-s3"),
+        CloudProviderConfig::sqrzl_azure("midge-sqrzl-active-format-azure"),
+        CloudProviderConfig::sqrzl_gcs_json("midge-sqrzl-active-format-gcs-json"),
+        CloudProviderConfig::sqrzl_gcs("midge-sqrzl-active-format-gcs-xml"),
     ];
 
     // Act
     for provider in &providers {
-        check_format_10_provider_upgrade(label, provider);
+        check_active_format_provider_recovery(label, provider);
     }
 
     // Assert
     // The helper verifies both writes and the selected format after cache loss.
 }
 
-fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig) {
+fn check_active_format_provider_recovery(label: &str, provider: &CloudProviderConfig) {
     let namespace = format!("engine/{label}/{}/", uuid::Uuid::new_v4());
     ensure_sqrzl_namespace(provider)
         .unwrap_or_else(|error| panic!("{label}: preparing {provider:?}: {error}"));
@@ -72,19 +72,16 @@ fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig)
             root.path().join(cache),
             CloudStorageLocation::new(provider.clone(), namespace.clone()),
         )
-        .recovery_policy(RecoveryPolicy::Strict)
         .build()
-        .expect("provider upgrade options")
+        .expect("provider options")
     };
     let timeout = Duration::from_secs(45);
-    let mut legacy = Engine::open(options("legacy")).expect("open FORMAT 9");
-    let family = legacy
+    let mut initial = Engine::open(options("initial")).expect("open new provider database");
+    let family = initial
         .create_column_family("archives")
         .expect("create family");
-    put_upgrade_value(&legacy, &family, b"legacy");
-    legacy.shutdown(timeout).expect("close FORMAT 9");
-
-    begin_provider_format_10_upgrade(&options("upgrade"), timeout);
+    put_upgrade_value(&initial, &family, b"initial");
+    initial.shutdown(timeout).expect("close initial database");
     let mut current = Engine::open(options("current"))
         .unwrap_or_else(|error| panic!("{label}: opening {provider:?}: {error}"));
     let family = current
@@ -100,7 +97,7 @@ fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig)
     let read = recovered
         .begin_tx(family.id(), TransactionMode::ReadOnly)
         .expect("begin read");
-    for key in [b"legacy".as_slice(), b"current".as_slice()] {
+    for key in [b"initial".as_slice(), b"current".as_slice()] {
         assert_eq!(
             read.get(key).expect("read acknowledged value"),
             Some(Bytes::from_static(key))
@@ -109,28 +106,11 @@ fn check_format_10_provider_upgrade(label: &str, provider: &CloudProviderConfig)
     drop(read);
     assert_eq!(
         std::fs::read(root.path().join("recovered/FORMAT")).expect("hydrated FORMAT marker"),
-        b"midge-format-version=10\n"
+        b"midge-format-version=12\n"
     );
     recovered
         .shutdown(timeout)
         .expect("close recovered database");
-}
-
-fn begin_provider_format_10_upgrade(options: &OpenOptions, timeout: Duration) {
-    #[cfg(feature = "failpoints")]
-    {
-        let _guard = sqrzl_compaction_failpoint_test_lock();
-        let scenario = fail::FailScenario::setup();
-        fail::cfg("midge::format10::after_pending_cloud_gate", "return")
-            .expect("interrupt migration after the compatibility gate becomes durable");
-        let result = Engine::upgrade_format_9(options, timeout);
-        drop(scenario);
-        assert!(matches!(result, Err(MidgeError::Internal(message))
-            if message == "interrupted after durable pending FORMAT 10 gate"));
-        // The next ordinary startup must resume the explicit migration.
-    }
-    #[cfg(not(feature = "failpoints"))]
-    Engine::upgrade_format_9(options, timeout).expect("upgrade provider metadata");
 }
 
 fn put_upgrade_value(engine: &Engine, family: &ColumnFamilyHandle, key: &'static [u8]) {
@@ -225,22 +205,15 @@ fn should_recover_engine_from_sqrzl_azure_after_local_cache_loss() {
 
 #[test]
 fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
-    use cntryl_midge::__internal::wal::catalog::{CatalogEntry, WalPublicationCatalog};
-    use cntryl_midge::__internal::wal::segment::SegmentBuilder;
-    use cntryl_midge::__internal::wal::{WalOpKind, WalRecord};
-    use cntryl_midge::CloudObjectLayout;
-
-    // Arrange: initialize real provider metadata and an SST, then use the
-    // existing native segment fixture to publish a WAL-only recovery record.
+    // Arrange: one row in an SST and one row that only the shared WAL holds.
     require_sqrzl("azure-wal-recovery");
-    let container = "midge-sqrzl-engine-azure-wal";
-    let provider = CloudProviderConfig::sqrzl_azure(container);
+    let provider = CloudProviderConfig::sqrzl_azure("midge-sqrzl-engine-azure-wal");
     ensure_sqrzl_namespace(&provider).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
     let prefix = format!("engine/azure-wal/{}/", uuid::Uuid::new_v4());
     let options = || real_cloud_engine_options(cache.clone(), provider.clone(), prefix.clone());
-    let mut engine = Engine::open(options()).unwrap();
+    let engine = Engine::open(options()).unwrap();
     let cf = default_cf(&engine);
     let mut tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -249,60 +222,39 @@ fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
         .unwrap();
     tx.commit(WriteOptions::cloud_strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
-    let metrics = engine.metrics().get_runtime_metrics().unwrap();
-    let sequence = metrics.current_sequence + 1;
-    let next_segment = metrics.wal_current_segment_id + 1;
-    engine.shutdown(Duration::from_secs(10)).unwrap();
-    drop(engine);
-    let request = |method, key: &str, body: &[u8]| {
-        signed_azure_request(
-            method,
-            &format!("/admin/{container}/{prefix}{key}"),
-            "",
-            body,
-            vec![("x-ms-blob-type", "BlockBlob")],
-        )
-        .unwrap()
-    };
-    let mut catalog = WalPublicationCatalog::decode(&request(
-        "GET",
-        CloudObjectLayout::WAL_CATALOG_OBJECT_KEY,
-        &[],
-    ))
-    .unwrap();
-    let epoch = catalog.fencing_epoch();
-    let sequence = sequence.max(catalog.head().last_seq + 1);
-    let (wal, _) = SegmentBuilder::new(
-        catalog.next_segment_id().max(next_segment),
-        epoch,
-        catalog.head(),
-    )
-    .record(&WalRecord::new(
-        WalOpKind::Put,
-        b"wal-key".as_slice().into(),
-        Some(b"wal-value".as_slice().into()),
-        sequence,
-    ))
-    .seal();
-    let entry = CatalogEntry::from_sealed_bytes(&wal).unwrap();
-    request("PUT", &entry.object_key(), &wal);
-    assert!(catalog.append(epoch, &[entry]).unwrap());
-    let bytes = catalog.encode().unwrap();
-    request("PUT", CloudObjectLayout::WAL_CATALOG_OBJECT_KEY, &bytes);
-    request(
-        "PUT",
-        CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY,
-        &bytes,
+    let flushed = sqrzl_selected_root(&provider, &prefix);
+    let mut tx = engine
+        .begin_tx(cf.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    tx.put(b"wal-key".to_vec(), b"wal-value".to_vec(), None)
+        .unwrap();
+    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    // A clean shutdown would checkpoint the row into a table, so the writer
+    // stays open and a successor takes over after its lease has expired.
+    let published = sqrzl_selected_root(&provider, &prefix);
+    assert_eq!(
+        published.manifest, flushed.manifest,
+        "no table may hold the WAL-only row"
     );
+    assert!(published.wal.is_some() && published.wal != flushed.wal);
 
     // Act: neither the SST cache nor a local WAL can supply the values.
-    std::fs::remove_dir_all(&cache).unwrap();
-    let mut reopened = Engine::open(options()).unwrap();
+    let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
+    clock.advance(Duration::from_secs(600));
+    let successor = OpenOptions::cloud(
+        directory.path().join("successor"),
+        CloudStorageLocation::new(provider.clone(), prefix.clone()),
+    )
+    .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
+    .lease_clock_for_testing(std::sync::Arc::new(clock))
+    .build()
+    .unwrap();
+    let mut reopened = Engine::open(successor).unwrap();
     let read = reopened
         .begin_tx(default_cf(&reopened).id(), TransactionMode::ReadOnly)
         .unwrap();
 
-    // Assert: remote SST recovery and native published-WAL replay both ran.
+    // Assert: remote SST recovery and published WAL replay both ran.
     assert_eq!(
         read.get(b"sst-key").unwrap().as_deref(),
         Some(b"sst-value".as_slice())
@@ -313,6 +265,20 @@ fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
     );
     drop(read);
     reopened.shutdown(Duration::from_secs(10)).unwrap();
+}
+
+/// Read the shared selection from the emulator, independently of any cache.
+fn sqrzl_selected_root(
+    provider: &CloudProviderConfig,
+    prefix: &str,
+) -> cntryl_midge_durability::selection::Root {
+    let cloud = cntryl_midge_storage::providers::build_cloud_storage_with_timeout(
+        provider,
+        prefix,
+        Duration::from_secs(20),
+    )
+    .expect("connect to the emulator");
+    common::selected_remote_root(cloud)
 }
 
 #[test]
@@ -558,8 +524,10 @@ fn sqrzl_compaction_failpoint_test_lock() -> std::sync::MutexGuard<'static, ()> 
 #[cfg(feature = "failpoints")]
 fn assert_exact_sst_upload_failure(result: Result<(), MidgeError>) {
     let error = result.expect_err("partial mirror must fail compact_all");
-    assert!(matches!(error, MidgeError::Internal(message)
-        if message == "failpoint: cloud SST upload failed"));
+    assert!(
+        matches!(&error, MidgeError::Io(source) if source.to_string() == "cloud SST upload failed"),
+        "unexpected upload failure: {error:?}"
+    );
 }
 
 #[cfg(feature = "failpoints")]

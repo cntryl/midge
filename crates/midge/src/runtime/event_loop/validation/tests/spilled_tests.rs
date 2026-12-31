@@ -120,7 +120,7 @@ fn assert_spilled_flushed_conflict(
         .router
         .register(946_001, "checked spilled commit");
     let diagnostics = Arc::clone(&event_loop.state.diagnostics);
-    let opens = diagnostics.sst_metrics().reader_cache_misses();
+    let initial_block_reads = diagnostics.sst_metrics().data_blocks_read();
 
     // Act: the loop changes and flushes history while the detached spill
     // source and its original SST cut remain owned by the held worker.
@@ -134,7 +134,10 @@ fn assert_spilled_flushed_conflict(
         .recv_timeout(Duration::from_secs(10))
         .expect("spill read is held");
     apply_and_flush(&mut event_loop, request(946_002, b"m", false));
-    assert_eq!(diagnostics.sst_metrics().reader_cache_misses(), opens);
+    assert_eq!(
+        diagnostics.sst_metrics().data_blocks_read(),
+        initial_block_reads
+    );
     assert!(response.try_recv().is_err());
     assert!(event_loop.pipeline.validation.memory.used() > 0);
     held.release.send(()).expect("release spill validation");
@@ -149,7 +152,7 @@ fn assert_spilled_flushed_conflict(
         "{result:?}"
     );
     assert!(held.calls.load(Ordering::SeqCst) >= 2);
-    assert!(diagnostics.sst_metrics().reader_cache_misses() > opens);
+    assert!(diagnostics.sst_metrics().data_blocks_read() > initial_block_reads);
     assert_rejected_spill_recovers(event_loop)
 }
 
@@ -162,22 +165,9 @@ fn assert_rejected_spill_recovers(event_loop: EventLoop) -> MidgeResult<()> {
     assert_eq!(snapshot.get(b"m", 7)?, Some(b"value".to_vec()));
     assert_eq!(snapshot.get(b"n", 7)?, None);
     drop(event_loop);
-    let recovered = crate::runtime::state::RuntimeState::try_new(
-        path,
-        false,
-        cntryl_midge_durability::RecoveryPolicy::Strict,
-    )?;
+    let recovered = crate::runtime::state::RuntimeState::try_new(path, false)?;
     assert_eq!(recovered.applied_sequence, 7);
-    let family = recovered.get_cf(0).unwrap();
-    let snapshot = ReadSnapshot::new(
-        Arc::clone(&family.memtable),
-        family.immutable_memtables.clone(),
-        recovered.manifest.files.clone(),
-        Arc::clone(&recovered.fs),
-        std::path::PathBuf::from(cntryl_midge_table::sst::fs::SST_DIR),
-        false,
-        u64::MAX,
-    );
+    let snapshot = crate::runtime::read_snapshot::table_fixture::snapshot_of(&recovered, 0);
     assert_eq!(snapshot.get(b"m", 7)?, Some(b"value".to_vec()));
     assert_eq!(snapshot.get(b"n", 7)?, None);
     Ok(())

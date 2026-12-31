@@ -1,16 +1,15 @@
 //! Bounded fixture construction. Source data is deterministic and independent
 //! of Midge reads; no complete backlog or expected-value ledger is kept in RAM.
 
-use cntryl_midge::__internal::wal::catalog::{CatalogEntry, WalPublicationCatalog};
-use cntryl_midge::__internal::wal::segment::SegmentBuilder;
-use cntryl_midge::__internal::wal::{WalOpKind, WalRecord};
 use cntryl_midge::{
-    CloudObjectLayout, CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget,
-    OpenOptions, TransactionMode, WriteOptions,
+    CloudProviderConfig, CloudStorageLocation, CloudWritePolicy, Engine, MemoryBudget, OpenOptions,
+    TransactionMode, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub(super) const BACKLOG_EXIT: i32 = 71;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Profile {
@@ -81,6 +80,10 @@ pub(super) struct Campaign {
 }
 
 impl Campaign {
+    pub fn backlog_cache(&self) -> PathBuf {
+        self.cache.with_extension("backlog")
+    }
+
     pub fn prepare(directory: &Path, profile: Profile) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         let artifacts = std::env::var_os("MIDGE_QUALIFICATION_ARTIFACT_DIR").map_or_else(
@@ -103,8 +106,45 @@ impl Campaign {
         };
         super::super::ensure_sqrzl_s3_bucket(&campaign.bucket)
             .expect("prepare qualification bucket");
-        let mut engine =
-            Engine::open(campaign.options()).expect("initialize native cloud metadata");
+        campaign.records = campaign
+            .profile
+            .wal_bytes
+            .div_ceil(campaign.profile.value_bytes as u64);
+        campaign.actual_wal_bytes = campaign.records * campaign.profile.value_bytes as u64;
+        assert!(campaign.actual_wal_bytes > campaign.profile.local_bytes);
+        let config = directory.join("backlog.json");
+        std::fs::write(
+            &config,
+            serde_json::to_vec_pretty(&campaign).expect("config JSON"),
+        )
+        .expect("write backlog config");
+        super::run_child(&campaign, &config, "backlog", BACKLOG_EXIT);
+        campaign
+    }
+
+    /// Acknowledge the seed table and a WAL-only backlog, then exit without
+    /// shutdown so that no checkpoint covers the backlog.
+    pub fn publish_backlog_and_exit(&self) -> ! {
+        let bytes = usize::try_from(self.profile.wal_bytes).expect("backlog size");
+        let provider = CloudProviderConfig::sqrzl_s3(&self.bucket);
+        let options = OpenOptions::cloud(
+            self.backlog_cache(),
+            CloudStorageLocation::new(provider.clone(), self.prefix.clone()),
+        )
+        .ttl_clock(super::clock::source())
+        .memory_budget(MemoryBudget::Bytes(bytes * 8 + 256 * 1024 * 1024))
+        .local_storage_budget(self.profile.wal_bytes * 8 + 256 * 1024 * 1024)
+        .with_memtable_size_limit(bytes * 4)
+        .with_memtable_flush_threshold(bytes * 4)
+        .cloud_write_policy(CloudWritePolicy {
+            eventual_flush_segment_gap: u64::MAX,
+            ..CloudWritePolicy::default()
+        })
+        .lease_clock_skew_tolerance(Duration::ZERO)
+        .background_compaction(false)
+        .build()
+        .expect("backlog writer options");
+        let engine = Engine::open(options).expect("initialize native cloud metadata");
         let cf = super::super::default_cf(&engine);
         let mut tx = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -118,25 +158,35 @@ impl Campaign {
         tx.commit(WriteOptions::cloud_strict())
             .expect("seed cloud acknowledgment");
         engine.flush_cf(&cf).expect("publish seed SST");
-        let next_sequence = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("seed frontier")
-            .manifest_flush_frontiers[&cf.id()]
-            .expect("seed family remains live")
-            + 1;
-        let next_segment = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("seed WAL position")
-            .wal_current_segment_id
-            + 1;
-        engine
-            .shutdown(Duration::from_secs(30))
-            .expect("shutdown fixture owner");
-        drop(engine);
-        campaign.publish_backlog(next_sequence, next_segment);
-        campaign
+        let seed = super::super::sqrzl_selected_root(&provider, &self.prefix);
+        // Recovery checkpoints whole transactions, so each must fit well inside
+        // the recovering process's local disk budget.
+        let limit = (self.profile.segment_bytes as u64).min(self.profile.local_bytes / 16);
+        let batch = (limit / self.profile.value_bytes as u64).max(1);
+        let mut index = 0;
+        while index < self.records {
+            let mut tx = engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .expect("backlog transaction");
+            for index in index..self.records.min(index + batch) {
+                tx.put(key(index), value(index, self.profile.value_bytes), None)
+                    .expect("backlog value");
+            }
+            tx.commit(WriteOptions::cloud_strict())
+                .expect("backlog cloud acknowledgment");
+            index += batch;
+        }
+        let published = super::super::sqrzl_selected_root(&provider, &self.prefix);
+        assert_eq!(
+            published.manifest, seed.manifest,
+            "the provider must hold the backlog only in its selected WAL"
+        );
+        assert!(published.wal.is_some() && published.wal != seed.wal);
+        eprintln!(
+            "MIDGE_OPERATIONAL_FIXTURE {} WAL value bytes, {} records",
+            self.actual_wal_bytes, self.records
+        );
+        std::process::exit(BACKLOG_EXIT);
     }
 
     pub fn options(&self) -> OpenOptions {
@@ -167,66 +217,6 @@ impl Campaign {
             .runtime_response_timeout(timeout)
             .build()
             .expect("campaign request timeout")
-    }
-
-    fn request(&self, method: &str, key: &str, body: &[u8]) -> Vec<u8> {
-        super::super::signed_s3_request(
-            method,
-            &format!("/{}/{}{key}", self.bucket, self.prefix),
-            body,
-        )
-        .unwrap_or_else(|error| panic!("qualification {method} {key}: {error}"))
-    }
-
-    fn publish_backlog(&mut self, mut sequence: u64, next_segment: u64) {
-        let mut catalog = WalPublicationCatalog::decode(&self.request(
-            "GET",
-            CloudObjectLayout::WAL_CATALOG_OBJECT_KEY,
-            &[],
-        ))
-        .expect("native catalog");
-        let epoch = catalog.fencing_epoch();
-        // Each published segment links the catalog's head (#843), and takes
-        // an id past every id the catalog ever published (#844).
-        let mut prev = catalog.head();
-        let mut segment_id = catalog.next_segment_id().max(next_segment);
-        while self.actual_wal_bytes < self.profile.wal_bytes {
-            let mut segment = SegmentBuilder::new(segment_id, epoch, prev);
-            while segment.body_len() < self.profile.segment_bytes
-                && self.actual_wal_bytes + (segment.body_len() as u64) < self.profile.wal_bytes
-            {
-                let record = WalRecord::new(
-                    WalOpKind::Put,
-                    key(self.records).into(),
-                    Some(value(self.records, self.profile.value_bytes).into()),
-                    sequence,
-                );
-                segment = segment.record(&record);
-                self.records += 1;
-                sequence += 1;
-            }
-            let (bytes, link) = segment.seal();
-            prev = link;
-            let entry = CatalogEntry::from_sealed_bytes(&bytes).expect("sealed backlog segment");
-            self.request("PUT", &entry.object_key(), &bytes);
-            assert!(catalog
-                .append(epoch, &[entry])
-                .expect("chain backlog segment onto the catalog"));
-            self.actual_wal_bytes += bytes.len() as u64;
-            segment_id += 1;
-        }
-        let bytes = catalog.encode().expect("catalog encoding");
-        self.request("PUT", CloudObjectLayout::WAL_CATALOG_OBJECT_KEY, &bytes);
-        self.request(
-            "PUT",
-            CloudObjectLayout::WAL_CATALOG_MIRROR_OBJECT_KEY,
-            &bytes,
-        );
-        assert!(self.actual_wal_bytes > self.profile.local_bytes);
-        eprintln!(
-            "MIDGE_OPERATIONAL_FIXTURE {} WAL bytes, {} records",
-            self.actual_wal_bytes, self.records
-        );
     }
 }
 

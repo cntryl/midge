@@ -247,7 +247,7 @@ mod tests {
         let fs: Arc<dyn Fs> = Arc::new(
             cntryl_midge_core::io::RealFs::new(directory.path()).map_err(FsError::into_midge)?,
         );
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(fs.clone(), 4096);
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs.clone(), 4096);
         let root = fs.host_addressing().expect("real host identity").root;
         let retained = directory.path().join("retained");
         std::fs::write(&retained, b"actual retained filesystem bytes")?;
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn should_refuse_capacity_when_filesystem_has_no_host_identity() {
         // Arrange: this filesystem deliberately exposes no host path capability.
-        let factory = cntryl_midge_table::sst::FsSstFactoryIo::new(
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(
             Arc::new(cntryl_midge_core::io::MockFs::new()),
             4096,
         );

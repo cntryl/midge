@@ -1,6 +1,10 @@
 //! Flushed SSTs and manifest checkpoints must preserve every published row.
 
+mod common;
+
 use cntryl_midge::{Engine, MidgeResult, OpenOptions, Query, TransactionMode, WriteOptions};
+use cntryl_midge_core::io::RealFs;
+use cntryl_midge_durability::selection::{local, Root};
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,15 +35,18 @@ fn assert_rows(engine: &Engine, rounds: usize) {
     }
 }
 
-fn durable_edit_horizon(path: &Path) -> u64 {
-    use cntryl_midge::__internal::io::{Fs, RealFs};
-    let fs: std::sync::Arc<dyn Fs> = std::sync::Arc::new(RealFs::open_existing(path).unwrap());
-    cntryl_midge::__internal::recovery::ManifestPersistence::load_with_fs_and_policy(
-        &fs,
-        cntryl_midge::RecoveryPolicy::Strict,
-    )
-    .expect("strict production replay of snapshot and durable journal")
-    .edit_checkpoint_id
+fn durable_checkpoint(path: &Path, cloud: bool) -> Root {
+    if cloud {
+        return common::selected_cloud_root(path);
+    }
+    let fs = RealFs::open_existing(path).unwrap();
+    let root = local::salvage_wal(&fs, |event| {
+        assert!(matches!(event, local::WalEvidence::Record(_)));
+        Ok(())
+    })
+    .expect("complete local WAL evidence");
+    local::Catalog::read(&fs, &root).expect("verified selected manifest and intent set");
+    root
 }
 
 #[test]
@@ -69,7 +76,7 @@ fn should_preserve_every_flushed_row_when_manifest_checkpoints_advance_through_c
         } else {
             WriteOptions::sync()
         };
-        let mut previous_horizon = 0;
+        let mut previous = durable_checkpoint(directory.path(), cloud);
 
         // Act: publish distinct SSTs, then replace them through compaction.
         for round in 0..8 {
@@ -87,14 +94,16 @@ fn should_preserve_every_flushed_row_when_manifest_checkpoints_advance_through_c
                 transaction.commit(write).unwrap();
                 engine.flush_cf(&family).unwrap();
             }
-            let flushed_horizon = durable_edit_horizon(directory.path());
-            assert!(flushed_horizon >= previous_horizon, "cloud={cloud}");
+            let flushed = durable_checkpoint(directory.path(), cloud);
+            assert!(flushed.generation > previous.generation, "cloud={cloud}");
+            assert_ne!(flushed.manifest, previous.manifest);
             engine.compact_all().unwrap();
 
             // Assert: every durable checkpoint advances and retains earlier publications.
-            let horizon = durable_edit_horizon(directory.path());
-            assert!(horizon > flushed_horizon, "cloud={cloud}");
-            previous_horizon = horizon;
+            let compacted = durable_checkpoint(directory.path(), cloud);
+            assert!(compacted.generation > flushed.generation, "cloud={cloud}");
+            assert_ne!(compacted.manifest, flushed.manifest);
+            previous = compacted;
             assert_rows(&engine, round + 1);
         }
         let completed_after: u64 = checkpoints
@@ -105,12 +114,14 @@ fn should_preserve_every_flushed_row_when_manifest_checkpoints_advance_through_c
             .sum();
         assert!(
             completed_after > completed_before,
-            "real bounded checkpoint cadence ran"
+            "installed checkpoints were credited"
         );
         engine.shutdown(Duration::from_secs(30)).unwrap();
         drop(engine);
         let mut reopened = Engine::open(options).unwrap();
-        assert!(durable_edit_horizon(directory.path()) >= previous_horizon);
+        let recovered = durable_checkpoint(directory.path(), cloud);
+        assert!(recovered.generation >= previous.generation);
+        assert_eq!(recovered.manifest.digest, previous.manifest.digest);
         assert_rows(&reopened, 8);
         reopened.shutdown(Duration::from_secs(30)).unwrap();
     }

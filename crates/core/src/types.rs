@@ -297,7 +297,7 @@ pub struct CloudWalRecoveryMemorySnapshot {
     pub read_window_bytes: usize,
     pub max_frame_bytes: usize,
     pub max_pending_transaction_bytes: usize,
-    /// Threshold above which transaction replay uses temporary local storage.
+    /// Bytes reserved for buffering a transaction until its commit is verified.
     pub pending_transaction_buffer_bytes: usize,
     pub max_memtable_encoded_bytes: usize,
     pub target_memtable_encoded_bytes: usize,
@@ -357,16 +357,16 @@ pub struct RuntimeLatencySummaries {
 /// Stable operator-facing snapshot of runtime metrics.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct RuntimeMetricsSnapshot {
-    /// Durable ledger file sync calls, including failed/unknown attempts.
-    pub wal_ledger_file_sync_attempts: u64,
-    /// Ledger file sync calls which returned success, including checkpoints.
-    pub wal_ledger_file_syncs: u64,
-    /// Durable ledger checkpoint directory sync attempts.
-    pub wal_ledger_directory_sync_attempts: u64,
-    /// Ledger checkpoint directory sync calls which returned success.
-    pub wal_ledger_directory_syncs: u64,
-    /// Successful writer barrier plus ledger file/directory sync calls. This
-    /// excludes segment initialization/repair and other filesystem syncs.
+    /// Staged local or private cache ROOT file sync attempts, including failures.
+    pub wal_root_file_sync_attempts: u64,
+    /// Successful ROOT file syncs for all selections, including catalog changes.
+    pub wal_root_file_syncs: u64,
+    /// Parent directory sync attempts following ROOT replacement.
+    pub wal_root_directory_sync_attempts: u64,
+    /// Successful directory syncs following ROOT replacement.
+    pub wal_root_directory_syncs: u64,
+    /// Completed writer barriers plus successful ROOT file and directory
+    /// syncs. Excludes segment initialization and other filesystem syncs.
     pub wal_accounted_syncs: u64,
     /// Caller time spent in admission slowdown before submission.
     pub write_slowdown_ns_total: u64,

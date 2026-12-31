@@ -37,11 +37,29 @@ impl EventLoop {
         if self.state.is_memory_mode() && !self.wal_group_in_flight() {
             self.reclaim_in_memory_versions();
         }
+        let mut pressure_mask = self.write_pressure_mask(cf_id);
+        // Ingest probes can arrive before the next background pass. Settle
+        // already delivered receipts through the ordinary ownership checks
+        // before rejecting a write for a generation that may have retired.
+        if pressure_mask & crate::runtime::write_admission::PRESSURE_MEMORY != 0
+            && self.state.wal.cloud_owner().is_some()
+            && !self.wal_group_in_flight()
+            && !self.publication.verification_barrier.is_active()
+            && (!self.pipeline.flush_worker_result_rx.is_empty()
+                || !self.pipeline.deferred_flush_results.is_empty())
+        {
+            self.drain_flush_worker_results();
+            if let Err(error) = self.check_lease_health() {
+                self.respond(request_id, RuntimeResponse::Error { request_id, error });
+                return;
+            }
+            pressure_mask = self.write_pressure_mask(cf_id);
+        }
         self.respond(
             request_id,
             RuntimeResponse::WriteStallStatus {
                 request_id,
-                pressure_mask: self.write_pressure_mask(cf_id),
+                pressure_mask,
             },
         );
     }
@@ -122,6 +140,7 @@ impl EventLoop {
         );
         let mut snapshot = self.state.runtime_metrics_snapshot();
         let read_path = self.state.diagnostics.snapshot();
+        snapshot.pending_cloud_uploads = self.pipeline.durability.inflight_segments();
         // Admission keeps this estimate only while a limit needs it.
         snapshot.estimated_pending_compaction_bytes = self.estimated_pending_compaction_bytes();
         snapshot.durability_waiters_fanned_out_total =
@@ -136,8 +155,12 @@ impl EventLoop {
         snapshot.remote_range_failures_total = read_path.remote_range_failures_total;
         snapshot.remote_range_latency_ns_total = read_path.remote_range_latency_ns_total;
         snapshot.remote_range_latency_ns_max = read_path.remote_range_latency_ns_max;
-        if let Some(storage) = &self.actors.cloud_coordinator.hybrid_storage {
-            let budget = storage.budget_snapshot();
+        let budget = self
+            .actors
+            .wal_actor
+            .storage_budget()
+            .map(cntryl_midge_storage::LocalStorageBudget::budget_snapshot);
+        if let Some(budget) = budget {
             snapshot.hybrid_max_local_bytes = budget.max_local_bytes;
             snapshot.hybrid_total_committed_bytes = budget.total_committed_bytes;
             snapshot.hybrid_free_bytes = budget.free_bytes;
@@ -307,9 +330,7 @@ mod tests {
     ) -> cntryl_midge_core::common::MidgeResult<()> {
         // Arrange
         let mut local = create_test_local_event_loop()?;
-        let mut cloud = create_test_cloud_event_loop(
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )?;
+        let mut cloud = create_test_cloud_event_loop()?;
         let local_response = local.routing.router.register(1, "SetRuntimeConfig");
         let cloud_response = cloud.routing.router.register(2, "SetRuntimeConfig");
         let same_mode_response = local.routing.router.register(3, "SetRuntimeConfig");

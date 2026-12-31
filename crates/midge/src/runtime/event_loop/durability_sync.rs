@@ -108,8 +108,11 @@ impl EventLoop {
             return None;
         }
         self.actors.wal_actor.open_tail().last_seq.or_else(|| {
-            let open = self.state.wal.history.ledger().open_member().open;
-            (self.state.wal.pending_writes == 0).then_some(open.prev.last_seq)
+            self.state
+                .wal
+                .selected
+                .filter(|_| self.state.wal.pending_writes == 0)
+                .map(|prefix| prefix.through)
         })
     }
 
@@ -467,17 +470,6 @@ impl EventLoop {
         // no pending writes or waiters.
         self.sync_wal_generation(CompletionSource::SealedGeneration)
     }
-
-    /// Make all records already appended to the local WAL durable before a
-    /// flush-triggered rotation can expose sealed segments to pruning.
-    pub(super) fn sync_local_wal_before_prune_rotation(
-        &mut self,
-    ) -> cntryl_midge_core::common::MidgeResult<()> {
-        if self.actors.wal_actor.is_cloud_async() {
-            return Ok(());
-        }
-        self.sync_wal_generation(CompletionSource::SealedGeneration)
-    }
 }
 
 #[cfg(test)]
@@ -669,22 +661,6 @@ mod tests {
         fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
             cntryl_midge_durability::wal::traits::unsealable::tail()
         }
-
-        fn seal_facts(
-            &self,
-            _timeout: std::time::Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<cntryl_midge_durability::wal::format::SealedFacts>
-        {
-            cntryl_midge_durability::wal::traits::unsealable::seal()
-        }
-
-        fn write_footer(
-            &self,
-            _facts: &cntryl_midge_durability::wal::format::SealedFacts,
-            _timeout: std::time::Duration,
-        ) -> cntryl_midge_core::common::MidgeResult<()> {
-            cntryl_midge_durability::wal::traits::unsealable::write_footer()
-        }
     }
 
     fn create_event_loop_with_policy(
@@ -700,7 +676,7 @@ mod tests {
             state,
             false,
             router,
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )
     }
@@ -778,7 +754,7 @@ mod tests {
             state,
             false,
             Arc::new(ResponseRouter::new()),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         event_loop.actors.wal_actor.append_single_op(
@@ -848,7 +824,7 @@ mod tests {
             state,
             false,
             Arc::clone(&router),
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )?;
         event_loop.actors.wal_actor.append_transaction(
@@ -935,37 +911,40 @@ mod tests {
     }
 
     #[cfg(feature = "failpoints")]
-    fn local_sync_expectation(boundary: WalTransitionBoundary) -> LocalSyncExpectation {
+    fn local_sync_expectation(
+        boundary: WalTransitionBoundary,
+        buffered_sequence: u64,
+    ) -> LocalSyncExpectation {
         match boundary {
             WalTransitionBoundary::BeforeFsync => LocalSyncExpectation {
-                generation: 0,
+                generation: 1,
                 frontier: 0,
                 fenced: false,
                 succeeded: false,
             },
             WalTransitionBoundary::AfterFsync | WalTransitionBoundary::BeforeCoordinatorCommit => {
                 LocalSyncExpectation {
-                    generation: 0,
+                    generation: 1,
                     frontier: 0,
                     fenced: true,
                     succeeded: false,
                 }
             }
             WalTransitionBoundary::AfterCoordinatorCommit => LocalSyncExpectation {
-                generation: 1,
+                generation: 2,
                 frontier: 0,
                 fenced: true,
                 succeeded: false,
             },
             WalTransitionBoundary::BeforeWaiterCompletion => LocalSyncExpectation {
-                generation: 1,
-                frontier: 9,
+                generation: 2,
+                frontier: buffered_sequence,
                 fenced: true,
                 succeeded: false,
             },
             WalTransitionBoundary::AfterCommitBeforeReturn => LocalSyncExpectation {
-                generation: 1,
-                frontier: 9,
+                generation: 2,
+                frontier: buffered_sequence,
                 fenced: false,
                 succeeded: true,
             },
@@ -1016,6 +995,38 @@ mod tests {
     }
 
     #[cfg(feature = "failpoints")]
+    fn buffered_local_sync_fixture() -> (EventLoop, u64) {
+        let mut event_loop = super::super::tests::create_test_local_event_loop()
+            .expect("create an event loop with a selected WAL");
+        let (buffered_sequence, _, deferred) = event_loop
+            .actors
+            .wal_actor
+            .append_transaction(
+                &mut event_loop.state,
+                crate::runtime::actors::wal::TransactionAppendParams {
+                    request_id: 90_000,
+                    ops: vec![crate::runtime::TransactionOp::Put {
+                        cf_id: 0,
+                        key: bytes::Bytes::from_static(b"buffered"),
+                        value: bytes::Bytes::from_static(b"value"),
+                        ttl_seconds: None,
+                        insert_only: false,
+                    }],
+                    assertions: Vec::new(),
+                    durability_policy: Some(
+                        cntryl_midge_durability::wal::DurabilityPolicy::Batched,
+                    ),
+                    start_sequence: None,
+                    conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+                },
+            )
+            .expect("buffer a WAL transaction before testing the sync boundary");
+        assert!(deferred);
+        assert_eq!(event_loop.state.wal.frontiers.local_durable(), 0);
+        (event_loop, buffered_sequence)
+    }
+
+    #[cfg(feature = "failpoints")]
     #[test]
     fn should_resolve_every_local_sync_boundary_without_partial_operational_state() {
         // Arrange
@@ -1023,19 +1034,8 @@ mod tests {
         let scenario = fail::FailScenario::setup();
 
         for boundary in WalTransitionBoundary::LOCAL_SYNC_BOUNDARIES {
-            let expected = local_sync_expectation(boundary);
-            let mut event_loop = create_event_loop_with_policy(
-                cntryl_midge_durability::wal::DurabilityPolicy::Batched,
-            )
-            .expect("create event loop");
-            event_loop
-                .actors
-                .wal_actor
-                .replace_writer_for_test(Box::new(PanickingSyncWriter(
-                    std::sync::atomic::AtomicBool::new(false),
-                )));
-            event_loop.state.sequence = 9;
-            event_loop.state.wal.pending_writes = 1;
+            let (mut event_loop, buffered_sequence) = buffered_local_sync_fixture();
+            let expected = local_sync_expectation(boundary, buffered_sequence);
             let request_id = 91_000 + expected.generation + expected.frontier;
             let response = event_loop
                 .routing
@@ -1055,10 +1055,14 @@ mod tests {
             fail::remove(boundary.failpoint_name());
 
             // Assert
-            assert!(matches!(
-                error,
-                cntryl_midge_core::common::MidgeError::Internal(_)
-            ));
+            assert!(
+                matches!(
+                    &error,
+                    cntryl_midge_core::common::MidgeError::Internal(message)
+                        if message == &format!("failpoint: WAL transition stopped at {boundary:?}")
+                ),
+                "{boundary:?} returned {error:?}"
+            );
             assert_local_sync_state(&event_loop, boundary, &expected);
 
             if boundary == WalTransitionBoundary::BeforeFsync {
@@ -1067,6 +1071,11 @@ mod tests {
                 event_loop
                     .sync_wal_generation(CompletionSource::WalSync)
                     .expect("pre-fsync failure must be retryable");
+                assert_eq!(event_loop.pipeline.durability.current_key(), 2);
+                assert_eq!(
+                    event_loop.state.wal.frontiers.local_durable(),
+                    buffered_sequence
+                );
                 assert!(matches!(
                     response.recv_timeout(std::time::Duration::from_secs(1)),
                     Ok(RuntimeResponse::Ok { request_id: actual }) if actual == request_id
@@ -1184,7 +1193,7 @@ mod tests {
             state,
             false,
             router,
-            config,
+            &config,
             crate::runtime::event_loop::FlushWorkerMode::Inline,
         )
         .expect("create event loop");
@@ -1236,12 +1245,15 @@ mod tests {
     #[test]
     fn should_report_recovery_required_when_cloud_wal_generation_drifts() {
         // Arrange: a local bookkeeping drift, not a lost lease (#537).
-        let mut event_loop = super::super::tests::create_test_cloud_event_loop(
-            cntryl_midge_storage::hybrid::policy::StorageBudgetPolicy::default(),
-        )
-        .expect("create cloud event loop");
-        crate::runtime::wal_history::fixture::rotate(&mut event_loop.state.wal.history)
-            .expect("rotate the ledger behind the coordinator");
+        let mut event_loop =
+            super::super::tests::create_test_cloud_event_loop().expect("create cloud event loop");
+        event_loop
+            .state
+            .wal
+            .selected
+            .as_mut()
+            .expect("cloud WAL prefix")
+            .segment_id += 1;
 
         // Act
         let drift = event_loop

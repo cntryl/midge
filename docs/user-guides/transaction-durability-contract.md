@@ -14,7 +14,7 @@ This contract describes the current intended semantics for the supported local-f
 - single-process embedded deployment
 - local-disk storage mode
 - cloud-backed storage mode with explicit cloud durability options
-- `RecoveryPolicy::Strict`
+- strict writable startup
 
 ## Core Model
 
@@ -214,7 +214,7 @@ each failure:
 | `sync()` | local durable | kept | lost (local-only storage) | not applicable |
 | `buffered()` | visible | kept only if the later fsync ran | lost | not applicable |
 | `best_effort()` | visible | lost unless a later flush published it | lost unless a later flush published it | lost unless a later flush published it; in cloud mode the successor recovers only published state |
-| `cloud_async()` | visible (local durable follows; cloud durable follows asynchronously) | kept on same-cache restart from intact local WAL | kept only if the covering upload was acknowledged | not promised: a successor recovers the published cloud state; unpublished writes stay with the surviving cache and cannot override the shared catalog |
+| `cloud_async()` | visible and locally durable | kept on same-cache restart with the same writer history | kept only after remote publication | a successor recovers published state and can miss unpublished writes |
 | `cloud_strict()` | cloud durable | kept | kept | kept: the successor recovers it from the published WAL or SST state |
 
 To take local-latency commits and still get the cloud guarantee where it
@@ -316,8 +316,34 @@ for the snapshot release contract.
 | `WriteOptions::sync()` | local WAL append and local fsync complete | Yes in local mode | local-disk write survives restart assuming local storage survives | WAL replay or later SST state |
 | `WriteOptions::buffered()` | local WAL append barrier and memtable apply complete | Not yet guaranteed in local mode | local-disk write may be lost if the process crashes before the later fsync | WAL replay only if the later fsync completed |
 | `WriteOptions::best_effort()` | memtable apply complete; WAL skipped | No | write is lost unless a later `flush_cf()` publishes it | SST state only if flush completed successfully |
-| `WriteOptions::cloud_async()` | cloud-backed WAL append barrier and memtable apply complete; seal and upload continue asynchronously | Not yet guaranteed | an intact local WAL is replayed on same-cache restart; the write may be lost if local bytes do not survive and upload was not acknowledged | intact local WAL, uploaded WAL segment, or later SST state |
+| `WriteOptions::cloud_async()` | local WAL fsync, durable boundary and memtable apply complete | Yes in the same cache | survives power loss with a surviving cache and the same writer history | synced local WAL, published remote WAL or later SST state |
 | `WriteOptions::cloud_strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
+
+### Reconciling a lost commit reply
+
+Give each request a stable operation ID. Reserve a disjoint key prefix such
+as `receipts/` in the same column family as the business data. Exclude it from
+range deletes and expiration. Retain each receipt for the whole retry window.
+
+1. Begin a fresh read-write transaction. Look up the receipt by operation ID.
+2. If absent, compute the result and stage the business mutation. Use
+   `tx.insert(receipt_key, receipt_bytes, None)?` in that same transaction.
+   Encode the request fingerprint and result together. Use assertions on
+   business keys when other operations can change inputs concurrently.
+3. If present, reject a different request fingerprint. For a match, stage
+   only `tx.assert_value(receipt_key, Some(receipt_bytes))?`. Return the stored
+   result once this transaction's durability barrier succeeds.
+4. Commit with `WriteOptions::sync()` locally or `WriteOptions::cloud_strict()`
+   in cloud mode. After an unknown outcome or a competing insert, start again
+   at step 1. A strict assertion can report `Busy` when the same family has
+   unflushed unlogged writes. Flush that family before retrying. Propagate
+   unrelated errors.
+
+The insert guard protects against a concurrent retry that also observed
+absence. Reading a matching receipt can precede durable publication, which
+is why confirmation uses a strict assertion. This covers a single-family
+database mutation. External effects such as sending a payment need their own
+idempotency protocol.
 
 ### `WriteOptions::sync()`
 
@@ -336,32 +362,13 @@ At return:
 
 Use `sync()` for data that must survive a local crash before the caller continues.
 
-#### Optional amortized sync floor (local storage only)
+#### Exact local WAL boundary
 
-By default every `sync()` fsync is followed by a ledger edit that records the
-exact synced length of the open WAL segment (the floor). Recovery uses the floor
-to tell lost acknowledged bytes from an unsynced tail, so a strict open fails if
-the file is damaged or shorter below it.
-
-`OpenOptionsBuilder::amortized_sync_floor` is an opt-in, default-off option that
-skips that ledger edit while fewer than 256 KiB (default) are unrecorded and the
-oldest unrecorded acknowledgement is younger than 20 ms (default). Both bounds
-are configurable (`1..=64 MiB`, `1 ms..=10 s`). The floor is recorded exactly at
-rotation, clean shutdown, DDL, backup capture, storage verification and salvage.
-
-Unchanged: the WAL fsync still completes before every acknowledgement. An honest
-power loss or process crash loses nothing acknowledged, and an intact tail above
-the recorded floor replays in full.
-
-Weaker: damage or truncation inside the window (between the recorded floor and
-the acknowledged end) is classified as a torn tail. Recovery truncates at the
-first damaged frame and drops it together with every valid acknowledged frame
-after it, and opens normally, where the default configuration refuses a strict
-open. The loss is bounded by the window.
-
-Cloud storage rejects the option at `build()`; in-memory storage accepts it and
-ignores it. If the idle-timer floor edit fails, the WAL is fenced like any other
-failed floor edit.
+Each group shares a WAL fsync. Before reporting success, Midge also persists
+the exact length covered by that fsync. Recovery refuses to open a segment
+that is short or damaged below this boundary, even if later buffered writes
+were interrupted. A later append cannot move the acknowledged boundary
+forward until its own sync completes.
 
 ### `WriteOptions::buffered()`
 
@@ -381,19 +388,19 @@ Use `buffered()` when lower latency is more important than eliminating the bound
 
 `cloud_async()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
 
-For a cloud-backed transaction with writes, `commit()` returns after the local WAL append barrier and memtable apply complete. The runtime still must seal the active WAL segment, upload it, and advance the cloud durability frontier later.
+For a cloud-backed transaction with writes, `commit()` waits for local WAL
+fsync, a durable record of the synced length and memtable apply. Concurrent
+commits can share the local barrier. Publication proceeds in the background.
 
 At return:
 
 - the transaction is visible
-- the transaction is not yet guaranteed to survive local cache loss
-- the runtime still owes the cloud `seal` and `upload` work for the covering WAL segment
+- the transaction is durable in the local cache
+- the cloud frontier can still lag the transaction
 
 On a same-cache restart, cloud recovery merges intact local WAL files with the
-downloaded remote WAL set before replay. This closes the process-restart window
-without treating the local append barrier as an fsync or cloud-durability
-guarantee. If the local bytes are lost before upload acknowledgment, the write
-can still be lost.
+downloaded remote WAL set before replay. A lost cache or takeover by a
+different writer before remote publication can lose the write.
 
 Sealing a segment for upload fsyncs it before the rename, once per segment.
 A sealed local segment is therefore complete after power loss, and recovery
@@ -447,23 +454,19 @@ Empty cloud-backed `cloud_strict()` transactions are allowed and do not invent a
 - After `cloud_strict()`: in cloud-backed mode, local cache loss after cloud acknowledgment should not lose the committed write.
 - During flush or compaction: output files may exist, but manifest-visible state remains authoritative until publication completes.
 
-### `RecoveryPolicy::Strict`
+### Writable startup
 
-`Strict` is the supported production recovery policy for the local-first target.
+Writable startup uses strict recovery and exposes no salvage policy setter.
 
-- open fails on untrustworthy manifest, intent-log, or WAL state
+- open fails on an untrustworthy root, manifest, intent or WAL object
 - open fails when a local database that was used before has lost its WAL; see
   [The WAL is lost](troubleshooting.md#the-wal-is-lost)
 - corruption and compatibility failures are treated as hard-stop conditions
 - operators are expected to inspect and repair or restore rather than continue on an uncertain prefix
 
-### `RecoveryPolicy::Salvage`
-
-`Salvage` is a degraded recovery path.
-
-- it may keep only a valid prefix
-- it is intended for investigation and operator-controlled recovery
-- it is not part of the default production contract unless promoted explicitly
+For investigation, the CLI provides explicit read-only salvage to a separate
+export. It never repairs or reopens the source as a writable database. See
+the [verification and salvage guide](verification.md#read-only-format-12-salvage).
 
 ## What Midge Does Not Promise
 
@@ -497,25 +500,25 @@ See also:
 
 ## Planned writer handoff
 
-Open each deployment with `OpenOptionsBuilder::writer_handoff(WriterHandoffConfig::new(generation))`. Each process gets its own writer identity. A replacement calls `Engine::prepare_replacement(options, timeout)` against the same database, completes its service initialization, then calls `prepared.promote(timeout)`. On shared disk both processes need the same lock-capable database directory. On cloud they use the same object locations and individual cache directories. A process-owned filesystem lock prevents two participants from using the same cache. Increase the generation for each deployment, including an image rollback. The same generation can cold-open an expired lease.
+Open each deployment with `OpenOptionsBuilder::writer_handoff(WriterHandoffConfig::new(generation))`. Each process gets its own writer identity. A replacement calls `Engine::prepare_replacement(options, timeout)` against the same database, completes its service initialization, then calls `prepared.promote(timeout)`. On shared disk both processes need the same lock-capable database directory. In cloud mode use the same object locations and give each replacement a fresh, empty private cache. Keep the incumbent's cache available to the incumbent until it finishes the transfer. Increase the generation for each deployment, including an image rollback. The same generation can cold-open an expired lease.
 
 The incumbent continues serving during preparation. The optional bounded state channel reports `Draining` when admission closes. Applications have a default grace period of 250 ms to finish using previously admitted transactions. A consuming commit already running inside Midge settles under the transfer deadline. Withdraw service readiness on drain, restore it on `Serving`, and route writes to the successor once promotion and service initialization succeed. Notifications use `try_send` and can be dropped if the channel fills. Read `Engine::writer_state()` to reconcile readiness. `Retired` is terminal for the instance. A handoff-enabled writer also enters this state if its heartbeat detects permanent lease loss.
 
 | Observation | Action |
 | --- | --- |
 | `Busy` during promotion | The transfer deferred. Check the incumbent state and prepare a fresh attempt. |
-| `LeaseHeld` | Check the deployment generation and which candidate already owns the attempt. |
+| `LeaseHeld` | Check the deployment generation, which candidate owns the attempt, and whether the replacement's cloud cache is empty. |
 | `NotSupported` from preparation on a live legacy writer | Stop the legacy writer cleanly, then cold-open the first handoff-capable deployment. |
 | `LeaseIndeterminate` | Keep the candidate out of traffic. Use fenced cold recovery when the durable lease permits it. Preserve the database, lease, and mailbox. |
 | `OutcomeUnknown` from a submitted commit | Reconcile its application-level outcome before retrying it. |
 | Recovery or corruption error during activation | Keep traffic withdrawn and retain storage for diagnosis. Strict activation checks the recorded boundary and column-family catalog. |
 
-A successful planned transfer carries acknowledged buffered, cloud-async and best-effort changes into the successor. When a cloud replacement reuses a private cache, it marks the cache’s previous WAL epoch before requesting the transfer. Both promotion and a cold restart after interrupted promotion recover from the incumbent’s published history. The old WAL files stay available for diagnosis. Once the successor starts writing, ordinary same-cache recovery can replay its own unpublished WAL. An unplanned process or storage failure before the final checkpoint retains the guarantees of the original write mode. A restarted predecessor cannot regain authority through its old attempt.
+A successful planned transfer carries acknowledged buffered, cloud-async and best-effort changes into the successor. The cloud incumbent drains its private WAL and checkpoints unlogged writes before transferring ownership. The replacement recovers the final shared selection into its empty cache. If promotion is interrupted, preserve both caches for diagnosis and use fenced recovery once the durable lease permits it. After the successor starts writing, ordinary same-cache recovery can replay its own unpublished WAL. An unplanned process or storage failure before the final checkpoint retains the guarantees of the original write mode. A restarted predecessor cannot regain authority through its old attempt.
 
 If the handoff worker stalls before submitting ownership, its drain deadline lets a healthy incumbent resume admission. Each candidate can close admission once, including when the provider cannot record a deferral. After ownership changes, the replacement checks the final metadata and WAL identities before recovery can repair files or publish changes.
 
 ### Coordination traffic
 
-Handoff is opt-in. Normal reads and commits perform no mailbox I/O. An opted-in incumbent backs off idle mailbox reads to one every ten seconds and issues no idle mailbox writes. Allow enough time for discovery when setting the preparation timeout. A prepared handle has no background poller. Explicit preparation and promotion briefly poll faster. In a successful uncontended transfer the participants make five conditional mailbox writes in total. Once a candidate confirms the final recovery point, it has authorized assignment. The lease records which writer actually owns the database. Lease assignment, fencing, checkpoint publication and recovery use their own storage requests. Cloud preparation checks SST names by bounded list pages. Activation checks the final SST sizes. Reuse of staged metadata requires a matching committed generation and provider object versions. Staged WAL also requires a matching catalog entry. A changing generation or a preparation memory limit can cause strict cold recovery.
+Handoff is opt-in. Normal reads and commits perform no mailbox I/O. An opted-in incumbent backs off idle mailbox reads to one every ten seconds and issues no idle mailbox writes. Allow enough time for discovery when setting the preparation timeout. A prepared handle has no background poller. Explicit preparation and promotion briefly poll faster. In a successful uncontended transfer the participants make five conditional mailbox writes in total. Once a candidate confirms the final recovery point, it has authorized assignment. The lease records which writer actually owns the database. Lease assignment, fencing, checkpoint publication and recovery use their own storage requests. Cloud preparation checks the selected generation. After assignment, strict recovery verifies the confirmed selection and binds its SSTs to their immutable provider versions.
 
 The lifecycle benchmark's `stress-soak` rows run the incumbent and successor as separate processes. The cloud rows use Sqrzl S3 on port 9000 with the `handoff-qualification` bucket. Select the `sqrzl-tests` feature to provision the bucket through the repository fixture. The timing starts at admission closure and ends at the successor's first acknowledged write. Use five measured samples with no warmup to collect 100 transfers per topology. The one-second threshold applies to the pooled p95 of the first-write pauses in the JSON report. Service routing delay is measured separately.

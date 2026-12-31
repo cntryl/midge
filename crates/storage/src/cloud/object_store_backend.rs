@@ -18,11 +18,10 @@ struct ObjectStoreBackend {
 }
 
 fn read_identity_matches(expected: &StorageObjectMetadata, actual: &StorageObjectMetadata) -> bool {
-    let identity =
-        crate::conditional_object_identity(&expected.etag, expected.generation.as_deref());
+    let identity = crate::conditional_object_identity(&expected.etag, expected.gcs_generation());
     identity.is_some()
-        && identity
-            == crate::conditional_object_identity(&actual.etag, actual.generation.as_deref())
+        && (expected.generation.is_none() || expected.generation == actual.generation)
+        && identity == crate::conditional_object_identity(&actual.etag, actual.gcs_generation())
 }
 
 impl CloudStorage {
@@ -108,7 +107,7 @@ impl ObjectStoreBackend {
                     StoragePrecondition::IfMatch(StorageObjectMetadata {
                         size: 0,
                         etag: String::new(),
-                        generation: Some(value.clone()),
+                        generation: Some(crate::ObjectGeneration::Gcs(value.clone())),
                     })
                 })
             } else {
@@ -708,7 +707,7 @@ mod tests {
             generation: None,
         };
         let by_generation = StorageObjectMetadata {
-            generation: Some("7".into()),
+            generation: Some(crate::ObjectGeneration::Gcs("7".into())),
             ..by_etag.clone()
         };
         let mut emitted = Vec::new();
@@ -724,7 +723,7 @@ mod tests {
             emitted.push((
                 super::super::object_match_precondition_headers(
                     &identity.etag,
-                    identity.generation.as_deref(),
+                    identity.gcs_generation(),
                 )
                 .unwrap(),
                 StoragePrecondition::IfMatch(identity.clone()),
@@ -732,7 +731,7 @@ mod tests {
         }
         let identity = |condition: &StoragePrecondition| match condition {
             StoragePrecondition::IfMatch(metadata) => {
-                crate::conditional_object_identity(&metadata.etag, metadata.generation.as_deref())
+                crate::conditional_object_identity(&metadata.etag, metadata.gcs_generation())
                     .map(|(name, value)| (name, value.to_string()))
             }
             _ => None,
