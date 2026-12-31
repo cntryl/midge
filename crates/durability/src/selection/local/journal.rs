@@ -605,7 +605,13 @@ impl Journal {
         flush: FrozenFlush<'_>,
         operation: Option<&Operation>,
     ) -> MidgeResult<()> {
-        super::history::check_flush(self.selector.fs.as_ref(), &candidate, &self.catalog, &flush)?;
+        super::history::check_flush(
+            self.selector.fs.as_ref(),
+            &candidate,
+            &self.catalog,
+            &flush,
+            &mut super::history::VerifiedSegments::new(&self.edit_memory),
+        )?;
         let through = flush.through();
         self.prepare_checked_flush(candidate, through, flush.into_verified()?, &[], operation)
     }
