@@ -231,6 +231,58 @@ fn should_find_visible_versions_across_partition_boundaries_under_pressure() {
 }
 
 #[test]
+fn should_match_point_lookups_when_identical_versions_continue_across_index_partitions() {
+    // Arrange: enough equal-sequence rows to cross point pages and leaf
+    // directories. An older snapshot seeks past all of those rows directly.
+    let versions = (0..4096).map(|_| point(b"hot", 7, 7));
+    let object = table(
+        versions.chain([point(b"hot", 5, 5), point(b"next", 6, 6)]),
+        &[RangeTombstone::new(b"aa".to_vec(), b"c".to_vec(), 4)],
+    );
+    let pool = ResourceBudget::new(4 * 1024 * 1024);
+    let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into())
+        .unwrap()
+        .without_cache();
+    assert!(reader.point_index_depth().unwrap() > 0);
+    let keys = [b"hot".as_slice(), b"next", b"b"];
+
+    for snapshot in [7, 6, 4] {
+        // Act
+        let before = reader.read_counts().1;
+        let mut actual = Vec::new();
+        assert!(reader
+            .try_batch_raw_states(&keys, snapshot, |_, state, cover, blocks| {
+                actual.push((state, cover, blocks));
+                Ok(())
+            })
+            .unwrap());
+        let decodes = reader.read_counts().1 - before;
+
+        // Assert
+        let expected = keys.map(|key| reader.raw_state_at_with_stats(key, snapshot).unwrap());
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual[2].1,
+            Some(4),
+            "a Bloom miss still sees range deletions"
+        );
+        if snapshot == 7 {
+            assert!(
+                decodes > 1000,
+                "the equal-sequence run reaches later directories"
+            );
+        } else {
+            assert!(
+                decodes < 4,
+                "older snapshots seek directly to their visible versions"
+            );
+        }
+    }
+    drop(reader);
+    assert_eq!(pool.used(), 0);
+}
+
+#[test]
 fn should_preserve_exclusive_endpoints_when_a_table_contains_only_range_deletes() {
     // Arrange
     let object = table(

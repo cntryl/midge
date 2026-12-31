@@ -16,6 +16,25 @@ use crate::{
     ScanIterator, Transaction, TransactionMode, WriteOptions, WriterState,
 };
 
+pub(crate) fn batch_result_buffer(len: usize) -> MidgeResult<Vec<Option<Bytes>>> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(len)
+        .map_err(|_| MidgeError::ResourceLimit("batch get result allocation".into()))?;
+    Ok(result)
+}
+
+fn collect_point_reads(
+    keys: &[&[u8]],
+    mut get: impl FnMut(&[u8]) -> MidgeResult<Option<Bytes>>,
+) -> MidgeResult<Vec<Option<Bytes>>> {
+    let mut result = batch_result_buffer(keys.len())?;
+    for key in keys {
+        result.push(get(key)?);
+    }
+    Ok(result)
+}
+
 /// The operational interface of an open Midge engine.
 ///
 /// [`Engine`] is the production implementation. Consumers can implement
@@ -137,6 +156,14 @@ pub trait TransactionApi: Sized {
     /// # Errors
     /// Returns an error when the read fails.
     fn get(&self, key: &[u8]) -> MidgeResult<Option<Bytes>>;
+
+    /// Read keys in input order, preserving duplicates and returning `None` for misses.
+    ///
+    /// # Errors
+    /// Returns an error if any read fails or the result cannot be allocated.
+    fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
+        collect_point_reads(keys, |key| self.get(key))
+    }
 
     /// Scan this transaction's snapshot, including its writes.
     ///
@@ -287,6 +314,9 @@ impl TransactionApi for Transaction {
     }
     fn get(&self, key: &[u8]) -> MidgeResult<Option<Bytes>> {
         Self::get(self, key)
+    }
+    fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
+        Self::batch_get(self, keys)
     }
     fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {
         Self::scan(self, query)

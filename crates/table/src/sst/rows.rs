@@ -1,6 +1,7 @@
 //! The data page row grammar: one decoder shared by point lookups, scans,
 //! compaction cursors and verification.
 
+use crate::sst::data_block::DataBlockLayout;
 use crate::sst::encoding;
 use crate::sst::read_memory::ReadMemory;
 use bytes::Bytes;
@@ -475,9 +476,20 @@ pub(crate) fn merge_point_run(
     best_state: &mut KeyState,
     budget: Option<&ReadMemory>,
 ) -> MidgeResult<(u64, bool)> {
-    let layout = crate::sst::data_block::DataBlockLayout::read(block_data)?;
+    let layout = DataBlockLayout::read(block_data)?;
+    merge_point_run_in_layout(block_data, &layout, key, snapshot_seq, best_state, budget)
+}
+
+pub(crate) fn merge_point_run_in_layout(
+    block_data: &Bytes,
+    layout: &DataBlockLayout<'_>,
+    key: &[u8],
+    snapshot_seq: u64,
+    best_state: &mut KeyState,
+    budget: Option<&ReadMemory>,
+) -> MidgeResult<(u64, bool)> {
     let (restart, probes) = layout.seek_interval(key)?;
-    let mut decoder = BlockEntryDecoder::at_layout_restart(&layout, restart)?;
+    let mut decoder = BlockEntryDecoder::at_layout_restart(layout, restart)?;
     let mut interval = restart;
     let mut interval_end = layout.interval_end(interval)?;
     let mut entries_decoded = probes as u64;

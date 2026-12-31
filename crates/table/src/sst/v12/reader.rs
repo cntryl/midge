@@ -10,11 +10,12 @@ use crate::sst::rows::merge_point_run;
 use crate::sst::types::{decode_range_tombstones, range_tombstone_memory_bound};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::io::{FsError, ReadFile};
-use cntryl_midge_core::types::KeyState;
+use cntryl_midge_core::types::{KeyState, RangeTombstone};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod batch;
 mod cursor;
 mod directories;
 mod inspect;
@@ -25,6 +26,23 @@ pub use cursor::{RawCursor, SnapshotCursor};
 use directories::{root_slot, CachedPointRoute, DirectoryCache};
 pub use inspect::{Boundary, IndexEntry, Properties};
 use read_ahead::ReadAhead;
+
+fn merge_cover(
+    ranges: &[RangeTombstone],
+    key: &[u8],
+    snapshot: u64,
+    point_sequence: u64,
+    cover: &mut Option<u64>,
+) {
+    for range in ranges {
+        if range.visible_at(snapshot)
+            && range.covers(key)
+            && range.seq >= cover.unwrap_or(point_sequence)
+        {
+            *cover = Some(range.seq);
+        }
+    }
+}
 
 /// One immutable handle backs the tail and all later reads. A remote caller
 /// must open this handle against the exact version selected by the manifest.
@@ -366,6 +384,17 @@ impl<'a> Reader<'a> {
         insert: bool,
         read_ahead: Option<&mut ReadAhead>,
     ) -> MidgeResult<ChildPage> {
+        if let Some(data) = self.cached_child_bytes(child, kind) {
+            return Ok(ChildPage::Cached(data));
+        }
+        let page = self.read_child_with_read_ahead(child, kind, read_ahead)?;
+        if insert {
+            self.retain_child(child, kind, &page);
+        }
+        Ok(ChildPage::Decoded(page))
+    }
+
+    fn cached_child_bytes(&self, child: Child, kind: Kind) -> Option<Bytes> {
         if let Some(observer) = self.observer.get() {
             observer.sst_metrics().record_candidate_blocks_checked(1);
         }
@@ -381,16 +410,17 @@ impl<'a> Reader<'a> {
                 observer.sst_metrics().record_block_cache_miss();
             }
         }
-        if let Some(hit) = hit {
-            return Ok(ChildPage::Cached(hit.data));
-        }
-        let page = self.read_child_with_read_ahead(child, kind, read_ahead)?;
-        if insert && page.cacheable {
+        hit.map(|hit| hit.data)
+    }
+
+    fn retain_child(&self, child: Child, kind: Kind, page: &Page) {
+        if page.cacheable {
             if let Some(cache) = &self.cache {
-                cache.pages.put_for_reader(key, &page.data, &self.memory);
+                cache
+                    .pages
+                    .put_for_reader(Self::child_key(child, kind), &page.data, &self.memory);
             }
         }
-        Ok(ChildPage::Decoded(page))
     }
 
     fn child_key(child: Child, kind: Kind) -> CacheKey {
@@ -434,6 +464,11 @@ impl<'a> Reader<'a> {
     ) -> MidgeResult<Arc<Page>> {
         let page =
             self.frame_with_read_ahead(child.handle, kind, Some(child.ordinal), read_ahead)?;
+        self.record_child_decode(kind, &page);
+        Ok(page)
+    }
+
+    fn record_child_decode(&self, kind: Kind, page: &Page) {
         if matches!(kind, Kind::Points | Kind::Ranges) {
             if let Some(observer) = self.observer.get() {
                 observer.sst_metrics().record_data_block_read();
@@ -443,7 +478,6 @@ impl<'a> Reader<'a> {
                 .decoded_bytes
                 .fetch_add(page.data.len() as u64, Ordering::Relaxed);
         }
-        Ok(page)
     }
 
     /// Keep the charged tail but bypass all page admission.
@@ -632,7 +666,7 @@ impl<'a> Reader<'a> {
             return Ok(false);
         };
         loop {
-            let record = probe.record;
+            let record = &probe.record;
             if dir.depth != 0 {
                 let child = self.directory_child(record.child, Kind::PointIndex)?;
                 if child.depth + 1 != dir.depth {
@@ -651,7 +685,10 @@ impl<'a> Reader<'a> {
                     return Ok(true);
                 }
             }
-            if probe.upper != key || sequence(best) > record.sequence {
+            if probe
+                .continuation(key)
+                .is_none_or(|seq| sequence(best) > seq)
+            {
                 return Ok(true);
             }
             let next = probe.index + 1;
@@ -677,10 +714,7 @@ impl<'a> Reader<'a> {
             if record.start > key {
                 break;
             }
-            if record.end <= key
-                || record.min > snapshot
-                || record.max < cover.unwrap_or(point_sequence)
-            {
+            if !record.can_cover(key, snapshot, cover.unwrap_or(point_sequence)) {
                 continue;
             }
             if dir.depth == 0 {
@@ -688,14 +722,13 @@ impl<'a> Reader<'a> {
                 let page = self.child(record.child, Kind::Ranges)?;
                 let _ranges =
                     self.reserve_walk(range_tombstone_memory_bound(page.data()), "V12 range page")?;
-                for range in decode_range_tombstones(page.data())? {
-                    if range.visible_at(snapshot)
-                        && range.covers(key)
-                        && range.seq >= cover.unwrap_or(point_sequence)
-                    {
-                        *cover = Some(range.seq);
-                    }
-                }
+                merge_cover(
+                    &decode_range_tombstones(page.data())?,
+                    key,
+                    snapshot,
+                    point_sequence,
+                    cover,
+                );
             } else {
                 let child = self.directory_child(record.child, Kind::RangeIndex)?;
                 if child.depth + 1 != dir.depth {

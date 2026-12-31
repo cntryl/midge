@@ -276,6 +276,49 @@ fn install(
 }
 
 #[test]
+fn should_match_transaction_point_reads_when_a_version_run_spans_selected_partitions(
+) -> MidgeResult<()> {
+    // Arrange: build a selected 4 KiB SST whose version run fills many leaf
+    // directories, then open it through the transaction facade.
+    let directory = tempfile::tempdir()?;
+    let fs: Arc<dyn Fs> = Arc::new(RealFs::new(directory.path()).map_err(FsError::into_midge)?);
+    let memory = ResourceBudget::new(16 * 1024 * 1024);
+    let options = crate::OpenOptions::local(directory.path()).build()?;
+    let mut writer = local::open_leased(
+        fs,
+        &memory,
+        local::LeaseOptions {
+            ttl: options.lease_ttl(),
+            clock_skew_tolerance: options.lease_clock_skew_tolerance(),
+            clock: options.lease_clock(),
+            storage_io_timeout: options.storage_io_timeout(),
+        },
+        None,
+    )?;
+    let points = SkipListMemtable::new();
+    for seq in 1..=4096_u64 {
+        points.put_with_seq(b"hot".to_vec(), vec![seq.to_le_bytes()[0]; 1024], seq, None)?;
+    }
+    points.put_with_seq(b"next".to_vec(), b"neighbor".to_vec(), 4097, None)?;
+    install(&mut writer.journal, &points, 4097, &memory, 10)?;
+    drop(writer);
+    let engine = crate::Engine::open(options)?;
+    let tx = engine.begin_tx(0, crate::TransactionMode::ReadOnly)?;
+    let keys: [&[u8]; 4] = [b"next", b"hot", b"nex", b"hot"];
+
+    // Act
+    let actual = tx.batch_get(&keys)?;
+
+    // Assert
+    let scalar: MidgeResult<Vec<_>> = keys.iter().map(|key| tx.get(key)).collect();
+    assert_eq!(actual, scalar?);
+    assert_eq!(actual[0].as_deref(), Some(b"neighbor".as_slice()));
+    assert_eq!(actual[1].as_deref(), Some([0; 1024].as_slice()));
+    assert_eq!(actual[2], None);
+    Ok(())
+}
+
+#[test]
 fn should_merge_selected_tables_with_replayed_rows_when_recovering_a_family() -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;

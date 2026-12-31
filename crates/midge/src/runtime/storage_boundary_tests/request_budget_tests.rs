@@ -163,6 +163,7 @@ struct RangeTrace {
     transfers: Vec<RangeTransfer>,
     reject_next: bool,
     replace_after: Option<(String, u64)>,
+    before_reply: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct RangeTransfer {
@@ -254,6 +255,7 @@ fn respond(state: &mut State, request: Request) -> Response {
     let (start, end): (u64, u64) = (start.parse().unwrap(), end.parse().unwrap());
     let path = request.path.clone();
     let reject = std::mem::take(&mut trace.reject_next);
+    let before_reply = trace.before_reply.take();
     let response = if reject {
         state.dialect.precondition_failed()
     } else {
@@ -281,6 +283,9 @@ fn respond(state: &mut State, request: Request) -> Response {
         },
         failed,
     });
+    if let Some(before_reply) = before_reply {
+        before_reply();
+    }
     response
 }
 

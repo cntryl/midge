@@ -11,11 +11,12 @@ use super::{Query, ScanIterator};
 use crate::engine::api::write_options::effective_wal_durability_policy;
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
-use crate::runtime::read_snapshot::SnapshotScan;
+use crate::runtime::read_snapshot::{SnapshotScan, BATCH_GET_CHUNK};
 use crate::runtime::transaction_spill::{
     IntentEntry, IntentKeyScan, IntentLookup, TransactionMemoryPool, TransactionWriteSet,
 };
 use crate::runtime::{KeyAssertion, RuntimeHandle};
+use bytes::Bytes;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
 use cntryl_midge_table::memtable::SingleSourceRows;
@@ -1026,10 +1027,100 @@ impl Transaction {
         }
 
         // Execute directly against snapshot (bypasses event loop)
-        let snapshot = self.read_snapshot.as_ref().ok_or_else(|| {
+        self.point_read_snapshot()?
+            .get_bytes(key, self.start_sequence)
+    }
+
+    fn point_read_snapshot(&self) -> MidgeResult<&crate::runtime::ReadSnapshot> {
+        self.read_snapshot.as_deref().ok_or_else(|| {
             MidgeError::Internal("read snapshot not available - this is a bug".to_string())
-        })?;
-        snapshot.get_bytes(key, self.start_sequence)
+        })
+    }
+
+    /// Read multiple keys at this transaction's snapshot, including its own writes.
+    /// Results follow input order and retain duplicates. Missing keys return `None`.
+    ///
+    /// # Errors
+    /// Returns one error for the whole batch if a read fails, allocation fails,
+    /// or this transaction loses cloud read authority.
+    pub fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
+        if let [key] = keys {
+            return match crate::interfaces::batch_result_buffer(1) {
+                Ok(mut values) => {
+                    values.push(self.get(key)?);
+                    Ok(values)
+                }
+                Err(error) => self.runtime_handle.read_with_authority(|| Err(error)),
+            };
+        }
+        self.runtime_handle.read_with_authority(|| {
+            let mut result = crate::interfaces::batch_result_buffer(keys.len())?;
+            result.resize_with(keys.len(), || None);
+            for (chunk, output) in keys
+                .chunks(BATCH_GET_CHUNK)
+                .zip(result.chunks_mut(BATCH_GET_CHUNK))
+            {
+                self.batch_get_chunk(chunk, output)?;
+            }
+            Ok(result)
+        })
+    }
+
+    fn batch_get_chunk(&self, keys: &[&[u8]], output: &mut [Option<Bytes>]) -> MidgeResult<()> {
+        let has_intents = !self.write_set.is_empty();
+        if !has_intents && keys.is_sorted_by(|left, right| left < right) {
+            return self
+                .point_read_snapshot()?
+                .batch_get_bytes(keys, self.start_sequence, output);
+        }
+        let mut slots = [0; BATCH_GET_CHUNK];
+        let slots = &mut slots[..keys.len()];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            *slot = index;
+        }
+        slots.sort_unstable_by_key(|index| keys[*index]);
+        let mut unresolved = [b"".as_slice(); BATCH_GET_CHUNK];
+        let mut unresolved_slots = [0; BATCH_GET_CHUNK];
+        let mut count = 0;
+        let groups = || slots.chunk_by(|left, right| keys[*left] == keys[*right]);
+        for group in groups() {
+            let key = keys[group[0]];
+            let intent = if has_intents {
+                self.write_set.latest_for_key(key)?
+            } else {
+                None
+            };
+            match intent {
+                Some(IntentLookup::Present(value)) => output[group[0]] = Some(value),
+                Some(IntentLookup::Deleted) => (),
+                None => {
+                    unresolved[count] = key;
+                    unresolved_slots[count] = group[0];
+                    count += 1;
+                }
+            }
+        }
+        if count != 0 {
+            let mut values: [Option<Bytes>; BATCH_GET_CHUNK] = std::array::from_fn(|_| None);
+            self.point_read_snapshot()?.batch_get_bytes(
+                &unresolved[..count],
+                self.start_sequence,
+                &mut values[..count],
+            )?;
+            for (slot, value) in unresolved_slots[..count].iter().zip(values) {
+                output[*slot] = value;
+            }
+        }
+        for group in groups() {
+            if group.len() > 1 {
+                let value = output[group[0]].take();
+                for &slot in &group[1..] {
+                    output[slot].clone_from(&value);
+                }
+                output[group[0]] = value;
+            }
+        }
+        Ok(())
     }
 
     /// Range scan within this transaction

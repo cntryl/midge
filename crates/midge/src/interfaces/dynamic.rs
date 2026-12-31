@@ -84,6 +84,14 @@ pub trait DynTransaction: Send {
     /// Returns an error when the read fails.
     fn get(&self, key: &[u8]) -> MidgeResult<Option<Bytes>>;
 
+    /// Read keys in input order, preserving duplicates and returning `None` for misses.
+    ///
+    /// # Errors
+    /// Returns an error if any read fails or the result cannot be allocated.
+    fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
+        super::collect_point_reads(keys, |key| self.get(key))
+    }
+
     /// Scan the transaction's snapshot, including its writes.
     ///
     /// # Errors
@@ -122,6 +130,10 @@ impl<T: TransactionApi + Send> DynTransaction for ErasedTransaction<T> {
 
     fn get(&self, key: &[u8]) -> MidgeResult<Option<Bytes>> {
         TransactionApi::get(&self.0, key)
+    }
+
+    fn batch_get(&self, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
+        TransactionApi::batch_get(&self.0, keys)
     }
 
     fn scan(&self, query: &Query) -> MidgeResult<ScanIterator<'_>> {

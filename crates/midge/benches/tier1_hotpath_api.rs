@@ -2,6 +2,8 @@
 //!
 //! Covers memory-only public API write and read hot paths.
 
+#[path = "./bench_support/batch_get.rs"]
+mod batch_get;
 #[path = "./stress_config.rs"]
 mod stress_config;
 
@@ -379,6 +381,34 @@ fn count_prefix_scan_memtable(ctx: &mut StressContext) {
         let count = reader.count_scan(black_box(&query)).unwrap();
         assert_eq!(black_box(count), expected);
     });
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "batch_get_memory_clustered")
+)]
+fn batch_get_memory_clustered(ctx: &mut StressContext) {
+    batch_get::run(
+        ctx,
+        "memory_warm",
+        cntryl_midge::OpenOptions::in_memory(),
+        false,
+    );
+}
+
+#[stress(
+    tier = 1,
+    role = "diagnostic",
+    metadata(component = "api", scenario = "batch_get_memory_scattered")
+)]
+fn batch_get_memory_scattered(ctx: &mut StressContext) {
+    batch_get::run(
+        ctx,
+        "memory_warm",
+        cntryl_midge::OpenOptions::in_memory(),
+        true,
+    );
 }
 
 stress_main!();

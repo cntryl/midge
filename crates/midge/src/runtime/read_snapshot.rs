@@ -62,6 +62,7 @@ impl std::ops::Deref for ReadSnapshot {
     }
 }
 
+mod batch;
 mod merge;
 pub(crate) mod point_read;
 mod scan;
@@ -72,6 +73,7 @@ mod snapshot;
 #[cfg(test)]
 pub(crate) mod table_fixture;
 
+pub(crate) use batch::BATCH_GET_CHUNK;
 pub(crate) use scan::SnapshotScan;
 pub(crate) use selected::{PreparedCloudView, SelectedTables};
 

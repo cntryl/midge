@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use std::ops::Range;
 use std::sync::Arc;
 
-const MAX_WINDOW: usize = 512 * 1024;
+pub(super) const MAX_WINDOW: usize = 512 * 1024;
 
 pub(super) struct ReadAhead {
     previous: Option<Range<u64>>,

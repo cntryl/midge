@@ -154,6 +154,15 @@ impl CacheShard {
         self.get_with_repeat_sampler(key, sample_lru_recency)
     }
 
+    /// Check whether a prospective read already has a decoded page, without
+    /// recording an access until the caller actually consumes it.
+    pub(crate) fn contains(&self, key: &CacheKey) -> bool {
+        self.membership_lock
+            .read()
+            .as_ref()
+            .is_some_and(|backing| backing.entries.contains_key(key))
+    }
+
     #[cfg(test)]
     fn get_with_sample_decision(&self, key: &CacheKey, repeat_sample: bool) -> Option<CacheValue> {
         self.get_with_repeat_sampler(key, || repeat_sample)

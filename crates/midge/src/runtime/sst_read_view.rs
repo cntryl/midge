@@ -210,67 +210,65 @@ impl SstReadView {
 
     pub(crate) fn point_candidates(&self, key: &[u8]) -> Vec<Arc<FileMeta>> {
         let mut candidates = Vec::with_capacity(self.l0.len() + self.levels.len() * 2);
-        candidates.extend(
-            self.l0
-                .iter()
-                .filter(|file| {
-                    if !file.key_bounds_complete {
-                        return true;
-                    }
-                    let Some((smallest, largest)) = file
-                        .smallest_key
-                        .as_deref()
-                        .zip(file.largest_key.as_deref())
-                    else {
-                        return true;
-                    };
-                    #[cfg(test)]
-                    self.record_metadata_comparison();
-                    if smallest > largest {
-                        return true;
-                    }
-                    #[cfg(test)]
-                    self.record_metadata_comparison();
-                    if key < smallest {
-                        return false;
-                    }
-                    #[cfg(test)]
-                    self.record_metadata_comparison();
-                    key <= largest
-                })
-                .cloned(),
-        );
+        candidates.extend(self.point_candidate_refs(key).cloned());
+        #[cfg(test)]
+        self.candidate_readers_opened
+            .fetch_add(candidates.len(), Ordering::Relaxed);
+        candidates
+    }
 
-        for level in self.levels.values() {
+    pub(super) fn point_candidate_refs<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> impl Iterator<Item = &'a Arc<FileMeta>> + 'a {
+        let l0 = self.l0.iter().filter(move |file| {
+            if !file.key_bounds_complete {
+                return true;
+            }
+            let Some((smallest, largest)) = file
+                .smallest_key
+                .as_deref()
+                .zip(file.largest_key.as_deref())
+            else {
+                return true;
+            };
+            #[cfg(test)]
+            self.record_metadata_comparison();
+            if smallest > largest {
+                return true;
+            }
+            #[cfg(test)]
+            self.record_metadata_comparison();
+            if key < smallest {
+                return false;
+            }
+            #[cfg(test)]
+            self.record_metadata_comparison();
+            key <= largest
+        });
+        l0.chain(self.levels.values().flat_map(move |level| {
             let first = level.ordered.partition_point(|file| {
                 #[cfg(test)]
                 self.record_metadata_comparison();
                 file.largest_key.as_deref().expect("indexed largest bound") < key
             });
-            candidates.extend(
-                level.ordered[first..]
-                    .iter()
-                    .take_while(|file| {
-                        #[cfg(test)]
-                        self.record_metadata_comparison();
-                        file.smallest_key
-                            .as_deref()
-                            .expect("indexed smallest bound")
-                            <= key
-                    })
-                    .filter(|file| {
-                        #[cfg(test)]
-                        self.record_metadata_comparison();
-                        file.largest_key.as_deref().expect("indexed largest bound") >= key
-                    })
-                    .cloned(),
-            );
-            candidates.extend(level.fallback.iter().cloned());
-        }
-        #[cfg(test)]
-        self.candidate_readers_opened
-            .fetch_add(candidates.len(), Ordering::Relaxed);
-        candidates
+            level.ordered[first..]
+                .iter()
+                .take_while(move |file| {
+                    #[cfg(test)]
+                    self.record_metadata_comparison();
+                    file.smallest_key
+                        .as_deref()
+                        .expect("indexed smallest bound")
+                        <= key
+                })
+                .filter(move |file| {
+                    #[cfg(test)]
+                    self.record_metadata_comparison();
+                    file.largest_key.as_deref().expect("indexed largest bound") >= key
+                })
+                .chain(&level.fallback)
+        }))
     }
 
     pub(crate) fn range_candidates(
