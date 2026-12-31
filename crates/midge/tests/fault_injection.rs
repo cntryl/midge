@@ -53,6 +53,9 @@ mod manifest_torn_page;
 #[path = "fault_injection/lease_loss_release.rs"]
 mod lease_loss_release;
 
+#[path = "fault_injection/overlapped_sync.rs"]
+mod overlapped_sync;
+
 mod failure_injection {
     use bytes::Bytes;
     use cntryl_midge::{

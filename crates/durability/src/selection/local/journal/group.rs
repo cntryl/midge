@@ -1,6 +1,8 @@
 //! Engine transaction groups are validated before their first physical write.
 //! A receipt names the precise prefix that the worker may select after sync.
-use super::{invalid, successor, Identity, Journal, MidgeResult, Transaction};
+use super::{
+    invalid, successor, Identity, Journal, MidgeResult, OverlappedSync, Root, Transaction,
+};
 use crate::selection::{wal, Prefix};
 use crate::wal::{
     append_completion::{WalAppendCompletion, WalAppendPrefix},
@@ -131,8 +133,36 @@ impl Journal {
         ticket: WalSyncPrefix,
         publication: Identity,
     ) -> MidgeResult<WalSyncCompletion> {
-        self.ready()?;
         let started = Instant::now();
+        let candidate = self.sync_candidate(group, ticket, publication)?;
+        self.sync_selection(candidate, ticket.last_sequence)?;
+        let completed_at = Instant::now();
+        Ok(WalSyncCompletion {
+            prefix: ticket,
+            elapsed: completed_at.saturating_duration_since(started),
+            completed_at,
+        })
+    }
+
+    /// `sync_sequenced` with the barrier and selection left to the caller.
+    pub(super) fn begin_sync(
+        &mut self,
+        group: &AppendedGroup,
+        ticket: WalSyncPrefix,
+        publication: Identity,
+    ) -> MidgeResult<OverlappedSync> {
+        let candidate = self.sync_candidate(group, ticket, publication)?;
+        self.begin_overlap(candidate, ticket.last_sequence)
+    }
+
+    /// The ROOT that selects exactly the prefix `ticket` names.
+    fn sync_candidate(
+        &self,
+        group: &AppendedGroup,
+        ticket: WalSyncPrefix,
+        publication: Identity,
+    ) -> MidgeResult<Root> {
+        self.ready()?;
         let current = &self.selector.selected;
         let append = group.completion.prefix;
         let active = current
@@ -156,12 +186,6 @@ impl Journal {
         }
         let mut candidate = successor(current, publication)?;
         candidate.active = Some(group.prefix);
-        self.sync_selection(candidate, ticket.last_sequence)?;
-        let completed_at = Instant::now();
-        Ok(WalSyncCompletion {
-            prefix: ticket,
-            elapsed: completed_at.saturating_duration_since(started),
-            completed_at,
-        })
+        Ok(candidate)
     }
 }

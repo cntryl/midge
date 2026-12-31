@@ -326,6 +326,7 @@ impl EventLoop {
         let Some(initial) = self.prepare_detached_validation(initial) else {
             return 1;
         };
+        self.settle_buffered_sync_before_append(initial.durability_policy);
 
         let Some(coalescing_key) = self.transaction_coalescing_key(&initial) else {
             self.apply_single_transaction_request(initial);
@@ -407,7 +408,7 @@ impl EventLoop {
     ) {
         let collect_until = explicit_collect_window.map(|window| Instant::now() + window);
 
-        while batch.handled < max {
+        while batch.handled < max && self.has_buffered_sync_room(batch.wal_bytes) {
             // A prior progress pass may have filled the single FIFO lookahead
             // slot before dispatching the current transaction. Do not consume
             // another message until the run loop restores that request.
@@ -587,6 +588,7 @@ impl EventLoop {
             fallback_request,
             deferred_error,
             mut callers,
+            wal_bytes: _,
         } = batch;
         // The raw prepared bytes have either moved into apply or were dropped
         // with the batch. Release their admission charge before a fallback
@@ -806,6 +808,8 @@ impl EventLoop {
     }
 
     fn apply_single_transaction_request(&mut self, request: ApplyTransactionRequest) {
+        // A fallback after a buffered group may be strict.
+        self.settle_buffered_sync_before_append(request.durability_policy);
         let Some(request) = self.defer_transaction_behind_wal(request) else {
             return;
         };
@@ -1039,6 +1043,8 @@ pub(super) struct CoalescedTransactionBatch {
     touched_cfs: HashMap<u64, Vec<cntryl_midge_core::types::ColumnFamilyId>>,
     request_ids: Vec<u64>,
     handled: usize,
+    /// Payload bytes staged for one WAL append.
+    wal_bytes: usize,
     fallback_request: Option<ApplyTransactionRequest>,
     deferred_error: Option<(u64, MidgeError)>,
     /// Upload origins by request, noted only if the request succeeds. A
@@ -1062,6 +1068,7 @@ impl CoalescedTransactionBatch {
             touched_cfs: HashMap::new(),
             request_ids: Vec::new(),
             handled: 0,
+            wal_bytes: 0,
             fallback_request: None,
             deferred_error: None,
             callers: Vec::new(),
@@ -1091,6 +1098,9 @@ impl CoalescedTransactionBatch {
         charge: Option<Box<TransactionMemoryCharge>>,
         caller: cntryl_midge_core::telemetry::CallerSpan,
     ) {
+        self.wal_bytes = self
+            .wal_bytes
+            .saturating_add(prepared_transaction.wal_bytes());
         if caller.is_upload_origin() {
             self.callers.push((request_id, caller));
         }
