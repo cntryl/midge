@@ -8487,17 +8487,11 @@ mod cloud_crash_recovery {
             );
         }
 
-        let pre_publish_metrics = engine
-            .metrics()
-            .get_runtime_metrics()
-            .expect("runtime metrics before publish");
-        assert!(
-            pre_publish_metrics.flush_enqueued_total > 0,
-            "buffered cloud writes should trigger at least one eventual flush"
-        );
-
+        // The commits return before their segments seal. The writes alone must
+        // still trigger an eventual flush, and it must publish.
         let _published = wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
-            metrics.sst_count >= 1
+            metrics.flush_enqueued_total > 0
+                && metrics.sst_count >= 1
                 && metrics.manifest_flush_frontiers[&0].expect("default family remains live") > 0
         });
         // Add one acknowledged write after publication, below the four-segment
