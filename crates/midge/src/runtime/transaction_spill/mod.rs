@@ -11,7 +11,7 @@ use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use cntryl_midge_durability::wal::encoding::TxnBatchSize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod format;
 mod range;
@@ -450,7 +450,9 @@ pub(crate) struct TransactionWriteSet {
     spill_root: Option<SpillRoot>,
     txn_id: u64,
     resident: Vec<OrdinalOp>,
-    resident_index: ResidentIndex,
+    /// Built from `resident` by the first read, so a transaction that only
+    /// writes never pays for it.
+    resident_index: OnceLock<ResidentIndex>,
     resident_charge: Option<ResourceReservation>,
     /// Size of the WAL record that would hold the resident operations.
     resident_batch: TxnBatchSize,
@@ -483,7 +485,7 @@ impl TransactionWriteSet {
             spill_root: (!memory_mode).then(|| SpillRoot(Arc::clone(root))),
             txn_id,
             resident: Vec::new(),
-            resident_index: ResidentIndex::default(),
+            resident_index: OnceLock::new(),
             resident_charge: None,
             resident_batch: TxnBatchSize::default(),
             resident_from_spill_allowance: false,
@@ -655,7 +657,9 @@ impl TransactionWriteSet {
     }
 
     fn admit_resident(&mut self, ordinal_op: OrdinalOp, bytes: usize) {
-        self.resident_index.record(&ordinal_op);
+        if let Some(index) = self.resident_index.get_mut() {
+            index.record(&ordinal_op);
+        }
         self.resident_batch = batch_with(self.resident_batch, &ordinal_op.op);
         self.resident.push(ordinal_op);
         self.record_staged_operation(bytes);
@@ -689,11 +693,25 @@ impl TransactionWriteSet {
         Ok(())
     }
 
+    fn resident_index(&self) -> &ResidentIndex {
+        self.resident_index.get_or_init(|| {
+            // A failed spill leaves `resident` sorted by key, and the index
+            // must see operations in the order they were staged.
+            let mut staged = self.resident.iter().collect::<Vec<_>>();
+            staged.sort_unstable_by_key(|entry| entry.ordinal);
+            let mut index = ResidentIndex::default();
+            for ordinal_op in staged {
+                index.record(ordinal_op);
+            }
+            index
+        })
+    }
+
     /// Newest intent for `key`: a resident index probe plus one probe per spill
     /// run whose key bounds or range index can hold it.
     pub(crate) fn latest_for_key(&self, key: &[u8]) -> MidgeResult<Option<IntentLookup>> {
         self.record_work(1);
-        let mut latest = self.resident_index.latest(key);
+        let mut latest = self.resident_index().latest(key);
         for run in &self.runs {
             if run.may_hold(key) {
                 self.record_work(1);
@@ -728,7 +746,7 @@ impl TransactionWriteSet {
         assertions: Option<ResourceReservation>,
     ) -> (Vec<TransactionOp>, TransactionMemoryCharge) {
         debug_assert!(self.runs.is_empty());
-        self.resident_index.clear();
+        self.resident_index.take();
         self.resident.sort_unstable_by_key(|entry| entry.ordinal);
         let ops = std::mem::take(&mut self.resident)
             .into_iter()
@@ -750,7 +768,7 @@ impl TransactionWriteSet {
     }
 
     pub(crate) fn take_source(&mut self) -> TransactionOpSource {
-        self.resident_index.clear();
+        self.resident_index.take();
         let source = TransactionOpSource {
             runs: std::mem::take(&mut self.runs),
             resident: std::mem::take(&mut self.resident),
@@ -775,7 +793,7 @@ impl TransactionWriteSet {
 
     fn release_resident(&mut self) {
         self.resident = Vec::new();
-        self.resident_index = ResidentIndex::default();
+        self.resident_index.take();
         self.resident_charge = None;
         self.resident_batch = TxnBatchSize::default();
         self.resident_from_spill_allowance = false;
