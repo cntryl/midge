@@ -4,30 +4,16 @@
 //! earlier in-flight groups. It retains Bytes handles, never copies key/value
 //! payloads, and records only successfully prepared units in sequence order.
 
+use super::covering_writes::{CoveringWrites, Latest};
 use super::{PreparedTransactionAppend, TransactionApplyOp};
 use bytes::Bytes;
 
 #[derive(Default)]
 pub(crate) struct StagedWriteOverlay {
-    mutations: Vec<StagedMutation>,
+    /// A point's value is its expiry, or `None` for a delete.
+    writes: CoveringWrites<Bytes, Option<Option<u64>>>,
     /// How many of the group's prepared units are in `mutations`.
     recorded: usize,
-}
-
-enum StagedMutation {
-    Point {
-        cf_id: u32,
-        key: Bytes,
-        sequence: u64,
-        exists: bool,
-        expiration: Option<u64>,
-    },
-    Range {
-        cf_id: u32,
-        start: Bytes,
-        end: Bytes,
-        sequence: u64,
-    },
 }
 
 impl StagedWriteOverlay {
@@ -42,66 +28,36 @@ impl StagedWriteOverlay {
     }
 
     fn record_ops(&mut self, apply_ops: &[TransactionApplyOp]) {
-        self.mutations.extend(apply_ops.iter().map(|op| match op {
-            TransactionApplyOp::Put {
-                cf_id,
-                key,
-                sequence,
-                expiration,
-                ..
-            } => StagedMutation::Point {
-                cf_id: *cf_id,
-                key: key.clone(),
-                sequence: *sequence,
-                exists: true,
-                expiration: *expiration,
-            },
-            TransactionApplyOp::Delete {
-                cf_id,
-                key,
-                sequence,
-            } => StagedMutation::Point {
-                cf_id: *cf_id,
-                key: key.clone(),
-                sequence: *sequence,
-                exists: false,
-                expiration: None,
-            },
-            TransactionApplyOp::DeleteRange {
-                cf_id,
-                start_key,
-                end_key,
-                sequence,
-            } => StagedMutation::Range {
-                cf_id: *cf_id,
-                start: start_key.clone(),
-                end: end_key.clone(),
-                sequence: *sequence,
-            },
-        }));
+        for op in apply_ops {
+            match op {
+                TransactionApplyOp::Put {
+                    cf_id,
+                    key,
+                    sequence,
+                    expiration,
+                    ..
+                } => self
+                    .writes
+                    .point(*cf_id, key.clone(), *sequence, Some(*expiration)),
+                TransactionApplyOp::Delete {
+                    cf_id,
+                    key,
+                    sequence,
+                } => self.writes.point(*cf_id, key.clone(), *sequence, None),
+                TransactionApplyOp::DeleteRange {
+                    cf_id,
+                    start_key,
+                    end_key,
+                    sequence,
+                } => self
+                    .writes
+                    .range(*cf_id, start_key.clone(), end_key.clone(), *sequence),
+            }
+        }
     }
 
     pub(super) fn latest_key_sequence(&self, cf_id: u32, key: &[u8]) -> Option<u64> {
-        self.mutations
-            .iter()
-            .rev()
-            .find_map(|mutation| match mutation {
-                StagedMutation::Point {
-                    cf_id: family,
-                    key: written,
-                    sequence,
-                    ..
-                } if *family == cf_id && written.as_ref() == key => Some(*sequence),
-                StagedMutation::Range {
-                    cf_id: family,
-                    start,
-                    end,
-                    sequence,
-                } if *family == cf_id && start.as_ref() <= key && key < end.as_ref() => {
-                    Some(*sequence)
-                }
-                _ => None,
-            })
+        self.writes.latest(cf_id, key).map(|latest| latest.order())
     }
 
     pub(super) fn latest_range_sequence(
@@ -110,64 +66,23 @@ impl StagedWriteOverlay {
         start: &[u8],
         end: &[u8],
     ) -> Option<u64> {
-        self.mutations
-            .iter()
-            .rev()
-            .find_map(|mutation| match mutation {
-                StagedMutation::Point {
-                    cf_id: family,
-                    key,
-                    sequence,
-                    ..
-                } if *family == cf_id && start <= key.as_ref() && key.as_ref() < end => {
-                    Some(*sequence)
-                }
-                StagedMutation::Range {
-                    cf_id: family,
-                    start: written_start,
-                    end: written_end,
-                    sequence,
-                } if *family == cf_id
-                    && start < written_end.as_ref()
-                    && written_start.as_ref() < end =>
-                {
-                    Some(*sequence)
-                }
-                _ => None,
-            })
+        self.writes.latest_in_range(cf_id, start, end)
     }
 
     pub(super) fn key_exists(&self, cf_id: u32, key: &[u8], read_time_millis: u64) -> Option<bool> {
-        self.mutations
-            .iter()
-            .rev()
-            .find_map(|mutation| match mutation {
-                StagedMutation::Point {
-                    cf_id: family,
-                    key: written,
-                    exists,
-                    expiration,
-                    ..
-                } if *family == cf_id && written.as_ref() == key => Some(
-                    *exists
-                        && !cntryl_midge_core::common::time::is_expired_at(
-                            *expiration,
-                            read_time_millis,
-                        ),
-                ),
-                StagedMutation::Range {
-                    cf_id: family,
-                    start,
-                    end,
-                    ..
-                } if *family == cf_id && start.as_ref() <= key && key < end.as_ref() => Some(false),
-                _ => None,
-            })
+        Some(match self.writes.latest(cf_id, key)? {
+            Latest::Point {
+                value: Some(expiration),
+                ..
+            } => !cntryl_midge_core::common::time::is_expired_at(*expiration, read_time_millis),
+            Latest::Point { value: None, .. } | Latest::Range { .. } => false,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::covering_writes::visits;
     use super::*;
     use bytes::Bytes;
     use cntryl_midge_core::common::MidgeResult;
@@ -321,6 +236,29 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn should_visit_few_staged_writes_when_looking_up_a_key_behind_many_points() {
+        // Arrange
+        let ops = (0..512_u64)
+            .map(|row| TransactionApplyOp::Delete {
+                cf_id: 0,
+                key: Bytes::from(format!("point-{row:04}")),
+                sequence: row + 1,
+            })
+            .collect::<Vec<_>>();
+        let mut overlay = StagedWriteOverlay::default();
+        overlay.record_ops(&ops);
+        visits::take();
+
+        // Act
+        let sequence = overlay.latest_key_sequence(0, b"point-0000");
+
+        // Assert
+        let visited = visits::take();
+        assert_eq!(sequence, Some(1));
+        assert!(visited <= 2, "{visited} staged writes visited");
     }
 
     proptest! {

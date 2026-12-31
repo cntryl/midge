@@ -2958,3 +2958,49 @@ fn should_reject_transaction_spanning_families_before_allocating() -> MidgeResul
     assert_eq!(std::fs::read(&segment)?, bytes_before);
     Ok(())
 }
+
+#[test]
+fn should_visit_few_staged_writes_per_key_when_validating_many_inserts() -> MidgeResult<()> {
+    // Arrange
+    const INSERTS: usize = 512;
+    let temp = tempfile::tempdir().map_err(cntryl_midge_core::common::MidgeError::Io)?;
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    let mut wal_actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Batched,
+        BatchConfig::default(),
+        1,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let ops = (0..INSERTS)
+        .map(|row| crate::runtime::TransactionOp::Put {
+            cf_id: 0,
+            key: Bytes::from(format!("insert-{row:04}")),
+            value: Bytes::from_static(b"value"),
+            ttl_seconds: None,
+            insert_only: true,
+        })
+        .collect();
+    super::covering_writes::visits::take();
+
+    // Act
+    wal_actor.prepare_transaction_append(
+        &mut state,
+        TransactionAppendParams {
+            request_id: 131,
+            assertions: Vec::new(),
+            ops,
+            durability_policy: Some(DurabilityPolicy::Batched),
+            start_sequence: None,
+            conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+        },
+    )?;
+
+    // Assert
+    let visits = super::covering_writes::visits::take();
+    assert!(
+        visits <= 2 * INSERTS,
+        "{visits} visits for {INSERTS} inserts"
+    );
+    Ok(())
+}

@@ -230,19 +230,6 @@ impl PendingStrictIo {
         }
     }
 }
-
-enum TransactionIntent<'a> {
-    Point {
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        key: &'a [u8],
-        exists: bool,
-    },
-    Range {
-        cf_id: cntryl_midge_core::types::ColumnFamilyId,
-        start: &'a [u8],
-        end: &'a [u8],
-    },
-}
 use std::time::{Duration, Instant};
 
 #[cfg(all(test, feature = "failpoints"))]
@@ -395,6 +382,7 @@ mod authority;
 mod durability;
 mod memtable_apply;
 pub(crate) use memtable_apply::{MemtableApplyAuthority, MemtableApplyJob, MemtableApplyPlan};
+mod covering_writes;
 mod rotation;
 mod spill;
 mod spill_validation;
