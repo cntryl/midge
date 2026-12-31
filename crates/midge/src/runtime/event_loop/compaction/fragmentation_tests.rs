@@ -34,7 +34,7 @@ impl FragmentFixture {
         for (sequence, key) in (100..).zip(SOURCE_KEYS) {
             rows.put_with_seq(key.to_vec(), vec![key[0]; 128], sequence, None)?;
         }
-        let source = inner.flush_table(1, Arc::new(rows), 110)?;
+        let source = inner.flush_table(1, &Arc::new(rows), 110)?;
         inner.persist()?;
         let mut actor = CompactionActor::new_with_config(LeveledCompactionConfig {
             l0_file_count_threshold: 2,

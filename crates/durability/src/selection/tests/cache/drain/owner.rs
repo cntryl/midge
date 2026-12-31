@@ -194,8 +194,8 @@ fn should_offer_the_live_backup_cut_after_closing_the_private_wal() -> MidgeResu
 }
 
 #[test]
-fn should_restore_a_predecessor_backup_when_the_new_owner_retires_inherited_wal() -> MidgeResult<()>
-{
+fn should_refuse_a_predecessor_backup_when_the_new_owner_has_deleted_its_inherited_wal(
+) -> MidgeResult<()> {
     use crate::selection::remote::CloudFlush;
     use cntryl_midge_core::codec::CompressionPolicy;
 
@@ -240,22 +240,22 @@ fn should_restore_a_predecessor_backup_when_the_new_owner_retires_inherited_wal(
         &memory,
         &deadline,
     )?;
+    successor.reclaim_before_close(&deadline);
     drop(worker);
     successor.release(&deadline)?;
     let selected = store.read(&deadline)?;
     assert!(selected.wal.is_none());
     assert_eq!(selected.anchor_sequence, cut.through());
 
-    // Assert: copying after retirement must still read and restore the
-    // original WAL, manifest and intent objects without consulting the SST.
-    let archive = control(&SimulatedObjectStore::versioned(Schedule::Eager), &clock);
+    // Assert: the old cut fails closed and publishes no backup.
+    assert!(!cloud.keys().iter().any(|key| key.starts_with("db/wal/0")));
+    let archive_objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let archive = control(&archive_objects, &clock);
     let target = control(&SimulatedObjectStore::versioned(Schedule::Eager), &clock);
-    let archived = cut.copy_to(&archive, [10; 16], &deadline)?;
-    assert!(archived.wal.is_some());
-    archive.restore(&target, [11; 16], &memory, &deadline)?;
-    let restored = target.recover_memtables(None, &deadline, &memory)?;
-    assert!(restored.memtables[&0].contains_key_sequence(b"key", 2));
-    assert_eq!(restored.through, 3);
+    assert!(cut.copy_to(&archive, [10; 16], &deadline).is_err());
+    assert!(archive
+        .restore(&target, [11; 16], &memory, &deadline)
+        .is_err());
     Ok(())
 }
 
@@ -508,5 +508,61 @@ fn should_refuse_control_release_when_private_writes_have_no_remote_receipt() ->
     assert!(matches!(released, Err(MidgeError::Busy(_))));
     assert_eq!(rows, [2]);
     assert_eq!(wal_puts(&cloud), 0);
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_take_over_without_reading_inherited_metadata_after_its_claim() -> MidgeResult<()> {
+    use cntryl_midge_storage::object_store::Operation;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Arrange: from the claim on, every read of what the successor inherits
+    // fails, as a hung provider request eventually would.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let DrainedOwner { owner, worker, .. } = drained_owner(&store, deadline)?;
+    drop(worker);
+    owner.release(&deadline)?;
+    // Schedules name these objects by kind, not by their random identities.
+    let scope = ["db/MANIFEST-", "db/INTENTS-", "db/HISTORY-", "db/roots/"];
+    assert!(scope
+        .iter()
+        .all(|kind| cloud.keys().iter().any(|key| key.starts_with(kind))));
+    let provider = cloud.clone();
+    let first = AtomicBool::new(true);
+    fail::cfg_callback("midge::selection::after_control_put", move || {
+        if first.swap(false, Ordering::AcqRel) {
+            provider.set_schedule(Schedule::Seeded {
+                seed: 0,
+                fates: vec![Fate::FailBefore(Failure::Timeout)],
+                scope: scope.map(String::from).to_vec(),
+                operations: vec![Operation::Head, Operation::Get, Operation::RangeRead],
+            });
+        }
+    })
+    .unwrap();
+
+    // Act
+    let memory = ResourceBudget::new(8 * 1024 * 1024);
+    let successor = store.start_fresh_cache(
+        Arc::new(CrashDevice::new().fs()),
+        [9; 16],
+        &memory,
+        &deadline,
+    );
+    fail::remove("midge::selection::after_control_put");
+
+    // Assert: optional bookkeeping never had a request to lose.
+    successor?;
+    let failed: Vec<_> = cloud
+        .trace()
+        .into_iter()
+        .filter(|(_, fate)| *fate != Fate::Normal)
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
     Ok(())
 }

@@ -171,6 +171,13 @@ sealed WAL is already a durability obligation and must still close its inflight
 frontier gap; this keeps later strict waits from stalling, but also means a
 caller timeout remains outcome-ambiguous.
 
+A cloud flush has one `storage_io_timeout` to build and upload its SSTs, then a
+second one to check WAL coverage, publish the tables and open them. A running
+flush can therefore hold teardown for about twice `storage_io_timeout`, although
+`shutdown` still returns at the caller's own budget, and a `flush_cf` caller can
+time out before a slow flush finishes. Recovery checkpoints during open keep a
+single budget.
+
 Explicit `compact_all()` work shares one caller deadline across queueing,
 filename reservation, compute, output uploads, and all publication phases and
 column families. A column-family drop that waits for a running compaction goes

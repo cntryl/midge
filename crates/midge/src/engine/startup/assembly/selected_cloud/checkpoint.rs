@@ -58,6 +58,8 @@ pub(super) fn publish(
             builds: state.flush_metrics.builds.clone(),
             handle: handle.clone().for_recovery(scope.cloned(), earlier),
             timeout: deadline.remaining(),
+            // Recovery waits for the receipt under this same deadline.
+            publish_budget: None,
             memory: memory.clone(),
             previous: state.manifest.read_view_for(family),
             flush: CloudFlush {

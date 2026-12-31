@@ -46,7 +46,11 @@ pub(crate) struct CompactionPublishCompletion {
 }
 
 pub(crate) enum SelectedReceipt {
-    Local(Arc<LocalSelection>),
+    /// The cut and the pins of its new outputs.
+    Local(
+        Arc<LocalSelection>,
+        Vec<cntryl_midge_durability::selection::table::DurableTable>,
+    ),
     Cloud(PreparedCloudView),
 }
 

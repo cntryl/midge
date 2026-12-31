@@ -7,7 +7,7 @@ use super::{
 use super::{Catalog, Genesis};
 use crate::lease::Admission;
 use crate::metadata::{accounted_fs::account_fs, accounting::Operation};
-use crate::selection::table::{FrozenFlush, VerifiedTable};
+use crate::selection::table::{DurableTable, FrozenFlush, VerifiedTable};
 use crate::selection::wal::{initial_prefix, SegmentWriter, Transaction};
 use crate::wal::encoding::TxnBatchRecord;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
@@ -209,6 +209,9 @@ pub struct Journal {
     counters: CounterSink,
     sequence_floor: u64,
     selected_through: u64,
+    /// Encoding buffer kept between groups, so a commit does not allocate its
+    /// frame again. Bounded by `RETAINED_FRAME_BYTES`.
+    frame: Vec<u8>,
 }
 
 /// Segment IDs reserved at a time by a local writer.
@@ -347,6 +350,7 @@ impl Journal {
             counters: CounterSink::default(),
             sequence_floor: 0,
             selected_through: 0,
+            frame: Vec::new(),
         })
     }
 
@@ -408,6 +412,7 @@ impl Journal {
             counters,
             sequence_floor,
             selected_through: sequence_floor,
+            frame: Vec::new(),
         })
     }
 
@@ -561,7 +566,7 @@ impl Journal {
         publication: Identity,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        self.publish_catalog(self.proposal(publication)?, false, None, None, edit)
+        self.publish_catalog(self.proposal(publication)?, false, None, &[], None, edit)
     }
 
     fn publish_catalog<T>(
@@ -569,6 +574,7 @@ impl Journal {
         mut candidate: Root,
         retire_covered: bool,
         verified_retirement: Option<&super::history::FlushRetirement>,
+        proven: &[DurableTable],
         operation: Option<&Operation>,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
@@ -607,7 +613,7 @@ impl Journal {
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 &mut || {
                     result = catalog
-                        .sync_changes(&self.catalog, fs)
+                        .sync_changes(&self.catalog, fs, proven)
                         .and_then(|()| {
                             encoded.store(metadata_fs, &candidate)?;
                             if let Some(op) = operation {
@@ -671,9 +677,15 @@ impl Journal {
         flush: FrozenFlush<'_>,
         operation: Option<&Operation>,
     ) -> MidgeResult<()> {
-        super::history::check_flush(self.selector.fs.as_ref(), &candidate, &self.catalog, &flush)?;
+        super::history::check_flush(
+            self.selector.fs.as_ref(),
+            &candidate,
+            &self.catalog,
+            &flush,
+            &mut super::history::VerifiedSegments::new(&self.edit_memory),
+        )?;
         let through = flush.through();
-        self.prepare_checked_flush(candidate, through, flush.into_verified()?, operation)
+        self.prepare_checked_flush(candidate, through, flush.into_verified()?, &[], operation)
     }
 
     fn prepare_checked_flush(
@@ -681,10 +693,11 @@ impl Journal {
         candidate: Root,
         through: u64,
         table: VerifiedTable,
+        proven: &[DurableTable],
         operation: Option<&Operation>,
     ) -> MidgeResult<()> {
         let id = candidate.publication;
-        self.publish_catalog(candidate, false, None, operation, |catalog| {
+        self.publish_catalog(candidate, false, None, proven, operation, |catalog| {
             catalog.stage(id, vec![], 0, Some(through), vec![table])
         })
     }
@@ -698,7 +711,7 @@ impl Journal {
         level: u32,
         outputs: Vec<VerifiedTable>,
     ) -> MidgeResult<()> {
-        self.prepare_compaction_at(self.proposal(id)?, inputs, level, outputs, None)
+        self.prepare_compaction_at(self.proposal(id)?, inputs, level, outputs, &[], None)
     }
 
     fn prepare_compaction_at(
@@ -707,10 +720,11 @@ impl Journal {
         inputs: Vec<Identity>,
         level: u32,
         outputs: Vec<VerifiedTable>,
+        proven: &[DurableTable],
         operation: Option<&Operation>,
     ) -> MidgeResult<()> {
         let id = candidate.publication;
-        self.publish_catalog(candidate, false, None, operation, |catalog| {
+        self.publish_catalog(candidate, false, None, proven, operation, |catalog| {
             catalog.stage(id, inputs, level, None, outputs)
         })
     }

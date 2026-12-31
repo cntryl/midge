@@ -75,13 +75,13 @@ impl ConcurrentFixture {
     ) -> MidgeResult<String> {
         let source = Arc::new(SkipListMemtable::new());
         source.put_with_seq(key.to_vec(), value.to_vec(), sequence, None)?;
-        self.flush_table(level, source, sequence)
+        self.flush_table(level, &source, sequence)
     }
 
     pub(super) fn flush_table(
         &mut self,
         level: u32,
-        source: Arc<SkipListMemtable>,
+        source: &Arc<SkipListMemtable>,
         sequence: u64,
     ) -> MidgeResult<String> {
         use cntryl_midge_core::codec::CompressionPolicy;
@@ -91,7 +91,10 @@ impl ConcurrentFixture {
         let through = sequence.max(cut.catalog().family_frontier(0)? + 1);
         let factory = TableFactory::from_selection(&cut, 0, 64 * 1024, CompressionPolicy::None)?;
         let budget = state.local_view_budget()?;
-        let table = factory.flush(&source, through, &budget)?.id();
+        let built = factory
+            .flush(source, through, &budget)?
+            .retain(source.clone())?;
+        let table = built.table().id();
         let publish = |edit| -> MidgeResult<_> {
             let id = *uuid::Uuid::new_v4().as_bytes();
             let current = catalog.selected(HANG_LIMIT)?;
@@ -99,11 +102,7 @@ impl ConcurrentFixture {
             assert_eq!(receipt, CatalogOutcome::Published);
             Ok(id)
         };
-        let intent = publish(CatalogEdit::PrepareFlush {
-            table,
-            source,
-            through,
-        })?;
+        let intent = publish(CatalogEdit::PrepareFlush { built, through })?;
         publish(CatalogEdit::CommitIntent(intent))?;
         for target in 1..=level {
             publish(CatalogEdit::Promote {

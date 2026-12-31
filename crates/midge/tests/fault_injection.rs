@@ -5806,6 +5806,119 @@ mod background_flush_pipeline {
         worker.join().expect("join commit worker");
     }
 
+    struct RemoveFailpoint(&'static str);
+
+    impl Drop for RemoveFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    /// Leave a flushed memtable that only snapshots begun before the flush
+    /// keep alive, beside an active memtable, so the two together are over the
+    /// hard limit. `begin` takes those snapshots while the build is held.
+    fn flush_under_snapshots<T>(
+        engine: &Engine,
+        cf_id: ColumnFamilyId,
+        begin: impl FnOnce() -> T,
+    ) -> T {
+        let held_build = RemoveFailpoint("midge::flush_worker::before_build");
+        fail::cfg(held_build.0, "pause").expect("configure build pause");
+        commit_sync_put(engine, cf_id, b"flushed", vec![1; 560 * 1024]);
+        commit_sync_put(engine, cf_id, b"active", vec![2; 500 * 1024]);
+        let snapshots = begin();
+        drop(held_build);
+        wait_for_metrics(engine, Duration::from_secs(30), |metrics| {
+            metrics.immutable_memtables == 0
+        });
+        snapshots
+    }
+
+    fn open_two_generation_engine(temp_dir: &TempDir) -> Engine {
+        Engine::open(
+            OpenOptions::local(temp_dir.path())
+                .with_memtable_size_limit(512 * 1024)
+                .with_memtable_flush_threshold(512 * 1024)
+                .background_compaction(false)
+                .build()
+                .expect("build options"),
+        )
+        .expect("open engine")
+    }
+
+    #[test]
+    fn should_accept_commit_after_flush_when_only_the_committing_transaction_pins_the_flushed_memtable(
+    ) {
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let temp_dir = TempDir::new().expect("temp dir");
+        let engine = open_two_generation_engine(&temp_dir);
+        let cf = engine
+            .create_column_family("own-pin")
+            .expect("create column family");
+        let mut writer = flush_under_snapshots(&engine, cf.id(), || {
+            engine
+                .begin_tx(cf.id(), TransactionMode::ReadWrite)
+                .expect("begin committing transaction")
+        });
+        writer
+            .put(b"next".to_vec(), vec![3; 16], None)
+            .expect("stage put");
+
+        // Act
+        let committed = writer.commit(WriteOptions::sync());
+        scenario.teardown();
+
+        // Assert
+        committed.expect("a commit must not be rejected for memory its own snapshot holds");
+    }
+
+    #[test]
+    fn should_stall_commit_until_reader_drops_when_another_transaction_pins_the_flushed_memtable() {
+        // Arrange
+        let _guard = failpoint_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scenario = fail::FailScenario::setup();
+        let temp_dir = TempDir::new().expect("temp dir");
+        let engine = open_two_generation_engine(&temp_dir);
+        let cf = engine
+            .create_column_family("reader-pin")
+            .expect("create column family");
+        let (mut writer, reader) = flush_under_snapshots(&engine, cf.id(), || {
+            let begin = |mode| engine.begin_tx(cf.id(), mode).expect("begin transaction");
+            (
+                begin(TransactionMode::ReadWrite),
+                begin(TransactionMode::ReadOnly),
+            )
+        });
+        writer
+            .put(b"next".to_vec(), vec![3; 16], None)
+            .expect("stage put");
+
+        // Act
+        let stalled = writer.commit(WriteOptions::sync());
+        drop(reader);
+        let mut retry = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .expect("begin retry");
+        retry
+            .put(b"next".to_vec(), vec![3; 16], None)
+            .expect("stage retry");
+        let retried = retry.commit(WriteOptions::sync());
+        scenario.teardown();
+
+        // Assert
+        assert!(
+            matches!(stalled, Err(MidgeError::WriteStall(_))),
+            "{stalled:?}"
+        );
+        retried.expect("commit once the reader is gone");
+    }
+
     #[test]
     fn should_keep_foreground_responsive_while_sst_build_is_blocked() {
         // Arrange

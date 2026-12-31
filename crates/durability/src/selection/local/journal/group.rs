@@ -12,6 +12,8 @@ use crate::wal::{
 };
 use std::time::Instant;
 
+const RETAINED_FRAME_BYTES: usize = 1024 * 1024;
+
 pub struct AppendedGroup {
     database: Identity,
     owner: Identity,
@@ -64,14 +66,21 @@ impl Journal {
             previous = txn.commit;
         }
         let mut last_record_offset = start.end;
-        self.append_under_lease(|log| {
-            let mut frame = Vec::with_capacity(frame_bytes);
+        let mut frame = std::mem::take(&mut self.frame);
+        frame.clear();
+        frame.reserve(frame_bytes);
+        let appended = self.append_under_lease(|log| {
             for unit in units {
                 last_record_offset = log.prefix()?.end;
                 log.append_unit(unit, &mut frame)?;
             }
             Ok(())
-        })?;
+        });
+        // A larger frame is rare and not worth holding on to.
+        if frame.capacity() <= RETAINED_FRAME_BYTES {
+            self.frame = frame;
+        }
+        appended?;
         self.receipt(expected, start, last_record_offset, started)
     }
 

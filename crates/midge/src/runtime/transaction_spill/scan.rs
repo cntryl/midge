@@ -418,7 +418,7 @@ impl IntentKeyScan {
         end: Option<&[u8]>,
         reverse: bool,
     ) -> MidgeResult<Self> {
-        let mut resident = write_set.resident_index.points_in(start, end);
+        let mut resident = write_set.resident_index().points_in(start, end);
         if reverse {
             resident.reverse();
         }
@@ -587,7 +587,7 @@ impl IntentKeyScan {
     ) -> MidgeResult<Option<IntentLookup>> {
         write_set.record_work(1);
         let mut latest = point;
-        if let Some(ordinal) = write_set.resident_index.covering_range(key) {
+        if let Some(ordinal) = write_set.resident_index().covering_range(key) {
             if latest
                 .as_ref()
                 .is_none_or(|(point_ordinal, _)| ordinal > *point_ordinal)

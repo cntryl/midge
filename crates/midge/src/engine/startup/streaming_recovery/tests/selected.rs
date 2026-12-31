@@ -61,10 +61,12 @@ impl Source {
         assert_eq!(root.retired, 1);
         assert_eq!(root.anchor_sequence, through);
         assert_eq!(uncovered(path).len(), 0);
-        assert!(
-            std::fs::read(&self.key).unwrap() == self.body,
-            "retired WAL changed"
-        );
+        // The recovering writer may delete a retired segment at any time, but
+        // never changes one.
+        match std::fs::read(&self.key) {
+            Ok(body) => assert!(body == self.body, "retired WAL changed"),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}"),
+        }
     }
 }
 

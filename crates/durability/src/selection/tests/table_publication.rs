@@ -3,6 +3,7 @@
 use super::{FsLeaderStore, LeaderStore, LeaseClock, Namespace, Roles, DATABASE, WRITER};
 use crate::selection::local::{self, TableFactory};
 use cntryl_midge_core::codec::CompressionPolicy;
+use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT as TIMEOUT;
 use cntryl_midge_core::common::{
     resource_budget::ResourceBudget, write_rate::BackgroundWriteLimiter,
 };
@@ -329,4 +330,41 @@ fn should_reject_sst_publish_when_an_ancestor_symlink_is_dangling() {
     // Assert
     assert!(result.is_err());
     assert!(!root.path().join("missing").exists());
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn should_decode_the_output_once_when_publishing_a_built_flush() {
+    use crate::selection::table::decodes;
+    use cntryl_midge_table::memtable::SkipListMemtable;
+
+    // Arrange
+    let directory = tempfile::tempdir().unwrap();
+    let fs = test_root(directory.path());
+    let budget = ResourceBudget::new(8 * 1024 * 1024);
+    let (writer, handle) = journal(&fs)
+        .into_writer_with_catalog(budget.clone())
+        .unwrap();
+    let source = Arc::new(SkipListMemtable::new());
+    source
+        .put_with_seq(b"key".to_vec(), b"value".to_vec(), 2, None)
+        .unwrap();
+    let selected = handle.selected(TIMEOUT).unwrap();
+    let factory =
+        TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
+    decodes::COUNT.set(0);
+
+    // Act
+    let built = factory
+        .flush(&source, 3, &budget)
+        .unwrap()
+        .retain(source.clone())
+        .unwrap();
+    let edit = local::CatalogEdit::PrepareFlush { built, through: 3 };
+    let outcome = handle.publish(selected.root(), [10; 16], edit, TIMEOUT);
+
+    // Assert
+    assert_eq!(outcome.unwrap(), local::CatalogOutcome::Published);
+    assert_eq!(decodes::COUNT.get(), 1);
+    drop(writer);
 }

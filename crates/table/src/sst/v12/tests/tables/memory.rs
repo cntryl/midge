@@ -210,21 +210,25 @@ fn should_keep_warm_short_point_reads_resident_when_only_the_data_key_fits() {
     assert_eq!(pool.used(), 0);
 }
 
+/// Longer than the inline key buffer, so a warm lookup still has to reserve
+/// memory and can be put under pressure.
+fn long_key(index: u32) -> [u8; 80] {
+    let mut key = [0; 80];
+    key[76..].copy_from_slice(&index.to_be_bytes());
+    key
+}
+
 #[test]
 fn should_preserve_point_lookup_results_when_routing_is_reclaimed() {
     // Arrange
     let object = table(
-        (0..4096_u32).map(|index| point(&(index * 2).to_be_bytes(), 7, 2)),
+        (0..4096_u32).map(|index| point(&long_key(index * 2), 7, 2)),
         &[],
     );
     let pool = ResourceBudget::new(16 * 1024 * 1024);
     let reader = Reader::open(Box::new(object), [1; 16], 4, pool.clone().into()).unwrap();
     assert!(reader.point_index_depth().unwrap() > 0);
-    let probes = [
-        0_u32.to_be_bytes(),
-        8188_u32.to_be_bytes(),
-        3_u32.to_be_bytes(),
-    ];
+    let probes = [long_key(0), long_key(8188), long_key(3)];
     let expected = probes.map(|key| reader.raw_state_at_with_stats(&key, 7).unwrap());
     assert!(matches!(expected[0].0, KeyState::Value(_, 7, ..)));
     assert!(matches!(expected[1].0, KeyState::Value(_, 7, ..)));
@@ -260,10 +264,7 @@ fn should_preserve_point_lookup_results_when_routing_is_reclaimed() {
 #[test]
 fn should_release_cached_page_backing_when_pressure_drains_pinned_readers() {
     // Arrange
-    let object = table(
-        (0..512_u32).map(|index| point(&index.to_be_bytes(), 7, 2)),
-        &[],
-    );
+    let object = table((0..512_u32).map(|index| point(&long_key(index), 7, 2)), &[]);
     let pool = ResourceBudget::new(8 * 1024 * 1024);
     let readers: Vec<_> = (0..3)
         .map(|_| Reader::open(Box::new(object.clone()), [1; 16], 4, pool.clone().into()).unwrap())
@@ -272,7 +273,7 @@ fn should_release_cached_page_backing_when_pressure_drains_pinned_readers() {
     for reader in &readers {
         for index in (0..512_u32).step_by(4) {
             assert!(matches!(
-                reader.get(&index.to_be_bytes(), 7, 0).unwrap(),
+                reader.get(&long_key(index), 7, 0).unwrap(),
                 KeyState::Value(_, 7, ..)
             ));
         }
@@ -287,7 +288,7 @@ fn should_release_cached_page_backing_when_pressure_drains_pinned_readers() {
         let held = pool
             .reserve(pool.limit() - pool.used(), "concurrent scan")
             .unwrap();
-        let hit = reader.get(&0_u32.to_be_bytes(), 7, 0).unwrap();
+        let hit = reader.get(&long_key(0), 7, 0).unwrap();
         assert!(matches!(&hit, KeyState::Value(bytes, 7, ..) if bytes.as_ref() == [2; 1024]));
         drop((held, hit));
         assert!(reader.resident_bytes() < before);
@@ -298,7 +299,7 @@ fn should_release_cached_page_backing_when_pressure_drains_pinned_readers() {
     assert!(reclaimed < warm);
     assert_eq!(pool.used(), reclaimed);
     for reader in &readers {
-        let key = 511_u32.to_be_bytes();
+        let key = long_key(511);
         assert!(matches!(
             reader.get(&key, 7, 0).unwrap(),
             KeyState::Value(_, 7, ..)

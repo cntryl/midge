@@ -9,7 +9,7 @@
 //! that cannot be ordered against each other are visited together so the
 //! equal-sequence conflict check still sees both.
 
-use super::{Arc, FileMeta, KeyState, MidgeResult, ReadSnapshot, SkipListMemtable};
+use super::{FileMeta, KeyState, MidgeResult, ReadSnapshot, SkipListMemtable};
 use cntryl_midge_table::sst::read_path_metrics::SstReadObserver as _;
 
 /// Whether a walk records read heat and read-path diagnostics. Conflict checks
@@ -198,7 +198,10 @@ pub(super) fn selected_candidate_order(file: &FileMeta) -> (std::cmp::Reverse<u6
 /// everything in it, judged by recorded sequence ranges rather than by the
 /// view's sort order; if any L0 file lacks a sequence range, all of L0 is one
 /// group, so unordered files are always judged together.
-pub(super) fn point_group_end(candidates: &[Arc<FileMeta>], start: usize) -> usize {
+pub(super) fn point_group_end<F>(candidates: &[F], start: usize) -> usize
+where
+    F: std::ops::Deref<Target = FileMeta>,
+{
     let first = &candidates[start];
     let level_end = candidates[start..]
         .iter()
@@ -291,7 +294,7 @@ impl ReadSnapshot {
             candidates.sort_unstable_by(|left, right| {
                 selected_candidate_order(left).cmp(&selected_candidate_order(right))
             });
-            for file in &candidates {
+            for file in candidates.iter() {
                 if extent == Extent::FirstHit && walk.skips(file) {
                     break;
                 }

@@ -6,16 +6,17 @@ use super::{
     BloomView, Bytes, Directory, KeyState, Kind, MidgeResult, Page, Reader, FOOTER_SIZE,
 };
 use crate::sst::rows::visit_point_page;
-use crate::sst::v12::{writer::Stats, Decoded};
+use crate::sst::v12::writer::{Bound, Stats};
+use cntryl_midge_core::common::resource_budget::ResourceReservation;
 use cntryl_midge_core::types::{resolve_same_sequence, RangeTombstone, VersionContent};
 use std::collections::BTreeMap;
 
-fn retain_bound(reader: &Reader<'_>, key: &[u8]) -> MidgeResult<Bytes> {
-    let charge = reader.reserve_walk(key.len(), "V12 verification bound")?;
-    Ok(Bytes::from_owner(Decoded {
-        data: Bytes::copy_from_slice(key),
-        _charge: charge,
-    }))
+fn retain_bound(reader: &Reader<'_>, bound: &mut Bound, key: &[u8]) -> MidgeResult<()> {
+    bound.set(key, |len| charge_bound(reader, len))
+}
+
+fn charge_bound(reader: &Reader<'_>, len: usize) -> MidgeResult<Option<ResourceReservation>> {
+    reader.reserve_walk(len, "V12 verification bound").map(Some)
 }
 
 #[derive(Default)]
@@ -33,7 +34,7 @@ struct Proof {
     pages: u32,
     previous: Option<(Bytes, KeyState)>,
     duplicate_expected: bool,
-    last_start: Option<Bytes>,
+    last_start: Option<Bound>,
 }
 
 impl Proof {
@@ -118,7 +119,7 @@ impl Proof {
         }
         self.stats.points += 1;
         self.stats
-            .observe(&key, &key, seq, |bound| retain_bound(reader, bound))?;
+            .observe(&key, &key, seq, |len| charge_bound(reader, len))?;
         if let KeyState::Value(_, _, Some(expires), _) = state {
             self.stats.expiry = Some(self.stats.expiry.map_or(expires, |old| old.min(expires)));
         }
@@ -135,9 +136,9 @@ impl Proof {
         {
             return Err(invalid("unordered or empty range"));
         }
-        self.last_start = Some(retain_bound(reader, &row.start)?);
-        self.stats.observe(&row.start, &row.end, row.seq, |bound| {
-            retain_bound(reader, bound)
+        retain_bound(reader, self.last_start.get_or_insert_default(), &row.start)?;
+        self.stats.observe(&row.start, &row.end, row.seq, |len| {
+            charge_bound(reader, len)
         })?;
         self.stats.ranges += 1;
         Ok(())
@@ -165,8 +166,8 @@ struct RangeWalk<'a> {
 
 #[derive(Default)]
 struct Bounds {
-    first: Option<Bytes>,
-    end: Bytes,
+    first: Option<Bound>,
+    end: Bound,
     min: u64,
     max: u64,
 }
@@ -181,11 +182,11 @@ impl Bounds {
         reader: &Reader<'_>,
     ) -> MidgeResult<()> {
         if self.first.is_none() {
-            self.first = Some(retain_bound(reader, first)?);
+            retain_bound(reader, self.first.get_or_insert_default(), first)?;
             self.min = min;
         }
-        if self.end.as_ref() < end {
-            self.end = retain_bound(reader, end)?;
+        if &*self.end < end {
+            retain_bound(reader, &mut self.end, end)?;
         }
         self.min = self.min.min(min);
         self.max = self.max.max(max);
@@ -431,7 +432,7 @@ impl Reader<'_> {
             }
             if walk.proof.is_some() {
                 if summary.first.as_deref() != Some(record.start)
-                    || summary.end != record.end
+                    || &*summary.end != record.end
                     || summary.min != record.min
                     || summary.max != record.max
                 {

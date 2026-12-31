@@ -195,13 +195,10 @@ impl Reader<'_> {
             let ranges = decode_range_tombstones(data)?;
             for request in requests {
                 let lookup = &mut lookups[request.slot];
-                merge_cover(
-                    &ranges,
-                    lookup.key,
-                    snapshot,
-                    sequence(&lookup.point),
-                    &mut lookup.cover,
-                );
+                let point = sequence(&lookup.point);
+                for range in &ranges {
+                    merge_cover(range.into(), lookup.key, snapshot, point, &mut lookup.cover);
+                }
             }
         }
         Ok(())

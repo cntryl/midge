@@ -5,7 +5,7 @@ use super::{
     MAX_RECENT_DELETE_RANGES,
 };
 use crate::runtime::{
-    read_snapshot::{PreparedCloudView, SelectedTables},
+    read_snapshot::{KnownTables, OutputPins, PreparedCloudView, SelectedTables},
     sst_read_view::SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -152,11 +152,31 @@ impl RuntimeState {
         self.install_local_change(selection, budget, None)
     }
 
+    /// Install a flush or compaction with the pins its publisher already hashed.
+    pub(crate) fn install_local_publication(
+        &mut self,
+        selection: Arc<LocalSelection>,
+        budget: &ResourceBudget,
+        outputs: &OutputPins,
+    ) -> MidgeResult<()> {
+        self.install_local_cut(selection, budget, None, outputs)
+    }
+
     pub(crate) fn install_local_change(
         &mut self,
         selection: Arc<LocalSelection>,
         budget: &ResourceBudget,
         ddl: Option<&ManifestEdit>,
+    ) -> MidgeResult<()> {
+        self.install_local_cut(selection, budget, ddl, &[])
+    }
+
+    fn install_local_cut(
+        &mut self,
+        selection: Arc<LocalSelection>,
+        budget: &ResourceBudget,
+        ddl: Option<&ManifestEdit>,
+        outputs: &OutputPins,
     ) -> MidgeResult<()> {
         let root = selection.root();
         if !selection.belongs_to(&self.fs) || root.epoch != self.writer_epoch {
@@ -206,7 +226,10 @@ impl RuntimeState {
                     0,
                     budget,
                     state.memory.as_ref(),
-                    state.installed_local_view(family),
+                    &KnownTables {
+                        previous: state.installed_local_view(family),
+                        outputs,
+                    },
                 )?;
                 selection.protect_view(&view.pinned_sst_names())?;
                 Ok(view)

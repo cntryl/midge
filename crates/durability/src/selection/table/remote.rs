@@ -58,8 +58,9 @@ pub(super) struct Version {
     // check on this handle can authorize the fast path for a new output.
     #[serde(skip)]
     issuer: Weak<CloudStorage>,
-    // Only a conditional create by this owner starts a lifetime we can
-    // observe completely. Deserialized generations may have other readers.
+    // Counts this process's readers. A conditional create starts it, and so
+    // does installing a writer: earlier readers belong to a fenced owner.
+    // Other decoded generations may have readers that we cannot see.
     #[serde(skip)]
     readers: Option<Arc<()>>,
 }
@@ -282,6 +283,15 @@ impl VerifiedTable {
                 },
             )
             .map_err(crate::selection::objects::unselected_error)
+    }
+
+    /// Let a newly installed writer count its readers of a selected table.
+    /// Call before any view clones the catalog that holds it.
+    pub(in crate::selection) fn adopt(&mut self, cloud: &Arc<CloudStorage>) {
+        if let Some(version) = &mut self.remote {
+            version.issuer = Arc::downgrade(cloud);
+            version.readers = Some(Arc::new(()));
+        }
     }
 
     pub(in crate::selection) fn issued_metadata(

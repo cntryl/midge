@@ -8,7 +8,9 @@ use super::{
 use crate::lease::LeaderStore;
 use crate::metadata::accounting::{Medium, OperationKind, Origin, Owner};
 use crate::selection::{
-    history, local, table::VerifiedTable, Catalog, Identity, Root, MAX_ROOT_BYTES,
+    history, local,
+    table::{DurableTable, FrozenFlush, VerifiedTable},
+    Catalog, Identity, Root, MAX_ROOT_BYTES,
 };
 use cntryl_midge_core::common::{OperationDeadline, Severity, DEFAULT_STORAGE_IO_TIMEOUT};
 use cntryl_midge_core::io::Fs;
@@ -16,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod publication;
 use super::super::retirement::Views;
+use publication::Proofs;
 pub use publication::{CatalogEdit, CatalogOutcome};
 
 /// An append admitted after capture can invalidate a proof that claimed a
@@ -151,6 +154,8 @@ fn remaining(deadline: OperationDeadline) -> MidgeResult<Duration> {
 /// The owner of the WAL writer controls the lifetime of this handle.
 #[derive(Clone)]
 pub struct CatalogHandle {
+    fs: Arc<dyn Fs>,
+    verified: Arc<Mutex<history::VerifiedSegments>>,
     requests: Sender<Request>,
     progress: Arc<Mutex<Progress>>,
     authority: Arc<RwLock<Option<WriteAuthority>>>,
@@ -171,8 +176,11 @@ impl Journal {
             return Err(invalid("local catalog requested for a cloud cache"));
         }
         self.edit_memory = memory.child(crate::selection::CONTROL_LIMIT);
+        let fs = self.selector.fs.clone();
         let writer = start_journal_worker(Log::Local(self), memory)?;
         let handle = CatalogHandle {
+            fs,
+            verified: Arc::new(Mutex::new(history::VerifiedSegments::new(&writer.memory))),
             requests: writer.requests.clone(),
             progress: writer.progress.clone(),
             authority: writer.authority.clone(),
@@ -188,6 +196,7 @@ pub(super) struct Publication {
     id: Identity,
     edit: CatalogEdit,
     flush: Option<CheckedFlush>,
+    proven: Vec<DurableTable>,
     accounting: Option<(Owner, Origin, Medium)>,
     _charge: ResourceReservation,
 }
@@ -283,7 +292,7 @@ impl CatalogHandle {
     /// Use the caller's reserved flush memory for work outside the journal.
     ///
     /// # Errors
-    /// Returns the same errors as [Self::publish].
+    /// Returns the same errors as [`Self::publish`].
     #[doc(hidden)]
     pub fn publish_with_flush_budget(
         &self,
@@ -293,6 +302,38 @@ impl CatalogHandle {
         timeout: Duration,
         flush_memory: &ResourceBudget,
     ) -> MidgeResult<CatalogOutcome> {
+        self.publish_proven(expected, id, edit, &[], timeout, Some(flush_memory))
+    }
+
+    /// Sync and check new outputs on the calling thread.
+    ///
+    /// # Errors
+    /// Returns the errors of [`VerifiedTable::make_durable`].
+    pub fn make_durable<'a>(
+        &self,
+        outputs: impl IntoIterator<Item = &'a VerifiedTable>,
+    ) -> MidgeResult<Vec<DurableTable>> {
+        outputs
+            .into_iter()
+            .map(|table| table.make_durable(self.fs.as_ref()))
+            .collect()
+    }
+
+    /// Publish an edit whose outputs the caller may already have made durable.
+    /// Every other output is synced and checked on this thread.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::publish`].
+    pub fn publish_proven(
+        &self,
+        expected: &Root,
+        id: Identity,
+        edit: CatalogEdit,
+        proven: &[DurableTable],
+        timeout: Duration,
+        flush_memory: Option<&ResourceBudget>,
+    ) -> MidgeResult<CatalogOutcome> {
+        let flush_memory = flush_memory.unwrap_or(&self.memory);
         let deadline = OperationDeadline::from_budget(timeout);
         remaining(deadline)?;
         expected.validate()?;
@@ -300,11 +341,7 @@ impl CatalogHandle {
             return Err(invalid("expected a local catalog root"));
         }
         let flush = match &edit {
-            CatalogEdit::PrepareFlush {
-                table,
-                source,
-                through,
-            } => {
+            CatalogEdit::PrepareFlush { built, through } => {
                 let (selection, check) =
                     self.submit(deadline, |effect, response| CatalogRequest::ReadFlush {
                         effect,
@@ -316,14 +353,20 @@ impl CatalogHandle {
                     return Err(MidgeError::WriteConflict("stale catalog selection".into()));
                 }
                 let fs = selection.fs.as_ref();
+                let table = built.table().id();
                 if table.database != selection.root().database
                     || !selection.catalog().is_live(table.family)
                 {
                     return Err(invalid("foreign flush output"));
                 }
-                let proof = table.verify_flush(fs, source, *through, flush_memory)?;
-                let retirement =
-                    history::check_flush(fs, selection.root(), selection.catalog(), &proof)?;
+                let proof = FrozenFlush::resume(built, *through, flush_memory)?;
+                let retirement = history::check_flush(
+                    fs,
+                    selection.root(),
+                    selection.catalog(),
+                    &proof,
+                    &mut self.verified.lock(),
+                )?;
                 let table = proof.into_verified()?;
                 Some(CheckedFlush {
                     selection,
@@ -334,7 +377,20 @@ impl CatalogHandle {
             }
             _ => None,
         };
-        let bytes = size_of::<Publication>().saturating_add(edit.retained_bytes());
+        // A prepared output is checked here, never on the journal thread.
+        let prepared = match (&edit, &flush) {
+            (CatalogEdit::PrepareCompaction { outputs, .. }, _) => outputs.as_slice(),
+            (_, Some(flush)) => std::slice::from_ref(&flush.table),
+            _ => &[],
+        };
+        let mut checked = proven.to_vec();
+        let unproven = prepared
+            .iter()
+            .filter(|table| !proven.iter().any(|proof| proof.table() == *table));
+        checked.extend(self.make_durable(unproven)?);
+        let bytes = size_of::<Publication>()
+            .saturating_add(edit.retained_bytes())
+            .saturating_add(checked.capacity() * size_of::<DurableTable>());
         let charge = self.memory.reserve(bytes, "queued catalog publication")?;
         self.submit(deadline, |effect, response| CatalogRequest::Publish {
             effect,
@@ -344,6 +400,7 @@ impl CatalogHandle {
                 id,
                 edit,
                 flush,
+                proven: checked,
                 accounting: self.accounting.clone(),
                 _charge: charge,
             }),
@@ -499,8 +556,11 @@ impl Worker {
             journal,
             publication.id,
             deadline,
-            publication.flush.as_ref(),
-            retirement,
+            Proofs {
+                flush: publication.flush.as_ref(),
+                retirement,
+                outputs: &publication.proven,
+            },
             operation.as_ref(),
         );
         if let Some(operation) = operation {

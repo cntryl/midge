@@ -173,3 +173,33 @@ fn should_recover_every_concurrent_best_effort_write_after_completed_family_flus
     assert_rows(&reopened, &recovered_family, WRITERS * ROWS_PER_WRITER);
     reopened.shutdown(Duration::from_secs(30)).unwrap();
 }
+
+#[test]
+fn should_read_every_staged_write_when_more_are_staged_after_the_first_read() {
+    // Arrange
+    let engine = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    let mut transaction = engine
+        .begin_tx(family.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    transaction.put(key(1), value(1), None).unwrap();
+    transaction.put(key(2), value(2), None).unwrap();
+    let before = transaction.get(&key(1)).unwrap();
+
+    // Act: a range delete, then a write inside it, after the first read.
+    transaction.delete_range(key(0), key(5)).unwrap();
+    transaction.put(key(2), value(3), None).unwrap();
+    transaction.put(key(6), value(6), None).unwrap();
+
+    // Assert
+    assert_eq!(before.as_deref(), Some(value(1).as_slice()));
+    assert_eq!(transaction.get(&key(1)).unwrap(), None);
+    assert_eq!(
+        transaction.get(&key(2)).unwrap().as_deref(),
+        Some(value(3).as_slice())
+    );
+    assert_eq!(
+        transaction.get(&key(6)).unwrap().as_deref(),
+        Some(value(6).as_slice())
+    );
+}

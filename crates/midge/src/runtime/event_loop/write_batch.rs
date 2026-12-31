@@ -338,7 +338,7 @@ impl EventLoop {
         match self.prepare_transaction_for_coalescing(
             initial,
             batch.coalescing_key,
-            !batch.prepared.is_empty(),
+            &batch.prepared,
             &mut batch.staged_writes,
             &mut batch.staged_growth,
         ) {
@@ -504,7 +504,7 @@ impl EventLoop {
                 match self.prepare_transaction_for_coalescing(
                     request,
                     batch.coalescing_key,
-                    !batch.prepared.is_empty(),
+                    &batch.prepared,
                     &mut batch.staged_writes,
                     &mut batch.staged_growth,
                 ) {
@@ -728,7 +728,7 @@ impl EventLoop {
         &mut self,
         request: ApplyTransactionRequest,
         coalescing_key: TransactionCoalescingKey,
-        group_has_prepared_member: bool,
+        earlier: &[crate::runtime::actors::wal::PreparedTransactionAppend],
         staged_writes: &mut StagedWriteOverlay,
         staged_growth: &mut HashMap<u32, usize>,
     ) -> PrepareOutcome {
@@ -746,7 +746,7 @@ impl EventLoop {
         }
         match self.prepare_coalesced_cloud_memtables(
             &request.ops,
-            group_has_prepared_member,
+            !earlier.is_empty(),
             staged_growth,
         ) {
             Ok(true) => {}
@@ -755,6 +755,9 @@ impl EventLoop {
         }
         if self.validation_would_defer(&request) {
             return PrepareOutcome::Fallback(request);
+        }
+        if Self::validates_against_earlier_writes(&request) {
+            staged_writes.cover(earlier);
         }
         let result = self.actors.wal_actor.prepare_transaction_append_with_proof(
             &mut self.state,
@@ -771,18 +774,30 @@ impl EventLoop {
         );
 
         match result {
-            Ok(prepared_transaction) => {
-                staged_writes.record(&prepared_transaction);
-                PrepareOutcome::Prepared {
-                    request_id,
-                    prepared_transaction: Box::new(prepared_transaction),
-                    touched_cfs,
-                    charge: request.charge,
-                    caller: request.caller,
-                }
-            }
+            Ok(prepared_transaction) => PrepareOutcome::Prepared {
+                request_id,
+                prepared_transaction: Box::new(prepared_transaction),
+                touched_cfs,
+                charge: request.charge,
+                caller: request.caller,
+            },
             Err(error) => PrepareOutcome::Error { request_id, error },
         }
+    }
+
+    /// Whether commit validation reads what the rest of the group wrote.
+    fn validates_against_earlier_writes(request: &ApplyTransactionRequest) -> bool {
+        !request.assertions.is_empty()
+            || request.conflict_policy == ConflictPolicy::AbortOnWriteConflict
+            || request.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::runtime::TransactionOp::Put {
+                        insert_only: true,
+                        ..
+                    }
+                )
+            })
     }
 
     /// Dispatch and drain share the same checks. A drained write must still

@@ -19,7 +19,7 @@ pub(super) fn append_one(writer: &dyn WalWriter, begin: u64) {
     append_family(writer, 0, begin).unwrap();
 }
 
-fn append_family(writer: &dyn WalWriter, family: u32, begin: u64) -> MidgeResult<()> {
+pub(super) fn append_family(writer: &dyn WalWriter, family: u32, begin: u64) -> MidgeResult<()> {
     let prefix = writer.selected_prefix().unwrap();
     let mut txn = batch(begin, 1);
     txn.family = family;

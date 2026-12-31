@@ -158,7 +158,15 @@ impl Engine {
             CapturedSelection::Cloud(cloud)
                 if self.simulated_cloud_mode && cloud.through() == through =>
             {
-                simulated::capture(*cloud, &destination, deadline)
+                // A successor deletes what a replaced writer was copying.
+                // Report the lost lease, not the object that is now missing.
+                simulated::capture(*cloud, &destination, deadline).map_err(|error| {
+                    if self.is_primary_lease_healthy() {
+                        error
+                    } else {
+                        MidgeError::Fenced(format!("backup lost the writer lease: {error}"))
+                    }
+                })
             }
             _ => Err(MidgeError::Fenced("unexpected backup selection".into())),
         }

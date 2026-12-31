@@ -1,6 +1,6 @@
 //! Build and upload on the flush worker. Only the control worker can turn
 //! the verified generation into a selected table.
-use super::super::{cache::PrivateFlushRead, history::CheckedWal, ControlStore};
+use super::super::{cache::PrivateFlushRead, history::CheckedWal, retirement::Cut, ControlStore};
 use super::{
     tables::TableHandle, Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult,
     OperationDeadline, ResourceBudget, Writer,
@@ -55,7 +55,7 @@ pub(super) struct ReadRequest {
 pub(super) struct Read {
     selected: Arc<CloudSelection>,
     store: ControlStore,
-    private: Option<PrivateFlushRead>,
+    private: Option<(PrivateFlushRead, Arc<Cut>)>,
     pin: FamilyPin,
 }
 
@@ -151,11 +151,13 @@ impl CloudFlushHandle {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<(Arc<CloudSelection>, TableId)> {
-        self.publish_observed(task, memory, deadline, || {})
+        self.publish_observed(task, memory, deadline, || *deadline)
     }
 
     /// Signal the transition from building verified remote objects to
     /// publishing their immutable proofs through the control worker.
+    /// `deadline` bounds staging; `on_staged` returns the deadline for the
+    /// coverage check and publication that follow it.
     ///
     /// # Errors
     /// Propagates the same staging and publication failures as [`Self::publish`].
@@ -164,23 +166,24 @@ impl CloudFlushHandle {
         task: CloudFlush,
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
-        on_staged: impl FnOnce(),
+        on_staged: impl FnOnce() -> OperationDeadline,
     ) -> MidgeResult<(Arc<CloudSelection>, TableId)> {
         self.control.check(&task.installed, &task.fs, deadline)?;
         if task.installed.catalog().family_frontier(task.family)? >= task.through {
             return Err(MidgeError::WriteConflict("stale cloud flush cut".into()));
         }
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_publication");
-        let staged = task.stage(self, memory, deadline)?;
-        on_staged();
+        let mut staged = task.stage(self, memory, deadline)?;
+        staged.deadline = on_staged();
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
-        let checked = self.check_staged(staged, memory, deadline)?;
+        let publication = staged.deadline;
+        let checked = self.check_staged(staged, memory, &publication)?;
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
         }
-        let receipt = self
-            .control
-            .submit(deadline, |reply| Command::Flush(Box::new(checked), reply))?;
+        let receipt = self.control.submit(&publication, |reply| {
+            Command::Flush(Box::new(checked), reply)
+        })?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::flush_worker::after_control_metadata_publication"
         );
@@ -262,18 +265,24 @@ impl Staged {
         cntryl_midge_core::failpoints::fail_point!(
             "midge::selection::before_cloud_flush_wal_check"
         );
+        // The private check is cheap, and a moved cut discards this attempt.
+        let private = read.private.as_ref().map(|(private, _)| {
+            private.check(&io, read.selected.root(), catalog, family, through, covered)
+        });
+        if matches!(private, Some(Ok(false))) {
+            return Ok(None);
+        }
         let wal = CheckedWal::read(
             &io.wal,
             read.selected.root(),
             catalog,
+            through,
             memory,
             |txn, row| covered(txn, &row),
         )?;
-        if let Some(private) = &read.private {
-            if !private.check(&io, read.selected.root(), catalog, family, through, covered)? {
-                return Ok(None);
-            }
-        }
+        // A private refusal is reported only after the shared rows, whose
+        // damage outranks a retry.
+        private.transpose()?;
         Ok(Some(wal))
     }
 
@@ -356,15 +365,16 @@ impl CloudFlush {
         };
         let limit = flush_output_limit(&self.installed.stores.sst, memory.limit());
         // The encoded upper bound covers uncompressed rows. Large but
-        // compressible memtables may still produce a single upload-safe SST.
-        let flush = factory.flush_observed(source, self.through, memory, |id| {
+        // compressible memtables may still produce a single upload-safe SST,
+        // so only the written output can rule that out.
+        let flush = factory.flush_within(source, self.through, memory, limit as u64, |id| {
             scratch.candidate.set(Some(id));
         });
         match flush {
-            Ok(flush) if flush.verified().length() <= limit as u64 => {
+            Ok(Some(flush)) => {
                 return self.upload_single(flush, source, &scratch, owner, deadline, charge);
             }
-            Ok(flush) => self.discard_staging(flush.verified(), &scratch, owner),
+            Ok(None) => scratch.finish_candidate(false),
             Err(MidgeError::ResourceLimit(_)) if source.encoded_size_upper_bound() > limit => {
                 scratch.finish_candidate(false);
             }
@@ -482,7 +492,7 @@ impl Writer {
     ) -> MidgeResult<Read> {
         let deadline = timeout.earlier(request.deadline);
         self.check_table_edit(&request.installed, &deadline)?;
-        let selected = self.read_selection()?;
+        let selected = self.read_history_selection()?;
         let cache = self
             .cache
             .as_ref()
@@ -491,7 +501,12 @@ impl Writer {
         // Transactions after the shared tip are strictly ordered. Only a
         // cut beyond it can overlap selected private rows.
         let private = if request.through > selected.wal_through() {
-            Some(PrivateFlushRead::capture(cache, selected.root(), self.tip)?)
+            // The check walks back to the cache's ancestor, which can be
+            // older than the captured root.
+            Some((
+                PrivateFlushRead::capture(cache, selected.root(), self.tip)?,
+                self.retirement.pin(self.cache_generation, true)?,
+            ))
         } else {
             None
         };

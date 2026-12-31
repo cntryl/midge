@@ -35,6 +35,8 @@ pub(super) use journal::{CacheClaim, CacheHandle, CacheReservation, PreparedCach
 pub use open::open;
 pub use open::{open_leased, open_writer, Deployment, LeaseOptions, LeasedJournal, OpenedWriter};
 pub use tables::TableFactory;
+#[cfg(test)]
+pub(in crate::selection) use tables::WRITTEN;
 
 const FORMAT: &str = "FORMAT";
 

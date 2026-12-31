@@ -43,6 +43,15 @@ impl Writer {
     /// # Errors
     /// Refuses expired or fenced writers and insufficient catalog memory.
     pub fn read_selection(&self) -> MidgeResult<Arc<CloudSelection>> {
+        self.capture_selection(false)
+    }
+
+    /// A capture for a holder that will also walk the selected history.
+    pub(super) fn read_history_selection(&self) -> MidgeResult<Arc<CloudSelection>> {
+        self.capture_selection(true)
+    }
+
+    fn capture_selection(&self, history: bool) -> MidgeResult<Arc<CloudSelection>> {
         self.check()?;
         let root = &self.selected;
         let payload = usize::try_from(root.manifest.length.saturating_add(root.intents.length))
@@ -64,7 +73,7 @@ impl Writer {
             writer_epoch: self.current.epoch,
             read_cache: self.read_cache.clone(),
             read_observer: self.read_observer.clone(),
-            _cut: self.retirement.pin(root.generation)?,
+            _cut: self.retirement.pin(root.generation, history)?,
             wal_through: self
                 .wal_tip()
                 .map_or(root.anchor_sequence, |tip| tip.last_sequence),

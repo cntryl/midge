@@ -23,6 +23,7 @@ fn should_reject_spilled_transaction_before_wal_write_when_preflight_finds_dupli
         .expect("default CF")
         .memtable
         .put_bytes_with_seq(key.clone(), Bytes::from_static(b"old"), 2, None)?;
+    state.applied_sequence = 2;
     let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(16));
     let mut write_set = crate::runtime::transaction_spill::TransactionWriteSet::new(
         pool,

@@ -1,20 +1,18 @@
 use super::{
-    invalid, remaining, Arc, CheckedFlush, Identity, Journal, MidgeResult, OperationDeadline,
+    invalid, remaining, CheckedFlush, Identity, Journal, MidgeResult, OperationDeadline,
     PendingFlushRetirement, Root,
 };
 use crate::selection::local::journal::successor;
-use crate::selection::table::{TableId, VerifiedTable};
-use cntryl_midge_table::memtable::SkipListMemtable;
+use crate::selection::table::{BuiltFlush, DurableTable, VerifiedTable};
 
 /// Operations admitted on the writer's selected local catalog.
 pub enum CatalogEdit {
     CreateFamily(String),
     DropFamily(u32),
-    /// Keep the exact frozen source alive until the worker rechecks the
-    /// candidate against it and proves complete coverage of the selected WAL.
+    /// Keep the exact frozen source alive until the worker proves that it
+    /// covers the selected WAL.
     PrepareFlush {
-        table: TableId,
-        source: Arc<SkipListMemtable>,
+        built: BuiltFlush,
         through: u64,
     },
     PrepareCompaction {
@@ -29,6 +27,14 @@ pub enum CatalogEdit {
     },
     CommitIntent(Identity),
     RetireCovered,
+}
+
+/// What the submitting thread and earlier publications already established.
+#[derive(Clone, Copy)]
+pub(super) struct Proofs<'a> {
+    pub flush: Option<&'a CheckedFlush>,
+    pub retirement: Option<&'a PendingFlushRetirement>,
+    pub outputs: &'a [DurableTable],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,11 +117,15 @@ impl CatalogEdit {
         journal: &mut Journal,
         id: Identity,
         deadline: OperationDeadline,
-        flush: Option<&CheckedFlush>,
-        retirement: Option<&PendingFlushRetirement>,
+        proofs: Proofs<'_>,
         operation: Option<&crate::metadata::accounting::Operation>,
     ) -> MidgeResult<CatalogOutcome> {
         remaining(deadline)?;
+        let Proofs {
+            flush,
+            retirement,
+            outputs: proven,
+        } = proofs;
         match self {
             Self::CreateFamily(name) => {
                 return journal
@@ -123,9 +133,9 @@ impl CatalogEdit {
                     .map(CatalogOutcome::Created);
             }
             Self::DropFamily(family) => journal.drop_family(family, id)?,
-            Self::PrepareFlush { table, through, .. } => {
+            Self::PrepareFlush { built, through } => {
                 let proof = flush.ok_or_else(|| invalid("missing local flush proof"))?;
-                if proof.table.id() != table || proof.check.through != through {
+                if proof.table != *built.table() || proof.check.through != through {
                     return Err(invalid("flush proof does not match its edit"));
                 }
                 cntryl_midge_core::failpoints::fail_point!(
@@ -145,6 +155,7 @@ impl CatalogEdit {
                     candidate,
                     through,
                     proof.table.clone(),
+                    proven,
                     operation,
                 )?;
             }
@@ -160,7 +171,8 @@ impl CatalogEdit {
                     ))
                 );
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.prepare_compaction_at(candidate, inputs, level, outputs, operation)?;
+                journal
+                    .prepare_compaction_at(candidate, inputs, level, outputs, proven, operation)?;
             }
             Self::Promote {
                 inputs,
@@ -168,7 +180,7 @@ impl CatalogEdit {
                 level,
             } => {
                 let candidate = successor(&journal.selector.selected, id)?;
-                journal.publish_catalog(candidate, false, None, operation, |catalog| {
+                journal.publish_catalog(candidate, false, None, &[], operation, |catalog| {
                     catalog.promote(&inputs, family, level)
                 })?;
             }
@@ -188,6 +200,7 @@ impl CatalogEdit {
                     candidate,
                     flush,
                     retirement.map(|pending| &pending.proof),
+                    &[],
                     operation,
                     |catalog| catalog.settle(intent),
                 )?;

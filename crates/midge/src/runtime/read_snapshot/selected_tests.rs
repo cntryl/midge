@@ -55,12 +55,9 @@ fn should_reuse_live_readers_when_a_frozen_memtable_is_flushed() -> MidgeResult<
     let (_, freezing) = publish(&state);
     let selected = handle.selected(timeout)?;
     let factory = TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None)?;
-    let table = factory.flush(&frozen, 4, &memory)?.id();
-    let edit = CatalogEdit::PrepareFlush {
-        table,
-        source: frozen,
-        through: 4,
-    };
+    let built = factory.flush(&frozen, 4, &memory)?.retain(frozen.clone())?;
+    let table = built.table().id();
+    let edit = CatalogEdit::PrepareFlush { built, through: 4 };
     handle.publish(selected.root(), [10; 16], edit, timeout)?;
     let pending = Arc::new(handle.selected(timeout)?);
     state.install_local_views(pending.clone(), &memory)?;
@@ -139,12 +136,9 @@ fn should_preserve_family_views_when_a_selected_handle_fails_verification() -> M
     let source = Arc::new(SkipListMemtable::new());
     source.put_with_seq(b"a".to_vec(), b"row".to_vec(), 1, None)?;
     let factory = TableFactory::from_selection(&created, 1, 4096, CompressionPolicy::None)?;
-    let table = factory.flush(&source, 2, &memory)?.id();
-    let prepare = CatalogEdit::PrepareFlush {
-        table,
-        source,
-        through: 2,
-    };
+    let built = factory.flush(&source, 2, &memory)?.retain(source.clone())?;
+    let table = built.table().id();
+    let prepare = CatalogEdit::PrepareFlush { built, through: 2 };
     handle.publish(created.root(), [11; 16], prepare, timeout)?;
     let pending = handle.selected(timeout)?;
     let commit = CatalogEdit::CommitIntent([11; 16]);
@@ -195,12 +189,10 @@ fn should_keep_pinned_snapshots_stable_when_refreshing_a_worker_selection() -> M
     let prepare = |source: Arc<SkipListMemtable>, through, id| -> MidgeResult<LocalSelection> {
         let selected = handle.selected(timeout)?;
         let factory = TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None)?;
-        let table = factory.flush(&source, through, &memory)?.id();
-        let edit = CatalogEdit::PrepareFlush {
-            table,
-            source,
-            through,
-        };
+        let built = factory
+            .flush(&source, through, &memory)?
+            .retain(source.clone())?;
+        let edit = CatalogEdit::PrepareFlush { built, through };
         handle.publish(selected.root(), id, edit, timeout)?;
         handle.selected(timeout)
     };
