@@ -14,7 +14,7 @@ fn should_resume_admission_when_the_l0_publisher_is_released() -> MidgeResult<()
         .compaction_concurrency_for_testing(1)
         .background_compaction_for_testing(true)
         .build()?;
-    let trigger = options.l0_compaction_trigger();
+    let trigger = options.derived_for_testing().l0_compaction_trigger;
     let mut engine = Engine::open(options)?;
     let family = engine.create_column_family("pressure")?;
     let hook = "midge::compaction::after_private_output_verified";

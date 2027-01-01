@@ -20,9 +20,11 @@ pub use commit_handle::CommitHandle;
 pub(crate) use commit_handle::{CommitRelease, CommitSpan, ExpectedCommit};
 pub use iterator::{Direction, Iterator as ScanIterator, IteratorState};
 pub use kv::{Key, Value};
+#[cfg(feature = "internal-testing")]
+pub use options::CloudWritePolicy;
 pub use options::{
-    CloudWritePolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget,
-    Storage, WorkloadProfile,
+    Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget, Storage,
+    WorkloadProfile,
 };
 pub use query::Query;
 pub(crate) use transaction::TransactionInit;

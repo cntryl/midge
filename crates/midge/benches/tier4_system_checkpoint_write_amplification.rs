@@ -505,8 +505,8 @@ fn execute(cell: Cell, progress: &ProgressHandle, attempt: &mut Attempt) -> Resu
     attempt.save(true)?;
     let options = options(&database)?;
     let resolved = json!({"memory_budget_bytes":options.memory_budget_bytes(),
-        "memtable_size_limit":options.memtable_size_limit(), "memtable_flush_threshold":options.memtable_flush_threshold(),
-        "target_sst_size":options.target_sst_size(), "l0_compaction_trigger":options.l0_compaction_trigger(),
+        "memtable_size_limit":options.memtable_size_limit(), "memtable_flush_threshold":options.derived_for_testing().memtable_flush_threshold,
+        "target_sst_size":options.derived_for_testing().target_sst, "l0_compaction_trigger":options.derived_for_testing().l0_compaction_trigger,
         "background_compaction":true, "transaction_memory_pool_bytes":32 * 1024 * 1024});
     atomic_json(&attempt.directory.join("resolved-options.json"), &resolved)?;
     let mut engine = Engine::open(options.clone()).map_err(|error| format!("open: {error:?}"))?;

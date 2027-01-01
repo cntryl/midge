@@ -2583,7 +2583,7 @@ mod failure_injection {
             .background_compaction_for_testing(false)
             .build()
             .expect("build four-input promotion");
-        assert_eq!(options.l0_compaction_trigger(), 4);
+        assert_eq!(options.derived_for_testing().l0_compaction_trigger, 4);
         let engine = Engine::open(options).expect("open promotion fixture");
         let kept = default_cf(&engine);
         write_cf_value(&engine, &kept, b"kept", b"value");
@@ -9594,7 +9594,7 @@ mod engine_gc_cloud {
             .background_compaction_for_testing(false)
             .build()
             .expect("build simulated cloud options");
-        let l0_batch_size = options.l0_compaction_trigger();
+        let l0_batch_size = options.derived_for_testing().l0_compaction_trigger;
         let mut engine = Engine::open(options).expect("open simulated cloud engine");
         let cf = engine.create_column_family("test").expect("create cf");
 

@@ -794,10 +794,10 @@ fn open_case(
             "compaction_workers": options.compaction_concurrency(),
             "sst_read_budget_bytes": options.block_cache_size(),
             "memtable_size_limit_bytes": options.memtable_size_limit(),
-            "memtable_flush_threshold_bytes": options.memtable_flush_threshold(),
+            "memtable_flush_threshold_bytes": options.derived_for_testing().memtable_flush_threshold,
             "transaction_memory_pool_bytes": options.transaction_memory_pool_size(),
-            "block_size_bytes": options.block_size(),
-            "target_sst_size_bytes": options.target_sst_size(),
+            "block_size_bytes": options.derived_for_testing().block,
+            "target_sst_size_bytes": options.derived_for_testing().target_sst,
         }),
     )
     .expect("persist resolved stress options");

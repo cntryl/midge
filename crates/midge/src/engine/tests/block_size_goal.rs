@@ -19,7 +19,7 @@ fn put_noise(engine: &Engine, family: u32) {
 }
 
 #[test]
-fn should_write_the_reported_block_size_when_the_goal_changes() {
+fn should_write_the_configured_block_size_when_the_goal_changes() {
     for goal in [
         crate::Goal::Latency,
         crate::Goal::Throughput,
@@ -32,7 +32,7 @@ fn should_write_the_reported_block_size_when_the_goal_changes() {
             .background_compaction_for_testing(false)
             .build()
             .unwrap();
-        let block_size = u64::try_from(options.block_size()).unwrap();
+        let block_size = u64::try_from(crate::config::SST_BLOCK_SIZE).unwrap();
         let engine = Engine::open(options).unwrap();
         let cf = engine.get_column_family("default").unwrap();
         put_noise(&engine, cf.id());
@@ -53,7 +53,7 @@ fn should_write_the_reported_block_size_when_the_goal_changes() {
         let average = u64::try_from(bytes).unwrap() / blocks;
         assert!(
             (block_size / 2..=block_size * 2).contains(&average),
-            "{goal:?}: {blocks} blocks of {average} bytes; block_size() says {block_size}"
+            "{goal:?}: {blocks} blocks of {average} bytes instead of {block_size}"
         );
     }
 }

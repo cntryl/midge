@@ -78,7 +78,7 @@ fn should_allow_shorter_startup_budget_when_storage_has_a_larger_io_cap() {
     // Assert
     assert_eq!(options.open_timeout(), Some(startup));
     assert_eq!(options.storage_io_timeout(), io);
-    assert!(options.runtime_response_timeout() > io);
+    assert!(options.operation_timeout() > io);
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn should_apply_storage_io_timeout_to_local_open_options() {
 
     // Assert
     assert_eq!(options.storage_io_timeout(), timeout);
-    assert!(options.runtime_response_timeout() > timeout);
+    assert!(options.operation_timeout() > timeout);
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn should_preserve_explicit_memtable_size_when_read_capacity_remains() {
 
     // Assert
     assert_eq!(options.memtable_size_limit(), requested);
-    assert_eq!(options.memtable_flush_threshold(), requested);
+    assert_eq!(options.memtable.flush_threshold, requested);
     assert!(options.block_cache_size() > 0);
 }
 
@@ -585,7 +585,7 @@ fn should_use_explicit_memtable_size_for_flush_threshold_when_only_size_override
 
     // Assert
     assert_eq!(opts.memtable_size_limit(), size_limit);
-    assert_eq!(opts.memtable_flush_threshold(), size_limit);
+    assert_eq!(opts.memtable.flush_threshold, size_limit);
 }
 
 #[test]
@@ -603,7 +603,7 @@ fn should_preserve_explicit_memtable_limits_when_both_are_set() {
 
     // Assert
     assert_eq!(opts.memtable_size_limit(), size_limit);
-    assert_eq!(opts.memtable_flush_threshold(), flush_threshold);
+    assert_eq!(opts.memtable.flush_threshold, flush_threshold);
 }
 
 #[test]
@@ -842,26 +842,9 @@ fn should_derive_parameters_when_building() {
         .expect("build options");
 
     // Assert
-    assert!(opts.block_size() > 0);
     assert!(opts.memtable_size_limit() > 0);
     assert!(opts.target_sst_size() > 0);
     assert!(opts.block_cache_size() > 0);
-}
-
-#[test]
-fn should_report_the_written_block_size_when_goal_or_workload_changes() {
-    for goal in [Goal::Latency, Goal::Throughput, Goal::Economy] {
-        for workload in [WorkloadProfile::Mixed, WorkloadProfile::RangeScan] {
-            // Arrange
-            let builder = OpenOptions::in_memory().goal(goal).workload(workload);
-
-            // Act
-            let options = builder.build().expect("build options");
-
-            // Assert: flush and compaction write 64 KiB blocks for all of them.
-            assert_eq!(options.block_size(), 64 * 1024, "{goal:?} {workload:?}");
-        }
-    }
 }
 
 #[test]
@@ -897,10 +880,9 @@ fn should_provide_getter_methods() {
 
     // Assert - getters return concrete, falsifiable values
     assert_eq!(opts.memtable_size_limit(), explicit_limit);
-    assert!(opts.block_size() > 0);
     assert!(opts.target_sst_size() > 0);
     assert!(opts.block_cache_size() > 0);
-    assert!(opts.wal_buffer_size() > 0);
+    assert!(opts.wal.buffer_size > 0);
     assert!(opts.l0_compaction_trigger() > 0);
 }
 

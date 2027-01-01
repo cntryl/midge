@@ -1751,7 +1751,7 @@ mod backpressure {
             .expect("build options");
         // The immutable queue limit is internal and fixed at ten; the final slot
         // is reserved for the active memtable generation.
-        let hard_ceiling = options.l0_compaction_trigger() + 10 + 1;
+        let hard_ceiling = options.derived_for_testing().l0_compaction_trigger + 10 + 1;
         let engine = Engine::open(options).expect("open engine");
         let cf = engine
             .create_column_family("bounded-l0")

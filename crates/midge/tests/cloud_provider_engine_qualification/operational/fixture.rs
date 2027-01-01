@@ -210,7 +210,7 @@ impl Campaign {
         .lease_clock_skew_tolerance_for_testing(Duration::ZERO);
         let options = builder.clone().build().expect("campaign engine options");
         let timeout = Duration::from_secs(self.profile.timeout_seconds);
-        if timeout <= options.runtime_response_timeout() {
+        if timeout <= options.operation_timeout() {
             return options;
         }
         builder

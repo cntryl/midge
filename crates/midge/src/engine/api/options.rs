@@ -34,6 +34,7 @@ pub use crate::config::Storage;
 use cntryl_midge_core::codec::{CompressionAlgo, CompressionPolicy};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::lease::{LeaseConfig, LeaseLossHook, LeaseStorageKind};
+#[cfg(any(feature = "internal-testing", test))]
 pub use cntryl_midge_storage::cloud::CloudWritePolicy;
 use cntryl_midge_storage::cloud::CloudWritePolicyConfig;
 #[cfg(test)]
@@ -153,6 +154,16 @@ pub enum WorkloadProfile {
     /// - More aggressive compaction
     /// - Higher tombstone cleanup priority
     TtlHeavy,
+}
+
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct DerivedSizes {
+    pub block: usize,
+    pub memtable_flush_threshold: usize,
+    pub target_sst: usize,
+    pub l0_compaction_trigger: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -305,17 +316,17 @@ impl OpenOptions {
     }
     /// Optional caller admission and background output limits.
     #[must_use]
-    pub fn write_backpressure(&self) -> &crate::config::WriteBackpressureConfig {
+    pub(crate) fn write_backpressure(&self) -> &crate::config::WriteBackpressureConfig {
         &self.write_backpressure
     }
     /// Leveled-compaction level sizing.
     #[must_use]
-    pub fn compaction_levels(&self) -> &crate::config::CompactionLevelConfig {
+    pub(crate) fn compaction_levels(&self) -> &crate::config::CompactionLevelConfig {
         &self.compaction_levels
     }
     /// Maximum Drop-reaper wait for client-owned transactions (default 30s).
     #[must_use]
-    pub fn drop_transaction_wait_timeout(&self) -> Duration {
+    pub(crate) fn drop_transaction_wait_timeout(&self) -> Duration {
         self.drop_transaction_wait_timeout
     }
     /// Create an in-memory database builder.
@@ -473,30 +484,15 @@ impl OpenOptions {
         self.workload
     }
 
-    /// Return the target size of an SST data block before compression.
-    ///
-    /// It is 64 KiB for every goal and workload. An entry that is larger gets
-    /// a block of its own.
-    #[must_use]
-    pub fn block_size(&self) -> usize {
-        crate::config::SST_BLOCK_SIZE
-    }
-
     /// Return the derived memtable size limit.
     #[must_use]
     pub fn memtable_size_limit(&self) -> usize {
         self.memtable.size_limit
     }
 
-    /// Return the memtable flush threshold.
-    #[must_use]
-    pub fn memtable_flush_threshold(&self) -> usize {
-        self.memtable.flush_threshold
-    }
-
     /// Return the target SST size.
     #[must_use]
-    pub fn target_sst_size(&self) -> usize {
+    pub(crate) fn target_sst_size(&self) -> usize {
         self.compaction.target_sst_size
     }
 
@@ -521,21 +517,15 @@ impl OpenOptions {
         self.memtable.transaction_pool_size
     }
 
-    /// Return the configured cloud write policy.
-    #[must_use]
-    pub fn cloud_write_policy_value(&self) -> &CloudWritePolicy {
-        &self.cloud.policy
-    }
-
     /// Return the maximum wait for a storage I/O acknowledgement.
     #[must_use]
-    pub fn storage_io_timeout(&self) -> Duration {
+    pub(crate) fn storage_io_timeout(&self) -> Duration {
         self.io_timeouts.storage
     }
 
-    /// Return the maximum wait for an enclosing runtime response.
+    /// How long one operation may take.
     #[must_use]
-    pub fn runtime_response_timeout(&self) -> Duration {
+    pub fn operation_timeout(&self) -> Duration {
         self.io_timeouts.runtime_response
     }
 
@@ -549,7 +539,7 @@ impl OpenOptions {
     /// supplied one. Without it the engine uses the host's global meter.
     #[cfg(feature = "otel")]
     #[must_use]
-    pub fn otel_meter(&self) -> Option<&opentelemetry::metrics::Meter> {
+    pub(crate) fn otel_meter(&self) -> Option<&opentelemetry::metrics::Meter> {
         self.otel_meter.as_ref()
     }
 
@@ -557,15 +547,9 @@ impl OpenOptions {
         self.startup_observer.clone()
     }
 
-    /// Return the derived WAL buffer size.
-    #[must_use]
-    pub fn wal_buffer_size(&self) -> usize {
-        self.wal.buffer_size
-    }
-
     /// Return the derived L0 compaction trigger.
     #[must_use]
-    pub fn l0_compaction_trigger(&self) -> usize {
+    pub(crate) fn l0_compaction_trigger(&self) -> usize {
         self.compaction.l0_trigger
     }
 
@@ -714,6 +698,19 @@ impl OpenOptions {
 
     pub(crate) fn ttl_clock(&self) -> Arc<cntryl_midge_core::common::time::ObservedClock> {
         Arc::clone(&self.ttl_clock.0)
+    }
+
+    /// Derived sizes that tests and benchmarks report or depend on.
+    #[cfg(feature = "internal-testing")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn derived_for_testing(&self) -> DerivedSizes {
+        DerivedSizes {
+            block: crate::config::SST_BLOCK_SIZE,
+            memtable_flush_threshold: self.memtable.flush_threshold,
+            target_sst: self.target_sst_size(),
+            l0_compaction_trigger: self.l0_compaction_trigger(),
+        }
     }
 }
 

@@ -22,7 +22,12 @@ pub fn run(ctx: &mut StressContext, profile: &str, builder: OpenOptionsBuilder, 
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();
-    seed(&engine, options.block_size(), persistent, cold);
+    seed(
+        &engine,
+        options.derived_for_testing().block,
+        persistent,
+        cold,
+    );
     if cold {
         engine.shutdown(Duration::from_secs(30)).unwrap();
         drop(engine);

@@ -293,13 +293,17 @@ pub use cntryl_midge_storage::config::{
     CloudValidationReport, GcsApiStyle, GcsConfig, GcsCredentialSource, OciCredentialSource,
     OciObjectStorageConfig, S3CompatibleConfig, S3CredentialSource,
 };
-pub use config::CompactionLevelConfig;
-pub use config::WriteBackpressureConfig;
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use config::{CompactionLevelConfig, WriteBackpressureConfig};
 
 // Configuration
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use engine::api::CloudWritePolicy;
 pub use engine::{
-    CloudWritePolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget,
-    Storage, WorkloadProfile, WriteOptions,
+    Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget, Storage,
+    WorkloadProfile, WriteOptions,
 };
 
 // Key/value types

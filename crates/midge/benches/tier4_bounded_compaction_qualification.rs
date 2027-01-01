@@ -424,8 +424,8 @@ fn run_worker(base_records: u64, path: &Path, partial_path: &Path) -> MidgeResul
     init_benchmark_telemetry()?;
     let sampler = RssSampler::start()?;
     let open_options = options(path, base_records)?;
-    let target_sst_size = open_options.target_sst_size();
-    let block_size = open_options.block_size();
+    let target_sst_size = open_options.derived_for_testing().target_sst;
+    let block_size = open_options.derived_for_testing().block;
     let engine = Engine::open(open_options)?;
     let cf = engine.create_column_family("addresses")?;
 

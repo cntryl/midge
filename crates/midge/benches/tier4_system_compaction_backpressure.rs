@@ -66,7 +66,7 @@ fn open_compaction_engine(
     opts.enable_compaction = true;
     opts.memtable_size = COMPACTION_MEMTABLE_SIZE_BYTES;
     let options = opts.to_open_options_with_compaction_concurrency(compaction_concurrency);
-    let trigger = options.l0_compaction_trigger();
+    let trigger = options.derived_for_testing().l0_compaction_trigger;
     (
         Engine::open(options).expect("open compaction backpressure engine"),
         trigger,
