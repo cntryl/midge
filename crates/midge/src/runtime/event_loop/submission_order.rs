@@ -185,7 +185,8 @@ impl EventLoop {
         });
         for request_id in late {
             if let Some(message) = self.submission_order.take_waiting(request_id) {
-                let refusal = self.refusal_of_any_earlier(request_id);
+                let families = Families::of_message(&message);
+                let refusal = self.refusal_of_any_earlier(request_id, &families);
                 self.reject_pipeline_message(message, refusal);
             }
         }

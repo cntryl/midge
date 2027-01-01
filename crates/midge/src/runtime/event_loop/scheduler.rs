@@ -113,6 +113,7 @@ impl EventLoop {
             return [
                 self.pipeline.wal_commits.receipt_wait_timeout(),
                 self.pipeline.memtable_apply.deadline_timeout(),
+                self.admission_expiry_timeout(),
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
             .into_iter()
@@ -214,6 +215,7 @@ impl EventLoop {
         self.progress_wal_pipeline();
         self.progress_selected_publication();
         if self.wal_group_in_flight() {
+            self.refuse_expired_admissions();
             return;
         }
         self.idle_wal_progress(drain_writes_from);

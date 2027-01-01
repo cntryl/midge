@@ -210,12 +210,17 @@ impl EventLoop {
             .flatten()
     }
 
-    /// Why `request_id` was never admitted: the refusal of the first commit that
-    /// still waits ahead of it, whatever its family, since commits between them
-    /// can pass the wait on.
-    pub(super) fn refusal_of_any_earlier(&self, request_id: u64) -> MidgeError {
+    /// Why `request_id` was never admitted: the refusal of the first commit of
+    /// its `families` that still waits ahead of it, or else of any family, since
+    /// commits between them can pass the wait on.
+    pub(super) fn refusal_of_any_earlier(
+        &self,
+        request_id: u64,
+        families: &Families,
+    ) -> MidgeError {
         self.parked
-            .earlier_refusal(request_id, &Families::Unknown)
+            .earlier_refusal(request_id, families)
+            .or_else(|| self.parked.earlier_refusal(request_id, &Families::Unknown))
             .unwrap_or_else(|| {
                 MidgeError::write_stall(
                     WriteStallReason::Deferred,
@@ -282,10 +287,30 @@ impl EventLoop {
         timeout
     }
 
+    /// How long until the first commit that is not admitted yet runs out of time.
+    pub(super) fn admission_expiry_timeout(&self) -> Option<Duration> {
+        let commits = self.parked.0.borrow();
+        let waiting = commits.entries.values().filter(|it| it.is_waiting());
+        waiting
+            .map(|parked| parked.deadline.remaining())
+            .chain(self.submission_turn_timeout())
+            .min()
+    }
+
+    /// Answer the commits that ran out of time before they were admitted. This
+    /// starts no work, so it is allowed while a WAL group is being written.
+    pub(super) fn refuse_expired_admissions(&mut self) {
+        self.refuse_late_submissions();
+        self.fail_parked_commits(|_, parked| {
+            let expired = parked.deadline.is_expired();
+            expired.then(|| parked.refusal.replay())
+        });
+    }
+
     /// Queue the parked commits that may be admitted now, and answer the ones
     /// that ran out of time or can no longer be applied.
     pub(super) fn progress_parked_commits(&mut self) {
-        self.refuse_late_submissions();
+        self.refuse_expired_admissions();
         if self.parked.is_empty() {
             return;
         }
@@ -308,18 +333,11 @@ impl EventLoop {
             let Some(parked) = commits.entries.get_mut(&request_id) else {
                 continue;
             };
-            if released.len() >= turns && !parked.deadline.is_expired() {
-                continue;
+            if released.len() >= turns {
+                break;
             }
             let state = std::mem::replace(&mut parked.state, State::Released);
-            let State::Waiting { message, .. } = state else {
-                continue;
-            };
-            if parked.deadline.is_expired() {
-                let refusal = parked.refusal.replay();
-                drop(commits);
-                self.reject_pipeline_message(*message, refusal);
-            } else {
+            if let State::Waiting { message, .. } = state {
                 released.push(*message);
             }
         }
@@ -327,7 +345,7 @@ impl EventLoop {
     }
 
     /// Answer the waiting commits `refusal` names, without another turn.
-    fn fail_parked_commits(&mut self, refusal: impl Fn(&Self, &Families) -> Option<MidgeError>) {
+    fn fail_parked_commits(&mut self, refusal: impl Fn(&Self, &Parked) -> Option<MidgeError>) {
         let refused = self
             .parked
             .0
@@ -335,7 +353,7 @@ impl EventLoop {
             .entries
             .iter()
             .filter(|(_, parked)| parked.is_waiting())
-            .filter_map(|(&id, parked)| refusal(self, &parked.families).map(|error| (id, error)))
+            .filter_map(|(&id, parked)| refusal(self, parked).map(|error| (id, error)))
             .collect::<Vec<_>>();
         for (request_id, error) in refused {
             let parked = self.parked.0.borrow_mut().entries.remove(&request_id);
@@ -347,9 +365,9 @@ impl EventLoop {
 
     /// A fenced writer or a missing family can never admit a commit.
     fn fail_parked_commits_of_terminal_families(&mut self) {
-        self.fail_parked_commits(|event_loop, families| {
+        self.fail_parked_commits(|event_loop, parked| {
             let default = [0];
-            let known = families.known();
+            let known = parked.families.known();
             let checked = if known.is_empty() { &default } else { known };
             checked
                 .iter()
@@ -358,8 +376,9 @@ impl EventLoop {
     }
 
     pub(super) fn fail_parked_commits_of_dropped_family(&mut self, cf_id: u32) {
-        self.fail_parked_commits(|_, families| {
-            families
+        self.fail_parked_commits(|_, parked| {
+            parked
+                .families
                 .known()
                 .contains(&cf_id)
                 .then(|| MidgeError::InvalidArgument(format!("column family {cf_id} was dropped")))

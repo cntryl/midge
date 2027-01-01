@@ -2,6 +2,7 @@
 //! loop that the test drives.
 
 use super::super::EventLoop;
+use crate::runtime::tests::HeldSync;
 use crate::runtime::{ConflictPolicy, RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::wal::DurabilityPolicy;
@@ -486,5 +487,62 @@ fn should_answer_at_its_own_deadline_when_an_untimed_submission_is_in_between() 
     );
     assert!(first.is_empty(), "the first commit still waits");
     assert!(between.is_empty(), "the one in between still waits");
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_answer_at_its_own_deadline_when_another_commit_is_slow_to_sync() -> MidgeResult<()> {
+    // Arrange: one commit waits for room, then another reaches a stuck disk.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let mut event_loop = stalled()?;
+    let brief = Some(Duration::from_millis(500));
+    let waiting = submit_with_handle(&mut event_loop, write(1, b"k", None), brief);
+    make_room(&mut event_loop);
+    event_loop.pipeline.inline_flush_worker = false;
+    let sync = HeldSync::at("midge::wal::before_physical_sync");
+    let slow = event_loop.routing.router.register(2, "fixture");
+    event_loop.handle_runtime_msg(write(2, b"other", None), &crossbeam::channel::never());
+    event_loop.state.limits.l0_compaction_trigger = 0;
+    event_loop.state.limits.max_immutable_memtables = 0;
+    let started = Instant::now();
+    while sync.reached.is_empty() {
+        assert!(started.elapsed() < HANG_LIMIT, "never reached the sync");
+        turn(&mut event_loop);
+        std::thread::yield_now();
+    }
+
+    // Act
+    let sleep = waiting
+        .is_empty()
+        .then(|| event_loop.idle_progress_timeout().unwrap_or(HANG_LIMIT));
+    let started = Instant::now();
+    while waiting.is_empty() && started.elapsed() < Duration::from_secs(5) {
+        turn(&mut event_loop);
+        std::thread::yield_now();
+    }
+    let refused = waiting.try_recv();
+    let unsynced = slow.is_empty();
+    drop(sync);
+    let slow = answer(&mut event_loop, &slow);
+
+    // Assert
+    assert!(
+        sleep.is_none_or(|sleep| sleep <= Duration::from_millis(500)),
+        "{sleep:?}"
+    );
+    assert!(
+        matches!(
+            &refused,
+            Ok(RuntimeResponse::Error {
+                error: MidgeError::WriteStall(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(unsynced, "the sync ended too early to prove anything");
+    applied_at(&slow);
     Ok(())
 }
