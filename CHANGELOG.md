@@ -74,8 +74,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Finished SSTs and retired WAL segments are hashed on worker threads (#1551).
 - A commit is not refused for memory that only its own snapshot holds (#1536).
 - Point reads, commits and SST writes make fewer allocations (#1489).
-- A commit with conflict checks, assertions or inserts no longer waits for a
-  running flush or compaction to publish (#1587).
+- A commit with conflict checks, assertions or inserts no longer waits for the
+  publication turn of a running flush or compaction (#1587). Like any commit, it
+  can still wait while a cloud catalog write is slow.
 - Cloud WAL seals can complete while a flush verifies its frozen rows (#1549).
 - Whole-object cloud uploads use bounded SST partitions so a large memtable
   can flush within the upload budget (#1546).
