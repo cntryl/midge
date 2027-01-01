@@ -333,7 +333,12 @@ fn local_working_bytes(path: &std::path::Path) -> u64 {
             if entry.file_name() == "cloud_store" {
                 return 0;
             }
-            let metadata = entry.metadata().expect("working metadata");
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                // The engine deleted it after the listing, so it uses no disk.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+                Err(error) => panic!("working metadata: {error}"),
+            };
             if metadata.is_dir() {
                 local_working_bytes(&entry.path())
             } else {
