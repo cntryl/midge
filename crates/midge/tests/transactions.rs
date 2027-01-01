@@ -168,7 +168,7 @@ mod transaction_basic {
     }
 
     #[test]
-    fn should_enforce_storage_policy_when_committing_read_only() {
+    fn should_write_nothing_when_committing_read_only() {
         for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
             // Arrange
             let engine = open_with_mode(&opts, mode);
@@ -182,16 +182,11 @@ mod transaction_basic {
                 .expect("seed");
             let metrics = || engine.metrics().get_runtime_metrics().expect("metrics");
             let before = metrics();
-            let cloud = mode == "cloud";
-            let cases = [
-                (WriteOptions::buffered(), !cloud),
-                (WriteOptions::strict(), !cloud),
-                (WriteOptions::best_effort(), true),
-                (WriteOptions::buffered(), cloud),
-                (WriteOptions::strict(), cloud),
-            ];
-
-            for (options, valid) in cases {
+            for options in [
+                WriteOptions::strict(),
+                WriteOptions::buffered(),
+                WriteOptions::best_effort(),
+            ] {
                 for read in [false, true] {
                     for with_sequence in [false, true] {
                         let tx = engine
@@ -211,14 +206,7 @@ mod transaction_basic {
 
                         // Assert
                         assert_eq!(metrics().active_snapshots, 0);
-                        if valid {
-                            assert_eq!(result.unwrap(), with_sequence.then_some(sequence));
-                        } else {
-                            assert!(
-                                matches!(result, Err(MidgeError::InvalidArgument(_))),
-                                "{mode} {options:?}: {result:?}"
-                            );
-                        }
+                        assert_eq!(result.unwrap(), with_sequence.then_some(sequence));
                     }
                 }
             }
@@ -844,6 +832,8 @@ mod transaction_basic {
                 .unwrap();
             txn1.put(b"key1".to_vec(), b"value1".to_vec(), None)
                 .unwrap();
+            txn1.assert_value(b"absent".to_vec(), Some(b"value".to_vec()))
+                .unwrap();
             assert_eq!(
                 engine
                     .metrics()
@@ -854,11 +844,10 @@ mod transaction_basic {
             );
 
             // Act
-            let incompatible_options = WriteOptions::strict();
-            let failed_commit = txn1.commit(incompatible_options);
+            let failed_commit = txn1.commit(WriteOptions::strict());
 
             // Assert
-            assert!(matches!(failed_commit, Err(MidgeError::InvalidArgument(_))));
+            assert!(failed_commit.is_err());
             assert_eq!(
                 engine
                     .metrics()

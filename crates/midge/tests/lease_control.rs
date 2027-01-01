@@ -483,7 +483,7 @@ fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() 
         Some(b"present".as_slice())
     );
     drop(read);
-    put(&recovered, b"post-recovery", WriteOptions::buffered()).unwrap();
+    put(&recovered, b"post-recovery", WriteOptions::strict()).unwrap();
     restart.crash();
     drop(recovered);
     let again = Process::new(restart.device.clone(), &store, restart.clock.fork());

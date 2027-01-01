@@ -84,7 +84,7 @@ fn read_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Option<bytes::Bytes> {
 }
 
 #[test]
-fn should_fsync_async_writes_when_remote_publication_is_delayed() {
+fn should_return_buffered_commits_when_remote_publication_is_delayed() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
@@ -108,11 +108,8 @@ fn should_fsync_async_writes_when_remote_publication_is_delayed() {
         let sequence = tx
             .commit_with_sequence(WriteOptions::buffered())
             .expect("commit");
-        let metrics = engine.metrics().get_runtime_metrics().expect("metrics");
 
         // Assert
-        assert!(metrics.wal_last_synced_seq >= sequence);
-        assert!(metrics.wal_local_durable_seq >= sequence);
         assert!(engine.cloud_durable_sequence().unwrap() < sequence);
         assert_eq!(read_one(&engine, cf_id, &[3]).unwrap().len(), bytes);
     }
@@ -136,7 +133,6 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
         .expect("provider options");
     let engine = Engine::open(options).expect("open");
     let buffered_cf = engine.create_column_family("replayable").unwrap();
-    let async_cf = engine.create_column_family("local-ack").unwrap();
     let strict_cf = engine.create_column_family("remote-ack").unwrap();
     let before = engine.metrics().get_runtime_metrics().unwrap().latency;
 
@@ -161,17 +157,6 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
     );
     assert!(engine.cloud_durable_sequence().unwrap() < buffered);
 
-    let local = commit_one(&engine, async_cf.id(), b"local-durable", b"v");
-    assert!(
-        engine
-            .metrics()
-            .get_runtime_metrics()
-            .unwrap()
-            .wal_local_durable_seq
-            >= local
-    );
-    assert!(engine.cloud_durable_sequence().unwrap() < buffered);
-
     let remote = commit_one_with(
         &engine,
         strict_cf.id(),
@@ -191,7 +176,6 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
     // the buffered transaction whose own acknowledgment never waited for it.
     for (family, key) in [
         ("replayable", b"buffered".as_slice()),
-        ("local-ack", b"local-durable"),
         ("remote-ack", b"cloud-durable"),
     ] {
         let cf_id = successor.get_column_family(family).unwrap().id();

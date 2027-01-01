@@ -134,6 +134,25 @@ mod cloud_eventual_flush {
         tx.commit(opts).expect("commit small value");
     }
 
+    /// Buffered commits share segments, so wait for each to get its own.
+    fn commit_own_segment(
+        engine: &Engine,
+        cf: &cntryl_midge::ColumnFamilyHandle,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        let mut tx = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .expect("begin write tx");
+        tx.put(key.to_vec(), value.to_vec(), None)
+            .expect("put small value");
+        let sequence = tx
+            .commit_with_sequence(WriteOptions::buffered())
+            .expect("commit small value");
+        let published = engine.wait_cloud_durable(sequence, Duration::from_secs(20));
+        assert!(published.expect("wait for the segment"));
+    }
+
     fn wait_for_metrics<F>(
         engine: &Engine,
         timeout: Duration,
@@ -289,13 +308,7 @@ mod cloud_eventual_flush {
 
         for i in 0..(BUFFERED_TEST_GAP - 1) {
             let key = format!("buffered-gap-preflush-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &cf,
-                key.as_bytes(),
-                b"buffered-gap-value",
-                WriteOptions::buffered(),
-            );
+            commit_own_segment(&engine, &cf, key.as_bytes(), b"buffered-gap-value");
         }
 
         let pre_flush_metrics = engine
@@ -314,13 +327,7 @@ mod cloud_eventual_flush {
 
         for i in (BUFFERED_TEST_GAP - 1)..16 {
             let key = format!("buffered-gap-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &cf,
-                key.as_bytes(),
-                b"buffered-gap-value",
-                WriteOptions::buffered(),
-            );
+            commit_own_segment(&engine, &cf, key.as_bytes(), b"buffered-gap-value");
         }
 
         let metrics = wait_for_metrics(&engine, Duration::from_secs(3), |metrics| {
@@ -354,24 +361,12 @@ mod cloud_eventual_flush {
 
         for i in 0..(BUFFERED_TEST_GAP - 1) {
             let key = format!("light-gap-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &light_cf,
-                key.as_bytes(),
-                b"light-gap-value",
-                WriteOptions::buffered(),
-            );
+            commit_own_segment(&engine, &light_cf, key.as_bytes(), b"light-gap-value");
         }
 
         for i in 0..24 {
             let key = format!("busy-gap-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &busy_cf,
-                key.as_bytes(),
-                b"busy-gap-value",
-                WriteOptions::buffered(),
-            );
+            commit_own_segment(&engine, &busy_cf, key.as_bytes(), b"busy-gap-value");
         }
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1186,7 +1181,12 @@ mod cloud_many_families {
                 .unwrap()
                 .map(Result::unwrap)
                 .filter(|entry| entry.file_name().to_string_lossy().starts_with("HISTORY-"))
-                .map(|entry| entry.metadata().unwrap().len())
+                // The engine may retire a page after the listing.
+                .filter_map(|entry| match entry.metadata() {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("observe history: {error}"),
+                })
                 .sum::<u64>()
         };
         let physical = files.values().sum::<u64>() + history_bytes();

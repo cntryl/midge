@@ -127,7 +127,7 @@ fn should_link_the_automatic_flush_to_the_commit_inside_a_host_span() -> MidgeRe
         .any(|event| event.name == "midge.wal.fsync"));
     assert_eq!(
         attribute(commit, "midge.durability").as_deref(),
-        Some("sync")
+        Some("strict")
     );
     assert_eq!(
         attribute(flush, "midge.sst.files_written").as_deref(),
@@ -415,7 +415,7 @@ fn should_export_wal_upload_when_a_cloud_strict_commit_completes() -> MidgeResul
     assert!(metrics
         .points("midge.commit.duration")
         .iter()
-        .any(|point| { point.has("midge.durability", "cloud_strict") && point.count > 0 }));
+        .any(|point| { point.has("midge.durability", "strict") && point.count > 0 }));
     assert!(metrics
         .points("midge.cloud.upload.duration")
         .iter()
