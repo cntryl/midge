@@ -92,7 +92,7 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
         || engine.begin_tx(cf_id, TransactionMode::ReadOnly),
         || {
             assert_eq!(pins.oldest_sequence(), Some(latest));
-            assert_eq!(pins.try_reclamation_horizon(latest), None);
+            assert!(pins.try_reclamation_cut(latest, || 0).is_none());
         },
     )?;
 
@@ -105,7 +105,11 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
         latest
     );
     assert_eq!(pins.oldest_sequence(), None);
-    assert_eq!(pins.try_reclamation_horizon(latest), Some(latest));
+    assert_eq!(
+        pins.try_reclamation_cut(latest, || 0)
+            .map(|cut| cut.horizon),
+        Some(latest)
+    );
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Concurrent snapshot pin registry shared by API threads and the runtime.
 
-use crate::runtime::read_snapshot::{FlushSwitch, SnapshotCell};
+use crate::runtime::read_snapshot::{MemtableSwitch, SnapshotCell};
 use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::types::SnapshotPinSnapshot;
 use dashmap::mapref::entry::Entry;
@@ -86,6 +86,16 @@ struct SnapshotPin {
     reader: Weak<SnapshotCell>,
 }
 
+/// What memory-mode reclamation may drop without changing any reader's results.
+#[derive(Clone, Copy)]
+pub(crate) struct ReclamationCut {
+    /// Not newer than the sequence of any reader.
+    pub(crate) horizon: u64,
+    /// Not later than the read time of any reader: a row that expires after it
+    /// can still be visible.
+    pub(crate) expiry_millis: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct SnapshotPinRegistry {
     active: DashMap<PinId, SnapshotPin, IdBuildHasher>,
@@ -96,11 +106,11 @@ pub(crate) struct SnapshotPinRegistry {
     /// by acquisition token. The compaction horizon must not pass them.
     inflight_floors: DashMap<u64, u64, IdBuildHasher>,
     next_acquisition: std::sync::atomic::AtomicU64,
-    /// Published flushes whose memtable is still alive. A reader that captured
-    /// it before the publication can register after the sweep and takes its
+    /// Replaced memtables that are still alive. A reader that captured one
+    /// before its replacement was published can register after the sweep and takes its
     /// replacement from here. Only the holder of the write lock replaces a
     /// reader's sources. Lock order: this, then `active`.
-    switches: RwLock<Vec<FlushSwitch>>,
+    switches: RwLock<Vec<MemtableSwitch>>,
     /// Test-only step that runs once between the two scans of a horizon
     /// sample, so a test can let a reader start exactly there.
     #[cfg(test)]
@@ -164,7 +174,7 @@ impl SnapshotPinRegistry {
         }
         if !self.switches.read().is_empty() {
             let mut switches = self.switches.write();
-            switches.retain(FlushSwitch::is_live);
+            switches.retain(MemtableSwitch::is_live);
             if let Some(mut pin) = self.active.get_mut(&PinId::Transaction(snapshot_id)) {
                 for switch in switches.iter() {
                     Self::switch_reader(&mut pin, switch, &mut HashMap::new());
@@ -174,12 +184,12 @@ impl SnapshotPinRegistry {
         true
     }
 
-    /// Move every registered reader of a flushed memtable to its table.
-    pub(crate) fn switch_readers(&self, switch: FlushSwitch) {
+    /// Move every registered reader of a replaced memtable to its replacement.
+    pub(crate) fn switch_readers(&self, switch: MemtableSwitch) {
         // Declared first, so a replaced memtable is freed after the lock is released.
         let mut replacements = HashMap::new();
         let mut switches = self.switches.write();
-        switches.retain(FlushSwitch::is_live);
+        switches.retain(MemtableSwitch::is_live);
         for mut pin in self.active.iter_mut() {
             Self::switch_reader(&mut pin, &switch, &mut replacements);
         }
@@ -189,7 +199,7 @@ impl SnapshotPinRegistry {
     /// `replacements` lets readers of the same sources share one replacement.
     fn switch_reader(
         pin: &mut SnapshotPin,
-        switch: &FlushSwitch,
+        switch: &MemtableSwitch,
         replacements: &mut HashMap<usize, crate::runtime::read_snapshot::Replacement>,
     ) {
         let Some(cell) = pin.reader.upgrade() else {
@@ -239,10 +249,10 @@ impl SnapshotPinRegistry {
                 .remove(&PinId::Transaction(snapshot_id))
                 .is_some()
         };
-        // The last reader of a flushed memtable releases its table here.
-        let finished = |switch: &FlushSwitch| !switch.is_live();
+        // The last reader of a replaced memtable releases its replacement here.
+        let finished = |switch: &MemtableSwitch| !switch.is_live();
         if self.switches.read().iter().any(finished) {
-            self.switches.write().retain(FlushSwitch::is_live);
+            self.switches.write().retain(MemtableSwitch::is_live);
         }
         removed
     }
@@ -365,12 +375,26 @@ impl SnapshotPinRegistry {
     /// Sample the horizon while excluding acquisition-to-registration
     /// transitions. Future acquisitions start at or beyond the published
     /// frontier. An acquiring reader may be waiting on the dispatcher.
-    pub(crate) fn try_reclamation_horizon(&self, published: u64) -> Option<u64> {
+    /// `now_millis` is read while no reader is starting, so a later reader has
+    /// a later read time.
+    pub(crate) fn try_reclamation_cut(
+        &self,
+        published: u64,
+        now_millis: impl FnOnce() -> u64,
+    ) -> Option<ReclamationCut> {
         let _guard = self.acquisition.try_write()?;
-        Some(
-            self.sample_oldest_sequence()
-                .map_or(published, |oldest| oldest.min(published)),
-        )
+        let horizon = self
+            .sample_oldest_sequence()
+            .map_or(published, |oldest| oldest.min(published));
+        let expiry_millis = self
+            .active
+            .iter()
+            .filter_map(|pin| Some(pin.reader.upgrade()?.load().read_time_millis))
+            .fold(now_millis(), u64::min);
+        Some(ReclamationCut {
+            horizon,
+            expiry_millis,
+        })
     }
 
     /// The oldest sequence that a registered or a starting reader can use.
