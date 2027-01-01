@@ -4,12 +4,15 @@
 //! Callers must always specify durability policy - there is intentionally no
 //! `Default` implementation.
 
+use std::time::Duration;
+
 /// Write options - MUST be explicitly provided for all commits
 ///
 /// Deliberately no `Default` impl to force explicit choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteOptions {
     mode: WriteMode,
+    admission_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,7 @@ impl WriteOptions {
     fn with_policy(policy: DurabilityPolicy) -> Self {
         Self {
             mode: WriteMode::Policy(policy),
+            admission_timeout: None,
         }
     }
 
@@ -95,6 +99,7 @@ impl WriteOptions {
     pub fn cloud_buffered() -> Self {
         Self {
             mode: WriteMode::CloudBuffered,
+            admission_timeout: None,
         }
     }
 
@@ -117,6 +122,32 @@ impl WriteOptions {
     #[must_use]
     pub fn cloud_strict() -> Self {
         Self::with_policy(DurabilityPolicy::CloudStrict)
+    }
+
+    /// Let a commit wait for room instead of failing at once.
+    ///
+    /// A commit that write pressure refuses is kept until there is room, and
+    /// applied without a second attempt. When `timeout` passes first, it
+    /// returns the usual [`MidgeError::WriteStall`](crate::MidgeError::WriteStall)
+    /// and nothing of it applies later. A refusal that waiting cannot change is
+    /// returned at once.
+    ///
+    /// Conflict checks and assertions are judged when the commit is applied, so
+    /// a commit that waited can fail with `WriteConflict` because of a write
+    /// made while it waited. Waiting commits of one column family are admitted
+    /// in the order they were made and do not hold up other families. A commit
+    /// without a timeout does not wait behind them.
+    ///
+    /// The timeout bounds the wait for admission only, not the commit's
+    /// durability step.
+    #[must_use]
+    pub fn with_admission_timeout(mut self, timeout: Duration) -> Self {
+        self.admission_timeout = Some(timeout);
+        self
+    }
+
+    pub(crate) fn admission_timeout(&self) -> Option<Duration> {
+        self.admission_timeout
     }
 
     /// Get the acknowledgment policy. Cloud-buffered writes report

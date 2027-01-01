@@ -1,12 +1,13 @@
 //! Per-request response routing.
 
-use super::RuntimeResponse;
+use super::pending_commit::{PendingCommit, SubmittedSlot};
+use super::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::{MidgeError, OperationDeadline};
 use crossbeam::channel::{self, Receiver, Sender};
 use dashmap::DashMap;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 const ABANDONED_REQUEST_CAPACITY: usize = 1_024;
@@ -17,6 +18,10 @@ struct PendingRequest {
     request_kind: &'static str,
     registered_at: Instant,
     deadline: Option<OperationDeadline>,
+    /// How long a refused commit may wait for room.
+    admission: Option<OperationDeadline>,
+    /// Set for a commit.
+    commit: Option<PendingCommit>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +71,10 @@ pub(crate) struct ResponseRouter {
     late_responses_total: AtomicU64,
     /// Requests whose caller stopped waiting before a response arrived.
     abandoned_requests_total: AtomicU64,
+    /// Commits whose caller gave up, kept until the runtime answers them: it
+    /// still needs their snapshots to check conflicts.
+    abandoned_commits: Mutex<HashMap<u64, PendingCommit>>,
+    submitted_commits: Arc<AtomicUsize>,
 }
 
 impl ResponseRouter {
@@ -75,6 +84,8 @@ impl ResponseRouter {
             abandoned: Mutex::new(AbandonedRequests::default()),
             late_responses_total: AtomicU64::new(0),
             abandoned_requests_total: AtomicU64::new(0),
+            abandoned_commits: Mutex::new(HashMap::new()),
+            submitted_commits: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -166,9 +177,74 @@ impl ResponseRouter {
                 request_kind,
                 registered_at,
                 deadline,
+                admission: None,
+                commit: None,
             },
         );
         rx
+    }
+
+    /// A place for one more submitted commit, if there is one.
+    pub(crate) fn submitted_slot(&self) -> Option<SubmittedSlot> {
+        SubmittedSlot::take(&self.submitted_commits)
+    }
+
+    pub(crate) fn set_commit(&self, request_id: u64, commit: PendingCommit) {
+        if let Some(mut pending) = self.pending.get_mut(&request_id) {
+            pending.commit = Some(commit);
+        }
+    }
+
+    /// Whether `request_id` is a commit whose caller did not wait for it.
+    pub(crate) fn is_submitted(&self, request_id: u64) -> bool {
+        self.pending.get(&request_id).is_some_and(|pending| {
+            pending
+                .commit
+                .as_ref()
+                .is_some_and(PendingCommit::is_submitted)
+        })
+    }
+
+    /// If `response` applies a commit that still owes durability, return the
+    /// request that confirms it, which has `budget` to answer.
+    pub(crate) fn confirm_after(
+        &self,
+        response: &RuntimeResponse,
+        budget: Duration,
+    ) -> Option<RuntimeMsg> {
+        let mut pending = self.pending.get_mut(&response.request_id())?;
+        let message = pending.commit.as_mut()?.confirm_after(response)?;
+        pending.deadline = Some(OperationDeadline::from_start(Instant::now(), budget));
+        Some(message)
+    }
+
+    /// The later deadline a commit has once its confirmation has started.
+    pub(crate) fn confirmation_deadline(&self, request_id: u64) -> Option<OperationDeadline> {
+        let pending = self.pending.get(&request_id)?;
+        let applied = pending
+            .commit
+            .as_ref()
+            .is_some_and(PendingCommit::is_applied);
+        pending.deadline.filter(|_| applied)
+    }
+
+    fn abandoned_commits(&self) -> std::sync::MutexGuard<'_, HashMap<u64, PendingCommit>> {
+        self.abandoned_commits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Let the registered commit wait for room until `admission`.
+    pub(crate) fn set_admission_deadline(&self, request_id: u64, admission: OperationDeadline) {
+        if let Some(mut pending) = self.pending.get_mut(&request_id) {
+            pending.admission = Some(admission);
+        }
+    }
+
+    pub(crate) fn admission_deadline(&self, request_id: u64) -> Option<OperationDeadline> {
+        self.pending
+            .get(&request_id)
+            .and_then(|pending| pending.admission)
     }
 
     #[cfg(test)]
@@ -194,14 +270,23 @@ impl ResponseRouter {
     /// on its behalf.
     pub(crate) fn deliver(&self, response: RuntimeResponse) -> bool {
         let request_id = response.request_id();
-        if let Some((_, pending)) = self.pending.remove(&request_id) {
+        if let Some((_, mut pending)) = self.pending.remove(&request_id) {
+            let submitted = pending
+                .commit
+                .as_ref()
+                .is_some_and(PendingCommit::is_submitted);
+            let response = match pending.commit.take() {
+                Some(commit) => commit.finish(response),
+                None => response,
+            };
             // Removing the route is the completion ownership claim. A caller
             // that reaches its timeout concurrently observes that the route is
             // gone and receives from the channel instead of returning Timeout.
             // If the receiver was independently dropped, this completion is
             // genuinely late and must still be reflected in telemetry.
             let delivered = pending.response_tx.send(response).is_ok();
-            if !delivered {
+            // A submitted commit's handle may be dropped.
+            if !delivered && !submitted {
                 self.late_responses_total.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     request_id,
@@ -212,6 +297,7 @@ impl ResponseRouter {
             }
             delivered
         } else {
+            drop(self.abandoned_commits().remove(&request_id));
             self.late_responses_total.fetch_add(1, Ordering::Relaxed);
 
             let completed_at = Instant::now();
@@ -274,9 +360,20 @@ impl ResponseRouter {
             .abandoned
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some((_, pending)) = self.pending.remove(&request_id) else {
+        // Held across the removal: an answer that finds the route gone must
+        // also find the commit here, or nothing would release it.
+        let mut commits = self.abandoned_commits();
+        let Some((_, mut pending)) = self.pending.remove(&request_id) else {
             return false;
         };
+        if let Some(mut commit) = pending.commit.take() {
+            commit.abandon();
+            // Once applied, no conflict check is left to run.
+            if !commit.is_applied() {
+                commits.insert(request_id, commit);
+            }
+        }
+        drop(commits);
         let context = AbandonedRequest {
             request_kind: pending.request_kind,
             timeout,
@@ -305,10 +402,12 @@ impl ResponseRouter {
                 .map(|entry| *entry.key())
                 .collect::<Vec<_>>();
             if pending.is_empty() {
+                self.abandoned_commits().clear();
                 return;
             }
             for request_id in pending {
-                if let Some((_, pending)) = self.pending.remove(&request_id) {
+                if let Some((_, mut pending)) = self.pending.remove(&request_id) {
+                    let commit = pending.commit.take();
                     let error = match pending.request_kind {
                         "ManifestCreateColumnFamily" | "ManifestDropColumnFamily" => {
                             MidgeError::OutcomeUnknown(format!(
@@ -327,9 +426,11 @@ impl ResponseRouter {
                         }
                         _ => MidgeError::Internal(message.to_string()),
                     };
-                    let _ = pending
-                        .response_tx
-                        .send(RuntimeResponse::Error { request_id, error });
+                    let mut response = RuntimeResponse::Error { request_id, error };
+                    if let Some(commit) = commit {
+                        response = commit.finish(response);
+                    }
+                    let _ = pending.response_tx.send(response);
                 }
             }
         }
@@ -659,6 +760,8 @@ mod tests {
                 request_kind: "Queue",
                 registered_at: Instant::now(),
                 deadline: None,
+                admission: None,
+                commit: None,
             },
         );
         let completer = Arc::clone(&router);
@@ -684,6 +787,65 @@ mod tests {
             router.late_responses_total(),
             1,
             "a failed boundary send is a late response"
+        );
+    }
+
+    #[test]
+    fn should_release_a_commit_when_its_answer_arrives_while_its_caller_gives_up() {
+        use crate::runtime::pending_commit::{CommitObserver, Confirmation};
+        /// Lets the answer arrive in the middle of the abandonment.
+        struct Held {
+            answer: Sender<()>,
+            answered: Receiver<()>,
+            released: Arc<AtomicUsize>,
+        }
+        impl CommitObserver for Held {
+            fn applied(&self) {}
+            fn answered(&mut self, _: &RuntimeResponse) {}
+            fn abandoned(&mut self) {
+                self.answer.send(()).unwrap();
+                // The answer may have to wait until the abandonment is over.
+                let _ = self.answered.recv_timeout(Duration::from_millis(200));
+            }
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.released.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Arrange
+        let router = ResponseRouter::new();
+        let request_id = 21;
+        let released = Arc::new(AtomicUsize::new(0));
+        let (answer, answer_now) = channel::bounded(1);
+        let (answer_done, answered) = channel::bounded(1);
+        let _receiver = router.register(request_id, "ApplyTransaction");
+        let held = Box::new(Held {
+            answer,
+            answered,
+            released: Arc::clone(&released),
+        });
+        let commit = PendingCommit::new(Confirmation::AtApplication, None, held);
+        router.set_commit(request_id, commit);
+
+        // Act
+        let gave_up = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                answer_now.recv().unwrap();
+                router.complete(RuntimeResponse::Ok { request_id });
+                // The commit, and with it the other end, may be gone by now.
+                let _ = answer_done.send(());
+            });
+            router.abandon(request_id, Duration::ZERO)
+        });
+
+        // Assert
+        assert!(gave_up);
+        assert_eq!(
+            released.load(Ordering::SeqCst),
+            1,
+            "an answered commit must not keep its snapshot"
         );
     }
 

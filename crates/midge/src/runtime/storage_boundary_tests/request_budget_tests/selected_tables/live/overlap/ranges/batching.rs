@@ -50,6 +50,7 @@ fn apply(handle: &RuntimeHandle, ops: Vec<TransactionOp>) -> MidgeResult<()> {
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
         charge: None,
+        admission_timeout: None,
     };
     match handle.send_apply_transaction_and_wait(next_request_id()?, txn)? {
         RuntimeResponse::TransactionApplied { .. } => Ok(()),

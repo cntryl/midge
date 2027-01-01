@@ -1,6 +1,6 @@
 //! Owned spill-source reads on the existing bounded validation worker.
 
-use super::{ValidationCompletion, ValidationTask, FAMILY_CAPTURE_BYTES, MAX_VALIDATION_JOBS};
+use super::{ValidationCompletion, ValidationTask, FAMILY_CAPTURE_BYTES};
 use crate::runtime::actors::wal::{
     SpilledValidationInput, SpilledValidationProof, SpilledValidationSources, ValidationCut,
 };
@@ -97,34 +97,49 @@ impl EventLoop {
         }) {
             return Some(request);
         }
-        if let Err(error) = self.enqueue_spilled_validation(request, &families) {
+        let reservation = match self.reserve_spilled_validation(&request, &families) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.park_or_refuse(request.into_message(), error);
+                return None;
+            }
+        };
+        if let Err(error) = self.enqueue_spilled_validation(request, &families, reservation) {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
         }
         None
+    }
+
+    fn reserve_spilled_validation(
+        &self,
+        request: &SpilledTransactionRequest,
+        families: &HashSet<u32>,
+    ) -> MidgeResult<ResourceReservation> {
+        if self.validation_queue_is_full() {
+            return Err(MidgeError::write_stall(
+                WriteStallReason::QueueFull,
+                "detached transaction validation queue is full".into(),
+            ));
+        }
+        let bytes = spill_retained_bytes(request, &self.state.recent_delete_ranges, families)?;
+        self.pipeline
+            .validation
+            .memory
+            .reserve(bytes, "detached spill validation metadata")
     }
 
     fn enqueue_spilled_validation(
         &mut self,
         request: SpilledTransactionRequest,
         families: &HashSet<u32>,
+        reservation: ResourceReservation,
     ) -> MidgeResult<()> {
-        if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
-            return Err(MidgeError::write_stall(
-                WriteStallReason::QueueFull,
-                "detached transaction validation queue is full".into(),
-            ));
-        }
         let request_id = request.request_id;
-        let bytes = spill_retained_bytes(&request, &self.state.recent_delete_ranges, families)?;
-        let reservation = self
-            .pipeline
-            .validation
-            .memory
-            .reserve(bytes, "detached spill validation metadata")?;
         let job = self.capture_spilled_validation_job(request, families, reservation)?;
         self.pipeline
             .validation
             .submit(request_id, ValidationTask::Spilled(job))?;
+        self.parked.checking(request_id);
         self.note_validation_pass(request_id, families.iter().copied());
         Ok(())
     }

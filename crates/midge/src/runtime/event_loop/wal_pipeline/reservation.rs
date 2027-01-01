@@ -52,7 +52,7 @@ impl EventLoop {
                     receipt,
                 });
             }
-            Err(error) => self.reject_pipeline_message(&message, error),
+            Err(error) => self.reject_pipeline_message(message, error),
         }
         None
     }
@@ -93,7 +93,7 @@ impl EventLoop {
                 }),
             Err(error) => {
                 self.fence_wal_transition(&error, None);
-                self.reject_pipeline_message(&grant.message, error);
+                self.reject_pipeline_message(grant.message, error);
             }
         }
     }

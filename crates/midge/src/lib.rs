@@ -260,11 +260,11 @@ pub use cntryl_midge_core::common::{
 // Engine / Transactions
 pub use cntryl_midge_core::types::ColumnFamilyId;
 pub use engine::{
-    BackupManifest, BackupObject, BackupStorageKind, ColumnFamilyHandle, ConflictPolicy, Engine,
-    EngineMetrics, OrderedScratchCancellation, OrderedScratchLimits, OrderedScratchReader,
-    OrderedScratchRecord, OrderedScratchWriter, PreparationStatus, PreparedReplacement,
-    StorageVerifier, Transaction, TransactionMode, WriterHandoffConfig, WriterState,
-    WriterStateChange,
+    BackupManifest, BackupObject, BackupStorageKind, ColumnFamilyHandle, CommitHandle,
+    ConflictPolicy, Engine, EngineMetrics, OrderedScratchCancellation, OrderedScratchLimits,
+    OrderedScratchReader, OrderedScratchRecord, OrderedScratchWriter, PreparationStatus,
+    PreparedReplacement, StorageVerifier, Transaction, TransactionMode, WriterHandoffConfig,
+    WriterState, WriterStateChange,
 };
 pub use interfaces::{
     DynEngine, DynTransaction, EngineAdministration, EngineApi, ErasedEngine, TransactionApi,
@@ -378,8 +378,8 @@ pub mod prelude {
     /// Use `use midge::prelude::*;` to import the essential types needed
     /// for the standard transaction-based workflow.
     pub use crate::{
-        ColumnFamilyId, ConflictPolicy, Direction, Engine, IteratorState, Key, MidgeError,
-        MidgeResult, OpenOptions, Query, ScanIterator, Storage, Transaction, TransactionMode,
-        Value, WriteOptions,
+        ColumnFamilyId, CommitHandle, ConflictPolicy, Direction, Engine, IteratorState, Key,
+        MidgeError, MidgeResult, OpenOptions, Query, ScanIterator, Storage, Transaction,
+        TransactionMode, Value, WriteOptions,
     };
 }

@@ -225,6 +225,27 @@ impl MemtableGrowthBound {
         size_bound::point_bytes(key, value)
     }
 
+    fn bytes_in(&self, table: &SkipListMemtable) -> usize {
+        self.points
+            .saturating_add(table.range_growth_bound(self.ranges, self.endpoint_bytes))
+    }
+
+    /// Room for this growth now, without taking it. A family without a
+    /// memtable is left to [`Self::reserve`] to report.
+    pub(crate) fn probe(
+        &self,
+        state: &RuntimeState,
+        family: u32,
+    ) -> MidgeResult<Option<ResourceReservation>> {
+        let (Some(engine), Some(family)) = (&state.memory, state.get_cf(family)) else {
+            return Ok(None);
+        };
+        engine
+            .memtables
+            .reserve(self.bytes_in(&family.memtable), "pending memtable growth")
+            .map(Some)
+    }
+
     pub(crate) fn reserve(
         self,
         state: &mut RuntimeState,
@@ -244,9 +265,7 @@ impl MemtableGrowthBound {
                 MidgeError::InvalidArgument(format!("column family {family} does not exist"))
             })?
             .memtable;
-        let bytes = self
-            .points
-            .saturating_add(table.range_growth_bound(self.ranges, self.endpoint_bytes));
+        let bytes = self.bytes_in(table);
         match engine.memtables.reserve(bytes, "pending memtable growth") {
             Ok(memory) => Ok(Some(MemtableGrowth {
                 table: Arc::clone(table),

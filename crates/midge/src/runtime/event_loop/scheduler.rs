@@ -34,6 +34,10 @@ impl EventLoop {
             return true;
         }
 
+        if self.parked_commit_timeout() == Some(Duration::ZERO) {
+            return true;
+        }
+
         if self.publication.verification_barrier.token.is_some() {
             // Verification freezes layout maintenance, but group-commit fsync
             // does not change the layout being verified.
@@ -123,6 +127,7 @@ impl EventLoop {
         // terminal authority even when no worker completion can arrive.
         let authority_poll = (!self.pipeline.write_stall_waiters.is_empty()
             || self.settle.has_waiters()
+            || !self.parked.is_empty()
             || !self.publication.flush_barrier_waiters.is_empty()
             || !self.pipeline.durability.flush_waits().is_empty())
         .then_some(Duration::from_millis(100));
@@ -135,6 +140,7 @@ impl EventLoop {
                 self.batched_sync_deadline_timeout(),
                 self.buffered_sync_timeout(),
                 authority_poll,
+                self.parked_commit_timeout(),
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
             .into_iter()
@@ -147,6 +153,7 @@ impl EventLoop {
             self.buffered_sync_timeout(),
             self.retry_deadlines().min(),
             authority_poll,
+            self.parked_commit_timeout(),
             CompactionCoordinator::manual_compaction_wait_timeout(self),
         ]
         .into_iter()
@@ -332,6 +339,7 @@ impl EventLoop {
         }
         self.restore_publication_deferred_message();
         self.process_pending_message(msg_rx);
+        self.release_submission_turns();
         self.background_progress(Some(msg_rx));
     }
 
@@ -509,6 +517,16 @@ impl EventLoop {
             self.restore_publication_deferred_message();
             if let Some(outcome) = self.process_pending_message(msg_rx) {
                 if outcome == HandleOutcome::Break {
+                    break;
+                }
+                continue;
+            }
+
+            // Before anything can block: what an answer or an admission made
+            // due.
+            self.release_submission_turns();
+            if let Some(message) = self.next_due_confirmation() {
+                if RuntimeDispatcher::handle(self, message, msg_rx) == HandleOutcome::Break {
                     break;
                 }
                 continue;

@@ -40,6 +40,7 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: cntryl_midge_core::types::ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
     assert!(matches!(
         handle.send_apply_transaction_and_wait(730_001, submission(b"seed"))?,
@@ -922,8 +923,22 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
     let (_runtime, mut handle) = Runtime::new();
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
-    let coordinator = crate::engine::IngestCoordinator::new(0);
+    let coordinator = Arc::new(crate::engine::IngestCoordinator::new(0));
+    let release = || crate::engine::api::CommitRelease {
+        pins: Arc::clone(&handle.snapshot_pins),
+        snapshot_id: 0,
+        guard: None,
+        diagnostics: Arc::clone(&handle.diagnostics),
+        coordinator: Arc::clone(&coordinator),
+        latency: None,
+        applied_at: None,
+    };
     let submit = || {
+        let commit = crate::runtime::PendingCommit::new(
+            crate::runtime::Confirmation::AtApplication,
+            None,
+            Box::new(release()),
+        );
         coordinator.submit_ops(
             &handle,
             TransactionSubmission {
@@ -936,8 +951,9 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
                 durability_policy: Some(DurabilityPolicy::Batched),
                 start_sequence: None,
                 conflict_policy: ConflictPolicy::LastWriteWins,
+                admission_timeout: None,
             },
-            false,
+            commit,
         )
     };
     thread::scope(|scope| {
@@ -951,13 +967,21 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
             op_count: 1,
             write_stall_hint: true,
         });
-        assert_eq!(first.join().unwrap().unwrap(), 1);
+        let sent = first.join().unwrap().unwrap();
+        assert!(matches!(
+            handle.wait_commit(&sent),
+            Ok(RuntimeResponse::TransactionApplied {
+                last_sequence: 1,
+                ..
+            })
+        ));
     });
 
     // Act
     let rejected = submit();
 
     // Assert
+    let rejected = rejected.map(drop);
     assert!(
         matches!(&rejected, Err(MidgeError::WriteStall(stall))
             if stall.reason() == cntryl_midge_core::common::WriteStallReason::Deferred && stall.family() == Some(0) && stall.message() == "write stalled for CF 0"),
@@ -1022,6 +1046,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act
@@ -1059,6 +1084,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
             start_sequence: 0,
             conflict_policy: ConflictPolicy::LastWriteWins,
             caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+            admission_timeout: None,
         },
     );
     assert!(matches!(spilled, Err(MidgeError::WriteStall(_))));
@@ -1504,6 +1530,7 @@ fn should_answer_outcome_unknown_for_pending_apply_transaction_given_event_loop_
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act
@@ -1587,6 +1614,7 @@ fn should_finish_accepted_transaction_given_caller_times_out_before_event_loop_r
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let caller = thread::spawn(move || {
@@ -2266,6 +2294,7 @@ fn should_bound_routed_transaction_response_when_runtime_accepts_without_respond
         durability_policy: None,
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act
@@ -2402,6 +2431,7 @@ fn should_count_abandoned_request_given_routed_transaction_when_caller_times_out
         durability_policy: None,
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act

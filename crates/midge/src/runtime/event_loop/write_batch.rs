@@ -181,6 +181,7 @@ impl EventLoop {
             self.pipeline.write_stall_waiters.column_families();
 
         self.wake_settle_waiters_for_terminal_fencing();
+        self.progress_parked_commits();
         for cf_id in cf_ids {
             if self.check_lease_health().is_ok() && self.should_stall_writes(cf_id) {
                 continue;
@@ -383,6 +384,7 @@ impl EventLoop {
                 self.finish_drained_write(request_id, Err(error));
                 return 1;
             }
+            PrepareOutcome::Parked => return 1,
         }
 
         let collect_window = coalescing_key.collect_window(msg_rx.is_empty());
@@ -551,6 +553,7 @@ impl EventLoop {
                         batch.deferred_error = Some((request_id, error));
                         false
                     }
+                    PrepareOutcome::Parked => true,
                 }
             }
             // Anything that is not another coalescable `ApplyTransaction` ends the
@@ -760,8 +763,11 @@ impl EventLoop {
 
         let request_id = request.request_id;
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
-        if let Err(error) = self.admit_transaction(&touched_cfs) {
-            return PrepareOutcome::Error { request_id, error };
+        if let Err(error) = self
+            .admit_transaction(&touched_cfs)
+            .and_then(|()| self.admit_waiting_commit(request_id, &touched_cfs, &request.ops))
+        {
+            return self.park_or_fail(request, error);
         }
         match self.prepare_coalesced_cloud_memtables(
             &request.ops,
@@ -770,11 +776,12 @@ impl EventLoop {
         ) {
             Ok(true) => {}
             Ok(false) => return PrepareOutcome::Fallback(request),
-            Err(error) => return PrepareOutcome::Error { request_id, error },
+            Err(error) => return self.park_or_fail(request, error),
         }
         if self.validation_would_defer(&request) {
             return PrepareOutcome::Fallback(request);
         }
+        self.commit_admitted(request_id);
         if Self::validates_against_earlier_writes(&request) {
             staged_writes.cover(earlier);
         }
@@ -804,6 +811,20 @@ impl EventLoop {
         }
     }
 
+    /// A refusal that cannot wait ends the group, as any failed member does.
+    fn park_or_fail(
+        &mut self,
+        request: ApplyTransactionRequest,
+        error: MidgeError,
+    ) -> PrepareOutcome {
+        let request_id = request.request_id;
+        if self.waits_until(request_id, &error).is_none() {
+            return PrepareOutcome::Error { request_id, error };
+        }
+        self.park_or_refuse(request.into_message(), error);
+        PrepareOutcome::Parked
+    }
+
     /// Whether commit validation reads what the rest of the group wrote.
     fn validates_against_earlier_writes(request: &ApplyTransactionRequest) -> bool {
         !request.assertions.is_empty()
@@ -817,6 +838,49 @@ impl EventLoop {
                     }
                 )
             })
+    }
+
+    /// A commit that may wait for room is not refused on the pressure hint
+    /// before it is submitted, so admission asks the same question. It also
+    /// asks for the memtable memory of an in-memory database, which otherwise
+    /// refuses inside the append, after the request is consumed.
+    pub(super) fn admit_waiting_commit(
+        &mut self,
+        request_id: u64,
+        touched_cfs: &[cntryl_midge_core::types::ColumnFamilyId],
+        ops: &[crate::runtime::TransactionOp],
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        if self.routing.router.admission_deadline(request_id).is_none() {
+            return Ok(());
+        }
+        for &cf_id in touched_cfs {
+            let pressure = self.ingest_pressure(cf_id)?;
+            if pressure != 0 {
+                return Err(crate::runtime::ingest_stall_error(cf_id, pressure));
+            }
+        }
+        if !self.state.is_memory_mode() {
+            return Ok(());
+        }
+        let mut families = std::collections::BTreeMap::new();
+        for op in ops {
+            families
+                .entry(crate::runtime::transaction_spill::op_cf_id(op))
+                .or_insert_with(crate::runtime::memory::MemtableGrowthBound::default)
+                .add(op);
+        }
+        // Held together until all of them fit.
+        let held = families
+            .iter()
+            .map(|(&family, growth)| growth.probe(&self.state, family))
+            .collect::<cntryl_midge_core::common::MidgeResult<Vec<_>>>();
+        match held {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.state.memtable_admission_blocked = true;
+                Err(error)
+            }
+        }
     }
 
     /// Dispatch and drain share the same checks. A drained write must still
@@ -850,18 +914,25 @@ impl EventLoop {
         let Some(request) = self.prepare_detached_validation(request) else {
             return;
         };
-        let request_id = request.request_id;
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
         if let Err(error) = self
             .admit_transaction(&touched_cfs)
+            .and_then(|()| {
+                self.admit_waiting_commit(request.request_id, &touched_cfs, &request.ops)
+            })
             .and_then(|()| self.prepare_cloud_transaction_memtables(&request.ops))
         {
-            self.finish_drained_write(request_id, Err(error));
+            if self.waits_until(request.request_id, &error).is_some() {
+                self.park_or_refuse(request.into_message(), error);
+            } else {
+                self.finish_drained_write(request.request_id, Err(error));
+            }
             return;
         }
         let Some(request) = self.prepare_detached_validation(request) else {
             return;
         };
+        self.commit_admitted(request.request_id);
         if !request.ops.is_empty() {
             if let Some(key) = self.transaction_coalescing_key(&request) {
                 if self.supports_detached_commit(key.durability_policy) {
@@ -1062,6 +1133,8 @@ enum PrepareOutcome {
         caller: cntryl_midge_core::telemetry::CallerSpan,
     },
     Fallback(ApplyTransactionRequest),
+    /// Refused at admission, and kept until there is room.
+    Parked,
     Error {
         request_id: u64,
         error: MidgeError,

@@ -1101,8 +1101,10 @@ impl RuntimeState {
         self.column_families.get_mut(&cf_id)
     }
 
-    /// Refuse a conflict check that needs dropped history. Only a commit whose
-    /// caller already gave up, and so released its snapshot, can be that old.
+    /// Refuse a conflict check that needs dropped history. The runtime holds a
+    /// commit's snapshot registration until it has answered the commit, even
+    /// when its caller gave up or dropped its handle, so no commit should be
+    /// that old. This keeps a mistake there from passing a conflict.
     pub(crate) fn ensure_conflict_history(
         &self,
         cf_id: u32,

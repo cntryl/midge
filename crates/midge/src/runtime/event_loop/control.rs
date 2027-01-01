@@ -25,15 +25,12 @@ impl EventLoop {
         self.respond(request_id, RuntimeResponse::Ok { request_id });
     }
 
-    pub(super) fn handle_check_write_stall(
+    /// The write pressure that refuses writes to `cf_id` before they are
+    /// submitted, after giving back what can be given back now.
+    pub(super) fn ingest_pressure(
         &mut self,
-        request_id: u64,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
-    ) {
-        if let Err(error) = self.check_lease_health() {
-            self.respond(request_id, RuntimeResponse::Error { request_id, error });
-            return;
-        }
+    ) -> cntryl_midge_core::common::MidgeResult<u8> {
         if self.state.is_memory_mode() && !self.wal_group_in_flight() {
             self.reclaim_in_memory_versions();
         }
@@ -49,12 +46,28 @@ impl EventLoop {
                 || !self.pipeline.deferred_flush_results.is_empty())
         {
             self.drain_flush_worker_results();
-            if let Err(error) = self.check_lease_health() {
+            self.check_lease_health()?;
+            pressure_mask = self.write_pressure_mask(cf_id);
+        }
+        Ok(pressure_mask)
+    }
+
+    pub(super) fn handle_check_write_stall(
+        &mut self,
+        request_id: u64,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+    ) {
+        if let Err(error) = self.check_lease_health() {
+            self.respond(request_id, RuntimeResponse::Error { request_id, error });
+            return;
+        }
+        let pressure_mask = match self.ingest_pressure(cf_id) {
+            Ok(pressure_mask) => pressure_mask,
+            Err(error) => {
                 self.respond(request_id, RuntimeResponse::Error { request_id, error });
                 return;
             }
-            pressure_mask = self.write_pressure_mask(cf_id);
-        }
+        };
         self.respond(
             request_id,
             RuntimeResponse::WriteStallStatus {

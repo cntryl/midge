@@ -11,6 +11,16 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Added
 
+- `Transaction::submit` hands a commit to the engine and returns a
+  `CommitHandle` without waiting. One thread can have many commits in flight,
+  sharing syncs and uploads; those of one column family are applied in the
+  order submitted. Dropping the handle cancels nothing. At most 1024 submitted
+  commits may be unanswered (#1583).
+- `WriteOptions::with_admission_timeout(duration)` lets a commit wait for room
+  instead of failing at once. It is applied without a second attempt when room
+  appears in time, and otherwise returns the usual `WriteStall`, with nothing of
+  it left to apply. Waiting commits of one column family do not hold up others
+  (#1582).
 - `Transaction::staged_bytes()` and `Engine::max_transaction_bytes()`. A
   transaction within the limit is never refused for its size, so a bulk writer
   can split its work before a commit fails (#1585).
