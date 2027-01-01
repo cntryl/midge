@@ -9,7 +9,8 @@ use crossbeam::channel::{Receiver, TryRecvError};
 pub(super) struct PendingGrant {
     message: RuntimeMsg,
     expected: SelectedWalPrefix,
-    pub(super) receipt: Receiver<MidgeResult<SelectedWalPrefix>>,
+    /// `None` while the control owner's queue had no room for the request.
+    pub(super) receipt: Option<Receiver<MidgeResult<SelectedWalPrefix>>>,
 }
 
 impl EventLoop {
@@ -37,14 +38,15 @@ impl EventLoop {
             .wal_transition
             .ensure_ready()
             .and_then(|()| self.check_accepted_work_authority())
-            .and_then(|()| {
-                self.state
-                    .wal
-                    .cloud_owner()
-                    .ok_or_else(|| MidgeError::Fenced("missing cloud grant owner".into()))?
-                    .reserve(expected.sequence_limit, expected.segment_id)
-            });
-        match result {
+            .and_then(|()| self.request_cache_grant(expected));
+        // A busy control owner, for example during a slow upload, says nothing
+        // about this write. It keeps its place and asks again.
+        let receipt = match result {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(MidgeError::Busy(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        match receipt {
             Ok(receipt) => {
                 self.pipeline.wal_commits.grant = Some(PendingGrant {
                     message,
@@ -57,11 +59,38 @@ impl EventLoop {
         None
     }
 
+    fn request_cache_grant(
+        &self,
+        expected: SelectedWalPrefix,
+    ) -> MidgeResult<Receiver<MidgeResult<SelectedWalPrefix>>> {
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::refuse_grant_request", |_| {
+            Err(MidgeError::Busy("failpoint: control queue full".into()))
+        });
+        self.state
+            .wal
+            .cloud_owner()
+            .ok_or_else(|| MidgeError::Fenced("missing cloud grant owner".into()))?
+            .reserve(expected.sequence_limit, expected.segment_id)
+    }
+
     pub(super) fn progress_cache_grant(&mut self) {
         let Some(grant) = self.pipeline.wal_commits.grant.take() else {
             return;
         };
-        let result = match grant.receipt.try_recv() {
+        let Some(receipt) = &grant.receipt else {
+            // The prefix may have moved on, so work out the grant again.
+            if let Some(message) = self.gate_cache_grant(grant.message) {
+                self.pipeline
+                    .wal_commits
+                    .deferred
+                    .push_front(DeferredMutation {
+                        message,
+                        reservation: None,
+                    });
+            }
+            return;
+        };
+        let result = match receipt.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
                 self.pipeline.wal_commits.grant = Some(grant);

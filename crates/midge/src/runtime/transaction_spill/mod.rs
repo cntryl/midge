@@ -289,6 +289,7 @@ struct SpillRun {
     range_path: FsPath,
     record_count: usize,
     max_operation_bytes: usize,
+    max_key_bytes: usize,
     frame_limit: usize,
     /// Smallest and largest primary key in the run; point probes outside the
     /// bounds cannot hit and skip the run.
@@ -965,11 +966,17 @@ impl TransactionOpSource {
         let mut decoder = 0;
         for run in &self.runs {
             worker_row = worker_row.max(run.max_operation_bytes);
-            decoder = decoder.max(if run.range_count == 0 {
-                run.max_operation_bytes
+            // Checking the sparse index compares two adjacent keys. A single
+            // row has one index key, and no other row to decode.
+            decoder = decoder.max(if self.op_count == 1 {
+                run.max_key_bytes
             } else {
-                run.frame_limit
+                run.max_operation_bytes
+                    .max(run.max_key_bytes.saturating_mul(2))
             });
+            if run.range_count != 0 {
+                decoder = decoder.max(run.frame_limit);
+            }
         }
         let decode_bytes = worker_row.saturating_add(decoder).saturating_add(64 * 1024);
         let append_bytes = self

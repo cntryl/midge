@@ -196,6 +196,55 @@ fn should_keep_writes_in_order_when_a_cloud_grant_is_pending() -> MidgeResult<()
     )
 }
 
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_apply_writes_in_order_when_the_control_queue_has_no_room_for_a_grant() -> MidgeResult<()>
+{
+    // Arrange
+    let scenario = fail::FailScenario::setup();
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let (shared, genesis) = control(Arc::new(CloudStorage::new(fixture.backend(), "db".into())));
+    let (_arm, armed) = bounded(1);
+    let (server, _held) = paused_writer(&fixture, Pause::Control(armed));
+    let (_runtime, handle) = start_writer(&fixture, &server)?;
+    // Five transactions consume fifteen of the sixteen initial IDs.
+    for _ in 0..5 {
+        put(&handle, b"initial", DurabilityPolicy::Strict)?;
+    }
+    fail::cfg("midge::cloud::refuse_grant_request", "return").unwrap();
+
+    // Act
+    let first = queue_put(&handle, b"first")?;
+    let second = queue_put(&handle, b"second")?;
+    wait_for_runtime_turn(&handle)?;
+    let pending = (first.try_recv(), second.try_recv());
+    fail::remove("midge::cloud::refuse_grant_request");
+    let commits = [first, second].map(|receipt| match receipt.recv_timeout(TIMEOUT).unwrap() {
+        RuntimeResponse::TransactionApplied { last_sequence, .. } => last_sequence,
+        other => panic!("unexpected transaction response {other:?}"),
+    });
+    handle.shutdown(TIMEOUT)?;
+    scenario.teardown();
+
+    // Assert
+    assert!(
+        matches!(
+            pending,
+            (Err(TryRecvError::Empty), Err(TryRecvError::Empty))
+        ),
+        "{pending:?}"
+    );
+    assert!(genesis.sequence_limit < commits[0] && commits[0] < commits[1]);
+    verify_released_rows(
+        &fixture,
+        &shared,
+        &[
+            (b"first".to_vec(), commits[0]),
+            (b"second".to_vec(), commits[1]),
+        ],
+    )
+}
+
 #[test]
 fn should_refuse_a_queued_old_id_when_the_family_drop_reply_follows_remote_selection(
 ) -> MidgeResult<()> {

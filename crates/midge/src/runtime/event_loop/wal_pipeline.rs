@@ -21,6 +21,8 @@ mod reservation;
 
 pub(super) const MAX_INFLIGHT_GROUP_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_DEFERRED_CALLERS: usize = 128;
+/// How soon to ask a busy control owner for a sequence grant again.
+const GRANT_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 struct PendingGroup {
     batch: CoalescedTransactionBatch,
@@ -109,7 +111,7 @@ impl WalCommitPipeline {
             return family.receipt.as_ref().map(|receipt| select.recv(receipt));
         }
         if let Some(grant) = &self.grant {
-            return Some(select.recv(&grant.receipt));
+            return grant.receipt.as_ref().map(|receipt| select.recv(receipt));
         }
         let io = self.pending.as_ref()?.io.as_ref()?;
         Some(io.register_receipt(select))
@@ -121,6 +123,9 @@ impl WalCommitPipeline {
                 .receipt
                 .is_none()
                 .then(|| family.deadline.remaining());
+        }
+        if let Some(grant) = &self.grant {
+            return grant.receipt.is_none().then_some(GRANT_RETRY_DELAY);
         }
         let group = self.pending.as_ref()?;
         // After fencing, the group still owns its writer until terminal completion.

@@ -1064,3 +1064,56 @@ fn should_keep_a_large_transaction_in_memory_when_the_database_has_no_wal() -> M
     assert!(!intents.has_spills());
     Ok(())
 }
+
+#[test]
+fn should_read_every_row_for_the_wal_when_its_memory_is_reserved_up_front() -> MidgeResult<()> {
+    const LARGE: usize = 200 * 1024;
+    // Two index keys need a run of more than sixteen rows.
+    for (rows, key_bytes, value_bytes) in [
+        (48, LARGE, None),
+        (48, 16, Some(LARGE)),
+        (1, 16, Some(8 * LARGE)),
+        (1, LARGE, Some(LARGE)),
+        (1, LARGE, None),
+    ] {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let pool_bytes = if rows == 1 { 16 } else { 5 * 1024 * 1024 };
+        let pool = Arc::new(TransactionMemoryPool::new(pool_bytes));
+        let mut writes = TransactionWriteSet::new(pool, &root_at(directory.path()), false, 1);
+        for row in 0..rows {
+            let key = Bytes::from(vec![row; key_bytes]);
+            writes.push(match value_bytes {
+                None => TransactionOp::Delete { cf_id: 0, key },
+                Some(bytes) => TransactionOp::Put {
+                    cf_id: 0,
+                    key,
+                    value: Bytes::from(vec![row; bytes]),
+                    ttl_seconds: None,
+                    insert_only: false,
+                },
+            })?;
+        }
+        let source = writes.take_source();
+        let wal = ResourceBudget::new(source.streaming_memory_bound()?);
+        let (reservation, memory) = source.reserve_append_workspace(&wal)?;
+
+        // Act: the WAL worker can hold the previous row while the next is read.
+        let mut held = None;
+        let mut read = 0;
+        let result = source.for_each_bounded(Some(&memory), |_, op| {
+            read += 1;
+            held = Some(op);
+            Ok(())
+        });
+
+        // Assert
+        assert!(result.is_ok(), "{rows} rows, {key_bytes}: {result:?}");
+        assert_eq!(read, rows);
+        let row = key_bytes + value_bytes.unwrap_or(0);
+        if rows == 1 {
+            assert!(reservation.bytes() <= 4 * row + 128 * 1024, "{key_bytes}");
+        }
+    }
+    Ok(())
+}
