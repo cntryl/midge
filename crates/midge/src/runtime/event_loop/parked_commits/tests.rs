@@ -417,3 +417,33 @@ fn should_keep_the_loop_awake_when_a_refusal_gives_the_next_submission_its_turn(
     answer(&mut event_loop, &second);
     Ok(())
 }
+
+#[test]
+fn should_answer_at_its_own_deadline_when_the_earlier_submission_parks_later() -> MidgeResult<()> {
+    // Arrange: the earlier one is still being checked when the next arrives.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = stalled()?;
+    let start = event_loop.state.applied_sequence;
+    let hour = Some(Duration::from_hours(1));
+    let first = submit_with_handle(&mut event_loop, write(1, b"k", Some(start)), hour);
+    assert!(event_loop.parked.is_empty(), "parked too early");
+
+    // Act
+    let brief = Some(Duration::from_millis(50));
+    let second = submit_with_handle(&mut event_loop, write(2, b"k", None), brief);
+    let second = answer(&mut event_loop, &second);
+
+    // Assert
+    assert!(
+        matches!(
+            &second,
+            RuntimeResponse::Error {
+                error: MidgeError::WriteStall(_),
+                ..
+            }
+        ),
+        "{second:?}"
+    );
+    assert!(first.is_empty(), "the earlier commit still waits");
+    Ok(())
+}

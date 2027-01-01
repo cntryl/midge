@@ -79,6 +79,29 @@ impl SubmissionOrder {
         });
     }
 
+    /// Take the commits that wait here behind `request_id` and that `chosen`
+    /// names, to be parked as well. They keep their places.
+    fn take_behind(&self, request_id: u64, chosen: impl Fn(u64) -> bool) -> Vec<RuntimeMsg> {
+        let mut order = self.0.borrow_mut();
+        let mut later = order.entries.range_mut(request_id..);
+        let Some((_, ahead)) = later.next().filter(|(id, _)| **id == request_id) else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        for (&id, entry) in later {
+            if matches!(entry.turn, Turn::Waiting(_))
+                && entry.families.overlaps(&ahead.families)
+                && chosen(id)
+            {
+                let turn = std::mem::replace(&mut entry.turn, Turn::Parked);
+                if let Turn::Waiting(message) = turn {
+                    taken.push(*message);
+                }
+            }
+        }
+        taken
+    }
+
     fn keep(&self, request_id: u64, families: Families, message: RuntimeMsg) {
         let entry = Entry {
             families,
@@ -136,6 +159,14 @@ impl EventLoop {
             self.submission_order
                 .park(request_id, Families::of_message(message));
         }
+    }
+
+    /// Take the submitted commits behind a parked one whose own admission
+    /// deadlines nobody would watch here.
+    pub(super) fn take_timed_submissions_behind(&self, request_id: u64) -> Vec<RuntimeMsg> {
+        self.submission_order.take_behind(request_id, |id| {
+            self.routing.router.admission_deadline(id).is_some()
+        })
     }
 
     /// Queue the commits whose turn has come.

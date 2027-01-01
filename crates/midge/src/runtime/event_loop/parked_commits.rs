@@ -169,6 +169,11 @@ impl EventLoop {
             return;
         };
         self.keep_submission_place(request_id, &message);
+        let behind = self
+            .take_timed_submissions_behind(request_id)
+            .into_iter()
+            .map(|message| (message, error.replay()))
+            .collect::<Vec<_>>();
         let mut commits = self.parked.0.borrow_mut();
         let retried = commits.entries.contains_key(&request_id);
         let retry_at = Instant::now()
@@ -189,6 +194,10 @@ impl EventLoop {
                 deadline,
             },
         );
+        drop(commits);
+        for (message, refusal) in behind {
+            self.park_or_refuse(message, refusal);
+        }
     }
 
     /// The refusal to park with, when `request_id` asked to wait and an earlier
