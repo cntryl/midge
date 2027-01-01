@@ -5,6 +5,7 @@
 
 use super::frontiers::{FamilyFrontier, FlushFrontiers};
 use super::ManifestEdit;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -333,7 +334,8 @@ impl Manifest {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
+                cntryl_midge_core::common::MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "column family id space exhausted".to_string(),
                 )
             })

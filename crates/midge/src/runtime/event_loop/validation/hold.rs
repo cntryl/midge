@@ -15,6 +15,7 @@ use crate::runtime::event_loop::EventLoop;
 use crate::runtime::transaction_spill::op_cf_id;
 use crate::runtime::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
+use cntryl_midge_core::common::WriteStallReason;
 use std::collections::{HashMap, HashSet};
 
 /// Passes a check may lose to other writers before it holds its families.
@@ -175,7 +176,8 @@ impl EventLoop {
             request_id,
             RuntimeResponse::Error {
                 request_id,
-                error: MidgeError::WriteStall(
+                error: MidgeError::write_stall(
+                    WriteStallReason::Deferred,
                     "too many writes wait for a commit check of their column family".into(),
                 ),
             },

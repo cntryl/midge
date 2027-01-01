@@ -61,7 +61,7 @@ pub enum CloudError {
     Protocol(String),
     /// A local read reservation refused admission before the backend request
     /// was submitted. This is not a provider quota or an uncertain I/O result.
-    LocalReadAdmission(String),
+    LocalReadAdmission(Box<cntryl_midge_core::ResourceLimit>),
 }
 
 impl CloudError {
@@ -163,8 +163,9 @@ pub fn contextualize_operation_error(
     let message = format!("{context}: {error}");
     if deadline.is_expired() || error.is_timeout() {
         cntryl_midge_core::MidgeError::Timeout(message)
-    } else if matches!(error, CloudError::LocalReadAdmission(_)) {
-        cntryl_midge_core::MidgeError::ResourceLimit(message)
+    } else if let CloudError::LocalReadAdmission(limit) = error {
+        let context = format!("{context}: local read admission");
+        (**limit).clone().with_context(context).into()
     } else {
         cntryl_midge_core::MidgeError::Internal(message)
     }

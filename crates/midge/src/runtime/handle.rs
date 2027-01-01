@@ -6,6 +6,7 @@ use super::{
     RuntimeLifecycleState, RuntimeMsg, RuntimeResponse, RuntimeTransactionGuard,
     SpilledTransactionSubmission, TransactionSubmission,
 };
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::selection::remote::CloudReadLease;
 use crossbeam::channel::Sender;
@@ -71,7 +72,10 @@ impl RuntimeHandle {
                     );
                 }
                 drop(message);
-                MidgeError::WriteStall("runtime request queue is full".to_string())
+                MidgeError::write_stall(
+                    WriteStallReason::Deferred,
+                    "runtime request queue is full".to_string(),
+                )
             }
             crossbeam::channel::TrySendError::Disconnected(message) => {
                 drop(message);
@@ -868,5 +872,5 @@ fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8)
         message.push_str(" due to ");
         message.push_str(&reasons.join(", "));
     }
-    MidgeError::WriteStall(message)
+    MidgeError::write_stall(WriteStallReason::Deferred, message)
 }

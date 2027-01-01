@@ -7,6 +7,7 @@ use super::{
 };
 use crate::runtime::actors::flush::{CloudFlushTask, FlushActor, FlushIdentity, FlushWorkerResult};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_durability::metadata::accounting::Origin;
 use cntryl_midge_durability::selection::remote::{CheckpointReplay, CloudFlush};
 use std::time::Instant;
@@ -51,7 +52,10 @@ pub(super) fn publish(
             sequence,
         };
         state.next_flush_id = state.next_flush_id.checked_add(1).ok_or_else(|| {
-            MidgeError::ResourceLimit("recovery flush identities exhausted".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "recovery flush identities exhausted".into(),
+            )
         })?;
         let task = CloudFlushTask {
             identity,

@@ -1,5 +1,6 @@
 //! Concurrent snapshot pin registry shared by API threads and the runtime.
 
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::types::SnapshotPinSnapshot;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -197,7 +198,8 @@ impl SnapshotPinRegistry {
                 current.checked_add(1)
             })
             .map_err(|_| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
+                cntryl_midge_core::common::MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "validation pin identity space exhausted".into(),
                 )
             })?;

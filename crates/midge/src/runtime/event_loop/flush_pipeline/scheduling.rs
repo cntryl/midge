@@ -1,5 +1,6 @@
 use super::{Arc, EventLoop, FlushIdentity, FlushWorkerResult, Origin};
 use crate::runtime::event_loop::coordination::{ManifestPublicationOwner, PublicationTurn};
+use cntryl_midge_core::common::{ResourceLimitReason, WriteStallReason};
 use cntryl_midge_table::memtable::size_bound::flush_staging_bytes;
 
 impl EventLoop {
@@ -76,9 +77,10 @@ impl EventLoop {
                 m.record_write_stall_memory();
             });
             self.refresh_write_stall_timing();
-            return Err(cntryl_midge_core::common::MidgeError::WriteStall(format!(
-                "immutable memtable queue is full for column family {cf_id}"
-            )));
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::Deferred,
+                format!("immutable memtable queue is full for column family {cf_id}"),
+            ));
         }
 
         let open_segment = self.state.wal.open_segment();
@@ -103,7 +105,8 @@ impl EventLoop {
             .state
             .track_new_immutable_flush_for(cf_id, Arc::clone(&frozen), sequence, origin)
             .ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
+                cntryl_midge_core::common::MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "flush identity space exhausted".to_string(),
                 )
             })?;

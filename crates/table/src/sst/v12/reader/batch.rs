@@ -6,6 +6,7 @@ use super::{
 };
 use crate::sst::data_block::DataBlockLayout;
 use crate::sst::rows::merge_point_run_in_layout;
+use cntryl_midge_core::common::ResourceLimitReason;
 use std::sync::Arc;
 
 mod frames;
@@ -206,5 +207,8 @@ impl Reader<'_> {
 }
 
 fn route_allocation_error() -> MidgeError {
-    MidgeError::ResourceLimit("V12 batch route allocation".into())
+    MidgeError::resource_limit(
+        ResourceLimitReason::Other,
+        "V12 batch route allocation".into(),
+    )
 }

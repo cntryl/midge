@@ -2,6 +2,7 @@
 //! flags byte. Expiration occupies eight bytes only when present. The data
 //! block's restart trailer is defined in `data_block`.
 
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::EntryType;
 
@@ -20,7 +21,7 @@ pub fn validate_entry_size(key_len: usize, value_len: usize) -> MidgeResult<()> 
         .and_then(|n| n.checked_add(value_len))
         .is_none_or(|size| size > cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE)
     {
-        return Err(MidgeError::ResourceLimit(format!(
+        return Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
             "SST entry with {key_len} key bytes and {value_len} value bytes exceeds the 64 MiB decoded block limit"
         )));
     }
@@ -130,7 +131,10 @@ pub(crate) fn prepare_entry<'a>(
         .checked_add(key_delta.len())
         .and_then(|n| n.checked_add(value_len as usize))
         .ok_or_else(|| {
-            MidgeError::ResourceLimit("encoded SST entry length exceeds address space".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "encoded SST entry length exceeds address space".into(),
+            )
         })?;
     let flags = entry_type as u8
         | if expiration.is_some() {
@@ -204,10 +208,17 @@ pub fn decode(data: &[u8], offset: usize) -> MidgeResult<(EntryView<'_>, usize)>
 
 fn checked_lengths(key: usize, value: usize) -> MidgeResult<(u32, u32)> {
     let key = u32::try_from(key).map_err(|_| {
-        MidgeError::ResourceLimit("SST key delta exceeds 4 GiB format limit".into())
+        MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "SST key delta exceeds 4 GiB format limit".into(),
+        )
     })?;
-    let value = u32::try_from(value)
-        .map_err(|_| MidgeError::ResourceLimit("SST value exceeds 4 GiB format limit".into()))?;
+    let value = u32::try_from(value).map_err(|_| {
+        MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "SST value exceeds 4 GiB format limit".into(),
+        )
+    })?;
     Ok((key, value))
 }
 

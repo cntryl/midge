@@ -1,6 +1,7 @@
 //! Loop-owned compaction input and publication-range reservations.
 use crate::compaction::strategy::CompactionPurpose;
 use crate::compaction::CompactionPlan;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::metadata::FileMeta;
 use std::collections::{BTreeMap, HashSet};
@@ -105,10 +106,12 @@ impl CompactionJobs {
                 "compaction input or publication range is reserved".into(),
             ));
         }
-        let id = state
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| MidgeError::ResourceLimit("compaction job identity exhausted".into()))?;
+        let id = state.next_id.checked_add(1).ok_or_else(|| {
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "compaction job identity exhausted".into(),
+            )
+        })?;
         state.next_id = id;
         state.active.insert(id, candidate);
         Ok(CompactionJobGuard {

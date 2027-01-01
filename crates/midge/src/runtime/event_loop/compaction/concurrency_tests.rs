@@ -196,7 +196,7 @@ fn should_keep_compaction_retryable_when_cursor_admission_exceeds_memory_budget(
 
     // Assert: failed admission retains both authority and the prior cursor.
     assert!(
-        matches!(result, Err(MidgeError::ResourceLimit(message)) if message.contains("compaction selection cursor"))
+        matches!(result, Err(MidgeError::ResourceLimit(message)) if message.message().contains("compaction selection cursor"))
     );
     assert_eq!(fixture.event_loop.actors.compaction_actor.active_count(), 0);
     let retry = fixture

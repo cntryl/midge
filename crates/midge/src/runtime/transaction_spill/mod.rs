@@ -6,6 +6,7 @@
 use super::TransactionOp;
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use cntryl_midge_durability::wal::encoding::TxnBatchSize;
@@ -580,9 +581,10 @@ impl TransactionWriteSet {
         }
 
         let Some(spill_root) = self.spill_root.clone() else {
-            return Err(MidgeError::ResourceLimit(format!(
-                "transaction memory pool cannot admit {bytes} additional bytes"
-            )));
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                format!("transaction memory pool cannot admit {bytes} additional bytes"),
+            ));
         };
         // Freezing this write set's pool-charged intents is what frees pool
         // space, so try admission again afterwards.
@@ -842,7 +844,10 @@ impl TransactionOpSource {
             .checked_mul(8)
             .and_then(|bytes| bytes.checked_add(128 * 1024))
             .ok_or_else(|| {
-                MidgeError::ResourceLimit("spill streaming memory bound overflow".into())
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
+                    "spill streaming memory bound overflow".into(),
+                )
             })
     }
 

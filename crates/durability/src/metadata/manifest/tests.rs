@@ -561,7 +561,7 @@ fn should_return_resource_limit_when_column_family_id_space_is_exhausted() {
     assert!(matches!(
         result,
         Err(cntryl_midge_core::common::MidgeError::ResourceLimit(message))
-            if message.contains("column family")
+            if message.message().contains("column family")
     ));
 }
 

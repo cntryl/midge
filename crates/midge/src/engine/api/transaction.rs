@@ -17,6 +17,7 @@ use crate::runtime::transaction_spill::{
 };
 use crate::runtime::{KeyAssertion, RuntimeHandle};
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
 use cntryl_midge_table::memtable::SingleSourceRows;
@@ -598,9 +599,10 @@ impl Transaction {
             .saturating_add(expected_bytes)
             .saturating_add(ASSERTION_ACCOUNTING_OVERHEAD);
         if let Err(error) = self.assertions.try_reserve(1) {
-            return Err(MidgeError::ResourceLimit(format!(
-                "cannot allocate transaction assertion: {error}"
-            )));
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                format!("cannot allocate transaction assertion: {error}"),
+            ));
         }
         self.memory_pool
             .grow(&mut self.assertion_charge, bytes, "transaction assertions")?;
@@ -1371,12 +1373,16 @@ fn post_apply_durability_error(error: MidgeError, sequence: u64) -> MidgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cntryl_midge_core::common::WriteStallReason;
     #[test]
     fn should_report_unknown_outcome_when_durability_step_fails_after_apply_with_retryable_error() {
         // Arrange
         let retryable = [
             MidgeError::Busy("engine is shutting down".into()),
-            MidgeError::WriteStall("older CloudAsync WAL segments are awaiting upload".into()),
+            MidgeError::write_stall(
+                WriteStallReason::Deferred,
+                "older CloudAsync WAL segments are awaiting upload".into(),
+            ),
             MidgeError::NoSpace("upload queue full".into()),
         ];
         for error in retryable {

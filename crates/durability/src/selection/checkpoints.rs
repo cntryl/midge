@@ -11,6 +11,7 @@ use crate::wal::{
     },
     WalRecord,
 };
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeError, MidgeResult};
 use cntryl_midge_table::memtable::{size_bound::FIXED_SST_BYTES, SkipListMemtable};
 use std::{collections::HashMap, sync::Arc};
@@ -46,7 +47,8 @@ impl TransactionBounds {
         let row = row.into_record(Some(txn.id));
         let size = record_memtable_bytes(&row);
         if size.saturating_add(FIXED_SST_BYTES) > limits.max_memtable_encoded_bytes {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "selected WAL row exceeds the recovery checkpoint limit".into(),
             ));
         }
@@ -56,7 +58,8 @@ impl TransactionBounds {
             row.range_end.as_ref().map_or(0, bytes::Bytes::len),
         ));
         if self.pending_bytes > limits.max_pending_txn_bytes {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "selected WAL transaction exceeds the recovery buffer".into(),
             ));
         }

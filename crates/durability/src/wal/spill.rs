@@ -7,6 +7,7 @@ use super::{
     traits::WalAppendError,
 };
 use crate::lease::WriterEffectGroup;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
     MidgeError, MidgeResult,
@@ -102,7 +103,8 @@ impl PendingSpill {
         let frame = bytes.saturating_add(128);
         let charge = if let Some(workspace) = &self.workspace {
             if workspace.bytes() < frame.saturating_mul(2) {
-                return Err(MidgeError::ResourceLimit(
+                return Err(MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "spill row exceeds admitted workspace".into(),
                 ));
             }

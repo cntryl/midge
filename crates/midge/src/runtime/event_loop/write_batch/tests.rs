@@ -2546,7 +2546,7 @@ fn should_scope_stall_pressure_to_the_probed_column_family() -> MidgeResult<()> 
     for (response, id) in [(&resident, 908), (&drained, 909), (&spilled, 910)] {
         expect_error(response, id, |error| {
             matches!(error, MidgeError::WriteStall(message)
-            if message.contains("L0 slot"))
+            if message.message().contains("L0 slot"))
         });
     }
     assert_eq!(el.state.sequence, before);
@@ -2619,8 +2619,12 @@ fn should_keep_waiters_blocked_when_global_debt_clears_before_pinned_memory() ->
         panic!("expected pressure status");
     };
     assert_eq!(pressure_mask, PRESSURE_COMPACTION_DEBT | PRESSURE_MEMORY);
-    assert!(matches!(debt, Err(MidgeError::WriteStall(message)) if message.contains("debt")));
-    assert!(matches!(memory, Err(MidgeError::WriteStall(message)) if message.contains("retired")));
+    assert!(
+        matches!(debt, Err(MidgeError::WriteStall(message)) if message.message().contains("debt"))
+    );
+    assert!(
+        matches!(memory, Err(MidgeError::WriteStall(message)) if message.message().contains("retired"))
+    );
     assert!(el.write_stall_hint_for_cfs(&[0]));
     assert!(waiter.is_empty());
     assert_eq!(el.state.sequence, before);

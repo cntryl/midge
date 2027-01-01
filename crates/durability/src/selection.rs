@@ -1,5 +1,6 @@
 //! FORMAT 12 selection primitives for local and cloud storage.
 
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -184,9 +185,12 @@ impl Root {
                 return Ok(None);
             }
             let old = *limit;
-            *limit = old
-                .checked_add(count)
-                .ok_or_else(|| MidgeError::ResourceLimit("reservation exhausted".into()))?;
+            *limit = old.checked_add(count).ok_or_else(|| {
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
+                    "reservation exhausted".into(),
+                )
+            })?;
             Ok(Some(old + 1..=*limit))
         }
         if sequences == 0 && segments == 0 {

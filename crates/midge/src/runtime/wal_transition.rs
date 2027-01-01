@@ -43,6 +43,7 @@
 //!   so it cannot fall out of ownership between components.
 
 use crate::runtime::actors::wal::WalRotationReceipt;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::collections::BTreeMap;
 
@@ -242,7 +243,10 @@ impl WalTransitionProtocol {
         self.ensure_ready()?;
         let operation_id = self.next_operation_id;
         self.next_operation_id = operation_id.checked_add(1).ok_or_else(|| {
-            MidgeError::ResourceLimit("WAL append operation ids exhausted".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "WAL append operation ids exhausted".into(),
+            )
         })?;
         self.phase = WalLifecyclePhase::Appending { operation_id };
         Ok(WalAppendTicket {

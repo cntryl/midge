@@ -8,6 +8,7 @@ use super::super::durability_sync::CompletionSource;
 use super::super::EventLoop;
 use crate::runtime::actors::wal::{PendingSeal, WalSyncReceipt};
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::wal::traits::{SelectedWalPrefix, WalPendingSync, WalSyncCompletion};
 use cntryl_midge_durability::wal::DurabilityPolicy;
@@ -137,7 +138,8 @@ impl EventLoop {
         flush_id: u64,
     ) -> MidgeResult<()> {
         if self.wal_group_in_flight() && !self.pipeline.wal_transition.is_fenced() {
-            return Err(MidgeError::WriteStall(
+            return Err(MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "local WAL rotation is deferred while WAL work is in flight".into(),
             ));
         }

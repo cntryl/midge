@@ -1,5 +1,6 @@
 use super::{EventLoop, HandleOutcome};
 use crate::runtime::{RuntimeMsg, RuntimeResponse, VerificationBarrierAction};
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 
 impl EventLoop {
@@ -98,7 +99,7 @@ impl EventLoop {
                 request_id,
                 RuntimeResponse::Error {
                     request_id,
-                    error: cntryl_midge_core::common::MidgeError::WriteStall(format!(
+                    error: cntryl_midge_core::common::MidgeError::write_stall(WriteStallReason::Deferred, format!(
                         "flush column family {cf_id} before backup: unflushed best_effort writes have no WAL record"
                     )),
                 },

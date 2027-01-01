@@ -249,7 +249,9 @@ fn run_snapshot_reader(reader: &SnapshotReader<'_>) {
                     reported_rejection = true;
                 }
             }
-            Err(MidgeError::WriteStall(message)) if message == "runtime request queue is full" => {
+            Err(MidgeError::WriteStall(message))
+                if message.message() == "runtime request queue is full" =>
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => panic!("unexpected snapshot capture error: {error:?}"),

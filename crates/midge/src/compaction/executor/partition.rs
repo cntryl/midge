@@ -7,6 +7,7 @@ use super::merge::{
 use super::{tombstone_is_obsolete, CompactionVersion};
 use crate::compaction::CompactionStaging;
 use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::io::FsError;
 use cntryl_midge_core::types::RangeTombstone;
 #[cfg(test)]
@@ -193,7 +194,8 @@ fn finish_partition(
         output_fs
             .remove_file(&fs_path)
             .map_err(FsError::into_midge)?;
-        return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(
+        return Err(cntryl_midge_core::common::MidgeError::resource_limit(
+            ResourceLimitReason::Other,
             "encoded compaction partition exceeds its local staging limit".into(),
         ));
     }
@@ -639,12 +641,13 @@ fn ensure_output_fits_local_staging(
 ) -> MidgeResult<()> {
     if let Some(limit) = limit {
         let encoded_bound = writer.encoded_size_upper_bound().ok_or_else(|| {
-            cntryl_midge_core::common::MidgeError::ResourceLimit(
+            cntryl_midge_core::common::MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "compaction writer cannot bound its local output size".into(),
             )
         })?;
         if encoded_bound > limit {
-            return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(format!(
+            return Err(cntryl_midge_core::common::MidgeError::resource_limit(ResourceLimitReason::Other, format!(
                 "compaction partition requires {encoded_bound} encoded bytes, exceeding local staging limit {limit}"
             )));
         }
@@ -663,7 +666,8 @@ fn prospective_partition_size(
         None => writer.encoded_size_upper_bound(),
     }
     .ok_or_else(|| {
-        cntryl_midge_core::common::MidgeError::ResourceLimit(
+        cntryl_midge_core::common::MidgeError::resource_limit(
+            ResourceLimitReason::Other,
             "compaction writer cannot bound its next local output".into(),
         )
     })?;
@@ -686,7 +690,8 @@ fn pending_tombstone_size<'a>(
         let growth = writer
             .additional_range_tombstone_size_upper_bound(start, &tombstone.end)
             .ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
+                cntryl_midge_core::common::MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "compaction writer cannot bound pending range tombstones".into(),
                 )
             })?;
@@ -895,7 +900,7 @@ impl<'a> PartitionRoller<'a> {
                 tombstones.partition_pending_bytes(),
             )?;
             if bound > limit {
-                return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(format!(
+                return Err(cntryl_midge_core::common::MidgeError::resource_limit(ResourceLimitReason::Other, format!(
                     "indivisible compaction key group requires {bound} encoded bytes, exceeding local staging limit {limit}",
                 )));
             }
@@ -961,7 +966,8 @@ impl<'a> PartitionRoller<'a> {
     ) -> MidgeResult<()> {
         if partition_emitted {
             self.identity.ordinal = self.identity.ordinal.checked_add(1).ok_or_else(|| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
+                cntryl_midge_core::common::MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "compaction partition ordinal space exhausted".to_string(),
                 )
             })?;

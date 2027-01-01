@@ -136,7 +136,8 @@ fn should_exclude_rejected_write_when_stop_interrupts_retry() {
             retry_write_stall_observed(engine, family.id(), &stop, || {
                 attempts += 1;
                 stop.store(true, Ordering::Release);
-                Err(cntryl_midge::MidgeError::WriteStall(
+                Err(cntryl_midge::MidgeError::write_stall(
+                    cntryl_midge::WriteStallReason::Deferred,
                     "constructed rejection".into(),
                 ))
             })
@@ -264,7 +265,10 @@ fn should_record_one_retry_when_the_control_heartbeat_tracks_a_completed_write()
             retry_write_stall_observed(engine, family.id(), &stop, || {
                 attempts += 1;
                 if attempts == 1 {
-                    return Err(cntryl_midge::MidgeError::WriteStall("test stall".into()));
+                    return Err(cntryl_midge::MidgeError::write_stall(
+                        cntryl_midge::WriteStallReason::Deferred,
+                        "test stall".into(),
+                    ));
                 }
                 commit_row(engine, family)?;
                 stop.store(true, Ordering::Release);

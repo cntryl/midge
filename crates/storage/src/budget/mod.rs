@@ -1,6 +1,7 @@
 //! The local disk budget: what the engine's private WAL, staging and spill
 //! files may occupy, and which admissions are refused or stalled.
 
+use cntryl_midge_core::common::WriteStallReason;
 mod actor;
 pub mod policy;
 mod pressure;
@@ -16,9 +17,10 @@ const WAL_APPEND_REFUSED: &str = "ephemeral local disk budget cannot admit WAL a
 
 fn write_capacity_error(result: actor::ReservationResult, operation: &str) -> MidgeError {
     if result == actor::ReservationResult::WaitForCloudUpload {
-        MidgeError::WriteStall(format!(
-            "{operation}; waiting for WAL, flush or compaction to free local disk space"
-        ))
+        MidgeError::write_stall(
+            WriteStallReason::Deferred,
+            format!("{operation}; waiting for WAL, flush or compaction to free local disk space"),
+        )
     } else {
         MidgeError::NoSpace(operation.into())
     }

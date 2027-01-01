@@ -46,6 +46,7 @@
 use super::super::state::RuntimeState;
 use crate::runtime::wal_transition::WalSealTicket;
 use apply_op::TransactionApplyOp;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_durability::wal::policy::BatchConfig;
@@ -802,7 +803,7 @@ impl WalActor {
     /// is written.
     fn ensure_replayable_transaction(&self, wal_bytes: usize) -> MidgeResult<()> {
         match self.max_replayable_txn_bytes {
-            Some(limit) if wal_bytes > limit => Err(MidgeError::ResourceLimit(format!(
+            Some(limit) if wal_bytes > limit => Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
                 "transaction needs {wal_bytes} WAL replay bytes; recovery replays at most {limit} bytes with the configured memory budget"
             ))),
             _ => Ok(()),
@@ -837,7 +838,8 @@ impl WalActor {
             total
                 .checked_add(u64::try_from(frame).unwrap_or(u64::MAX))
                 .ok_or_else(|| {
-                    cntryl_midge_core::common::MidgeError::ResourceLimit(
+                    cntryl_midge_core::common::MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
                         "WAL batch size overflow".into(),
                     )
                 })

@@ -2,6 +2,7 @@
 
 use super::super::EventLoop;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
+use cntryl_midge_core::common::WriteStallReason;
 use std::time::Instant;
 
 mod selected;
@@ -120,7 +121,8 @@ impl EventLoop {
                     .following
                     .retain(|queued| router.registered_at(queued.request_id).is_some());
                 if publication.following.len() >= MAX_DEFERRED_CALLERS {
-                    return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+                    return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                        WriteStallReason::Deferred,
                         "deferred cloud seal queue full".into(),
                     ));
                 }
@@ -335,7 +337,8 @@ impl EventLoop {
         }
         if self.wal_group_in_flight() && !self.pipeline.wal_transition.is_fenced() {
             self.pipeline.durability.mark_cloud_seal_retry_needed();
-            return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "CloudAsync WAL sealing is deferred while WAL work is in flight".into(),
             ));
         }
@@ -363,7 +366,8 @@ impl EventLoop {
         if self.pipeline.selected_publication.is_some()
             || self.pipeline.durability.newest_inflight_segment().is_some()
         {
-            return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "private WAL publication in progress".into(),
             ));
         }
@@ -411,7 +415,8 @@ impl EventLoop {
             "midge::cloud::inject_coordinator_drift_after_wal_rotation",
         ) {
             let Some(drifted_generation) = receipt.next_segment().checked_add(100) else {
-                return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(
+                return Err(cntryl_midge_core::common::MidgeError::resource_limit(
+                    cntryl_midge_core::common::ResourceLimitReason::Other,
                     "injected WAL coordinator generation overflow".to_string(),
                 ));
             };

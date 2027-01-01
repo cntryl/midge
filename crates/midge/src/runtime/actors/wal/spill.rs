@@ -1,3 +1,4 @@
+use cntryl_midge_core::common::ResourceLimitReason;
 // Responsibilities for this WAL actor slice stay within the actor namespace.
 use super::TransactionApplyOp;
 use super::{TxnSequencePlan, WalActor};
@@ -563,7 +564,8 @@ impl WalActor {
             .source
             .for_each_bounded(context.memory, |ordinal, op| {
                 let sequence = plan.first_op_seq.checked_add(ordinal).ok_or_else(|| {
-                    MidgeError::ResourceLimit(
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
                         "transaction spill sequence allocation overflow".into(),
                     )
                 })?;
@@ -576,7 +578,10 @@ impl WalActor {
                             last,
                         )?;
                         bytes = bytes.checked_add(size as u64).ok_or_else(|| {
-                            MidgeError::ResourceLimit("WAL transaction size overflow".into())
+                            MidgeError::resource_limit(
+                                ResourceLimitReason::Other,
+                                "WAL transaction size overflow".into(),
+                            )
                         })?;
                     } else {
                         bytes = Self::add_spilled_frame(bytes, &op.wal_record(plan.txn_id))?;
@@ -597,15 +602,23 @@ impl WalActor {
         } else {
             let encoded = encoding::encode(record)?.len();
             frame::encoded_frame_len(encoded).map_err(|_| {
-                MidgeError::ResourceLimit(format!(
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
+                    format!(
                     "an entry encodes to a WAL record of {encoded} bytes; the largest is {} bytes",
                     frame::WAL_MAX_RECORD_LEN
-                ))
+                ),
+                )
             })?
         };
         bytes
             .checked_add(u64::try_from(size).unwrap_or(u64::MAX))
-            .ok_or_else(|| MidgeError::ResourceLimit("WAL transaction size overflow".into()))
+            .ok_or_else(|| {
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
+                    "WAL transaction size overflow".into(),
+                )
+            })
     }
 
     /// Add the envelope to the checked operation sizes before reserving the unit.
@@ -683,7 +696,8 @@ impl WalActor {
                     .first_op_seq
                     .checked_add(ordinal)
                     .ok_or_else(|| {
-                        MidgeError::ResourceLimit(
+                        MidgeError::resource_limit(
+                            ResourceLimitReason::Other,
                             "transaction spill sequence allocation overflow".to_string(),
                         )
                     })?;
@@ -762,10 +776,12 @@ impl WalActor {
         context
             .source
             .for_each_bounded(context.memory, |ordinal, op| {
-                let seq = plan
-                    .first_op_seq
-                    .checked_add(ordinal)
-                    .ok_or_else(|| MidgeError::ResourceLimit("spill sequence exhausted".into()))?;
+                let seq = plan.first_op_seq.checked_add(ordinal).ok_or_else(|| {
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
+                        "spill sequence exhausted".into(),
+                    )
+                })?;
                 let row = TransactionApplyOp::from_source(op, seq, context.commit_time_millis);
                 pending.push(row.spill_row())
             })?;

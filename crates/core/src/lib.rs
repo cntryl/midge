@@ -23,7 +23,8 @@ pub mod simulation;
 
 pub use cloud_layout::CloudObjectLayout;
 pub use common::{
-    Clock, DeadlineScope, MidgeError, MidgeResult, OperationDeadline, Severity, SystemClock,
+    Clock, DeadlineScope, MidgeError, MidgeResult, OperationDeadline, ResourceLimit,
+    ResourceLimitReason, Severity, SystemClock, WriteStall, WriteStallReason,
     DEFAULT_STORAGE_IO_TIMEOUT,
 };
 pub use types::{

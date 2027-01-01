@@ -10,6 +10,7 @@ use super::EventLoop;
 use crate::runtime::actors::wal::StagedWriteOverlay;
 use crate::runtime::transaction_spill::TransactionMemoryCharge;
 use cntryl_midge_core::common::MidgeError;
+use cntryl_midge_core::common::WriteStallReason;
 use crossbeam::channel::{Receiver, TryRecvError};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -131,16 +132,20 @@ impl EventLoop {
             self.state.diagnostics.record(
                 cntryl_midge_core::telemetry::metrics::Metrics::record_write_stall_compaction,
             );
-            return Err(MidgeError::WriteStall(format!(
-                "pending compaction debt reached its configured hard limit ({} bytes)",
-                self.state.write_pressure.admission.pending_bytes()
-            )));
+            return Err(MidgeError::write_stall(
+                WriteStallReason::Deferred,
+                format!(
+                    "pending compaction debt reached its configured hard limit ({} bytes)",
+                    self.state.write_pressure.admission.pending_bytes()
+                ),
+            ));
         }
         for cf_id in cf_ids {
             if self.state.retired_memtables.used() != 0
                 && self.state.is_total_memtable_hard_limit_exceeded()
             {
-                return Err(MidgeError::WriteStall(
+                return Err(MidgeError::write_stall(
+                    WriteStallReason::Deferred,
                     "memtable memory is held by retired generations".into(),
                 ));
             }
@@ -151,11 +156,14 @@ impl EventLoop {
                 self.state.diagnostics.record(|m| {
                     m.record_write_stall_compaction();
                 });
-                return Err(MidgeError::WriteStall(format!(
-                    "column family {cf_id} has no free L0 slot ({}/{})",
-                    self.state.l0_slot_usage(*cf_id),
-                    self.state.l0_hard_ceiling()
-                )));
+                return Err(MidgeError::write_stall(
+                    WriteStallReason::Deferred,
+                    format!(
+                        "column family {cf_id} has no free L0 slot ({}/{})",
+                        self.state.l0_slot_usage(*cf_id),
+                        self.state.l0_hard_ceiling()
+                    ),
+                ));
             }
         }
         Ok(())

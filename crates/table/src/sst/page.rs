@@ -2,6 +2,7 @@
 
 use crate::sst::encoding;
 use cntryl_midge_core::common::MidgeResult;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::types::EntryType;
 
 /// One physical version waiting to be written.
@@ -128,7 +129,8 @@ impl PageBuilder {
             .is_multiple_of(crate::sst::data_block::RESTART_INTERVAL)
         {
             let offset = u32::try_from(self.current_block.len()).map_err(|_| {
-                cntryl_midge_core::common::MidgeError::ResourceLimit(
+                cntryl_midge_core::common::MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "SST restart offset exceeds u32".into(),
                 )
             })?;

@@ -41,7 +41,7 @@ pub enum MidgeError {
 
     /// Write stall - memtable full or compaction lagging behind
     /// Application must apply backpressure
-    WriteStall(String),
+    WriteStall(WriteStall),
 
     /// Memory mode violation - attempted disk I/O in memory-only mode
     MemoryModeViolation(String),
@@ -87,7 +87,7 @@ pub enum MidgeError {
     OutcomeUnknown(String),
 
     /// A bounded resource pool cannot admit more work.
-    ResourceLimit(String),
+    ResourceLimit(ResourceLimit),
 
     /// A safe column-family drop was refused because committed data still
     /// sits in the active memtable.
@@ -141,6 +141,237 @@ impl fmt::Display for MidgeError {
 
 impl std::error::Error for MidgeError {}
 
+/// Why a write was stalled. Ask [`WriteStallReason::can_clear`] whether
+/// waiting and trying again can help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WriteStallReason {
+    /// The column family has no free L0 slot until compaction frees one.
+    L0Slots,
+    /// Memtable memory is full until a flush or a reader releases some.
+    MemtableMemory,
+    /// Pending compaction bytes reached the configured hard limit.
+    CompactionDebt,
+    /// Earlier cloud WAL segments still have to be uploaded.
+    CloudWal,
+    /// The local disk budget of a cloud database is full until uploads,
+    /// flushes or compaction free space.
+    LocalDisk,
+    /// A bounded request, admission or validation queue is full.
+    QueueFull,
+    /// The runtime is shutting down and admits no more work.
+    ShuttingDown,
+    /// Work in progress has to finish before this request can run.
+    Deferred,
+}
+
+impl WriteStallReason {
+    /// Whether the same engine can admit the same request later. Every reason
+    /// passes except [`Self::ShuttingDown`]: this engine will not, and the
+    /// database has to be opened again.
+    #[must_use]
+    pub fn can_clear(self) -> bool {
+        match self {
+            Self::L0Slots
+            | Self::MemtableMemory
+            | Self::CompactionDebt
+            | Self::CloudWal
+            | Self::LocalDisk
+            | Self::QueueFull
+            | Self::Deferred => true,
+            Self::ShuttingDown => false,
+        }
+    }
+}
+
+/// Why a bounded resource refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ResourceLimitReason {
+    /// The transaction is larger than one commit may be. Split it.
+    TransactionTooLarge {
+        /// Bytes the transaction needs.
+        bytes: usize,
+        /// Bytes one transaction may use.
+        limit: usize,
+    },
+    /// A read or scan found no read memory while other work held it.
+    ReadMemory,
+    /// A memory pool is held by other work.
+    Memory,
+    /// The request alone is larger than the configured capacity allows.
+    OverCapacity,
+    /// An identifier, sequence or address space is used up.
+    Exhausted,
+    /// Any other limit. No commit, read or scan returns it.
+    Other,
+}
+
+impl ResourceLimitReason {
+    /// Whether the same request can succeed later without any change. Only
+    /// memory held by other work ([`Self::ReadMemory`] and [`Self::Memory`])
+    /// passes.
+    #[must_use]
+    pub fn can_clear(self) -> bool {
+        match self {
+            Self::ReadMemory | Self::Memory => true,
+            Self::TransactionTooLarge { .. }
+            | Self::OverCapacity
+            | Self::Exhausted
+            | Self::Other => false,
+        }
+    }
+}
+
+/// A refused write, with the reason it was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteStall {
+    reason: WriteStallReason,
+    family: Option<u32>,
+    message: String,
+}
+
+impl WriteStall {
+    /// A stall that names no column family.
+    #[must_use]
+    pub fn new(reason: WriteStallReason, message: String) -> Self {
+        Self {
+            reason,
+            family: None,
+            message,
+        }
+    }
+
+    /// Name the column family that is stalled.
+    #[must_use]
+    pub fn with_family(mut self, family: u32) -> Self {
+        self.family = Some(family);
+        self
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> WriteStallReason {
+        self.reason
+    }
+
+    /// The stalled column family, when one family caused the stall.
+    #[must_use]
+    pub fn family(&self) -> Option<u32> {
+        self.family
+    }
+
+    /// The text for people. Decide with [`Self::reason`], not with this.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for WriteStall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The reservations that stood in the way of a refused one.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolContention {
+    pub pool_id: u64,
+    pub required_release: usize,
+}
+
+/// A refusal by a bounded resource, with the reason for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimit {
+    reason: ResourceLimitReason,
+    family: Option<u32>,
+    message: String,
+    contention: Option<PoolContention>,
+}
+
+impl ResourceLimit {
+    /// A limit that names no column family.
+    #[must_use]
+    pub fn new(reason: ResourceLimitReason, message: String) -> Self {
+        Self {
+            reason,
+            family: None,
+            message,
+            contention: None,
+        }
+    }
+
+    /// Name the column family the request was for.
+    #[must_use]
+    pub fn with_family(mut self, family: u32) -> Self {
+        self.family = Some(family);
+        self
+    }
+
+    /// Give the same refusal another reason.
+    #[must_use]
+    pub fn with_reason(mut self, reason: ResourceLimitReason) -> Self {
+        self.reason = reason;
+        self
+    }
+
+    /// Put `context` before the message and keep everything else.
+    #[must_use]
+    pub fn with_context(mut self, context: impl fmt::Display) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_contention(mut self, contention: PoolContention) -> Self {
+        self.contention = Some(contention);
+        self
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> ResourceLimitReason {
+        self.reason
+    }
+
+    /// The column family of the refused request, when it is known.
+    #[must_use]
+    pub fn family(&self) -> Option<u32> {
+        self.family
+    }
+
+    /// The text for people. Decide with [`Self::reason`], not with this.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn contention(&self) -> Option<PoolContention> {
+        self.contention
+    }
+}
+
+impl fmt::Display for ResourceLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<WriteStall> for MidgeError {
+    fn from(stall: WriteStall) -> Self {
+        Self::WriteStall(stall)
+    }
+}
+
+impl From<ResourceLimit> for MidgeError {
+    fn from(limit: ResourceLimit) -> Self {
+        Self::ResourceLimit(limit)
+    }
+}
+
 /// How a failure should be acted on, as opposed to what produced it.
 ///
 /// This is the single classification authority. Callers must ask the error
@@ -168,6 +399,64 @@ pub enum Severity {
 }
 
 impl MidgeError {
+    /// A [`MidgeError::WriteStall`] that names no column family.
+    #[must_use]
+    pub fn write_stall(reason: WriteStallReason, message: String) -> Self {
+        Self::WriteStall(WriteStall::new(reason, message))
+    }
+
+    /// A [`MidgeError::ResourceLimit`] that names no column family.
+    #[must_use]
+    pub fn resource_limit(reason: ResourceLimitReason, message: String) -> Self {
+        Self::ResourceLimit(ResourceLimit::new(reason, message))
+    }
+
+    /// Whether a commit that failed with this error left nothing that can
+    /// apply later, now or after a reopen. Then it is safe to commit the same
+    /// changes again; ask the reason whether that can succeed.
+    ///
+    /// `false` means only that this is not proven. It is `false` for
+    /// [`Self::OutcomeUnknown`] and for every failure that can come from
+    /// storage, such as [`Self::Io`], [`Self::Timeout`], [`Self::Internal`] or
+    /// [`Self::Corruption`]. The answer speaks about commits: a column-family
+    /// change that fails has its own contract.
+    ///
+    /// Exhaustive by construction: a new variant has to be decided here.
+    #[must_use]
+    pub fn is_definite_refusal(&self) -> bool {
+        match self {
+            // Every commit path raises these before the WAL append, or turns
+            // them into `OutcomeUnknown` once the append has begun. See
+            // `classify_commit_error` and `refuse_unqueued_commit`.
+            Self::WriteStall(_)
+            | Self::ResourceLimit(_)
+            | Self::WriteConflict(_)
+            | Self::Busy(_)
+            | Self::Closed(_) => true,
+
+            Self::Io(_)
+            | Self::NotFound
+            | Self::InvalidArgument(_)
+            | Self::Corruption(_)
+            | Self::NotSupported(_)
+            | Self::Internal(_)
+            | Self::InvalidPath
+            | Self::NoSpace(_)
+            | Self::RecoveryFailed(_)
+            | Self::CompatibilityError(_)
+            | Self::MemoryModeViolation(_)
+            | Self::Fenced(_)
+            | Self::LeaseHeld(_)
+            | Self::LeaseUnavailable(_)
+            | Self::LeaseIndeterminate(_)
+            | Self::LeaseEpochExhausted
+            | Self::Aborted(_)
+            | Self::Timeout(_)
+            | Self::OutcomeUnknown(_)
+            | Self::UnflushedDataPresent { .. } => false,
+        }
+    }
+
     /// A low-cardinality name for this failure's variant, for the
     /// `error.type` span attribute. It never includes the message, which can
     /// name keys, paths or provider details.
@@ -290,7 +579,7 @@ impl MidgeError {
             Self::NoSpace(message) => Self::NoSpace(message.clone()),
             Self::RecoveryFailed(message) => Self::RecoveryFailed(message.clone()),
             Self::CompatibilityError(message) => Self::CompatibilityError(message.clone()),
-            Self::WriteStall(message) => Self::WriteStall(message.clone()),
+            Self::WriteStall(stall) => Self::WriteStall(stall.clone()),
             Self::MemoryModeViolation(message) => Self::MemoryModeViolation(message.clone()),
             Self::Fenced(message) => Self::Fenced(message.clone()),
             Self::LeaseHeld(message) => Self::LeaseHeld(message.clone()),
@@ -303,7 +592,7 @@ impl MidgeError {
             Self::Closed(message) => Self::Closed(message.clone()),
             Self::Timeout(message) => Self::Timeout(message.clone()),
             Self::OutcomeUnknown(message) => Self::OutcomeUnknown(message.clone()),
-            Self::ResourceLimit(message) => Self::ResourceLimit(message.clone()),
+            Self::ResourceLimit(limit) => Self::ResourceLimit(limit.clone()),
             Self::UnflushedDataPresent { cf_id, bytes } => Self::UnflushedDataPresent {
                 cf_id: *cf_id,
                 bytes: *bytes,
@@ -374,7 +663,7 @@ impl From<io::Error> for MidgeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{MidgeError, Severity};
+    use super::{MidgeError, ResourceLimit, ResourceLimitReason, Severity, WriteStallReason};
 
     #[test]
     fn should_classify_quota_exceeded_as_no_space_when_converting_io_error() {
@@ -473,7 +762,7 @@ mod tests {
         // surface as a defect.
         let errors = [
             MidgeError::Busy("publication turn".into()),
-            MidgeError::WriteStall("memtable full".into()),
+            MidgeError::write_stall(WriteStallReason::MemtableMemory, "memtable full".into()),
         ];
 
         // Act
@@ -555,12 +844,108 @@ mod tests {
     #[test]
     fn should_classify_resource_limit_as_non_retryable_when_limit_may_be_permanent() {
         // Arrange
-        let error = MidgeError::ResourceLimit("identity space exhausted".into());
+        let error = MidgeError::resource_limit(
+            ResourceLimitReason::Exhausted,
+            "identity space exhausted".into(),
+        );
 
         // Act
         let severity = error.severity();
 
         // Assert
         assert_eq!(severity, Severity::Defect);
+    }
+
+    #[test]
+    fn should_keep_reason_family_and_text_when_replaying_a_write_stall() {
+        // Arrange
+        let stall =
+            super::WriteStall::new(WriteStallReason::L0Slots, "no slot".into()).with_family(3);
+        let error = MidgeError::from(stall.clone());
+
+        // Act
+        let replayed = error.replay();
+
+        // Assert
+        assert_eq!(replayed.to_string(), "Write stall: no slot");
+        assert!(matches!(replayed, MidgeError::WriteStall(kept) if kept == stall));
+    }
+
+    #[test]
+    fn should_keep_reason_and_text_when_context_is_added_to_a_resource_limit() {
+        // Arrange
+        let limit =
+            ResourceLimit::new(ResourceLimitReason::Memory, "pool is full".into()).with_family(2);
+
+        // Act
+        let error = MidgeError::from(limit.with_context("flush"));
+
+        // Assert
+        assert_eq!(error.to_string(), "Resource limit: flush: pool is full");
+        assert!(matches!(error, MidgeError::ResourceLimit(kept)
+            if kept.reason() == ResourceLimitReason::Memory && kept.family() == Some(2)));
+    }
+
+    #[test]
+    fn should_report_a_definite_refusal_only_when_nothing_can_apply_later() {
+        // Arrange
+        let refused = [
+            MidgeError::write_stall(WriteStallReason::QueueFull, "full".into()),
+            MidgeError::resource_limit(ResourceLimitReason::Memory, "full".into()),
+            MidgeError::WriteConflict("newer write".into()),
+            MidgeError::Busy("nothing was written".into()),
+            MidgeError::Closed("stopped".into()),
+        ];
+        let unproven = [
+            MidgeError::Timeout("late".into()),
+            MidgeError::OutcomeUnknown("lost".into()),
+            MidgeError::Io(std::io::Error::other("io")),
+            MidgeError::Internal("bug".into()),
+            MidgeError::Corruption("crc".into()),
+            MidgeError::Fenced("stale".into()),
+            MidgeError::NoSpace("disk".into()),
+            MidgeError::RecoveryFailed("torn".into()),
+        ];
+
+        // Act
+        let refused_answers = refused.each_ref().map(MidgeError::is_definite_refusal);
+        let unproven_answers = unproven.each_ref().map(MidgeError::is_definite_refusal);
+
+        // Assert
+        assert_eq!(refused_answers, [true; 5]);
+        assert_eq!(unproven_answers, [false; 8]);
+    }
+
+    #[test]
+    fn should_not_report_a_definite_refusal_when_a_stall_follows_a_possible_append() {
+        // Arrange
+        let stall = MidgeError::write_stall(WriteStallReason::Deferred, "sync deferred".into());
+
+        // Act
+        let classified = super::classify_commit_error(stall, false);
+
+        // Assert
+        assert!(!classified.is_definite_refusal(), "{classified}");
+    }
+
+    #[test]
+    fn should_say_a_reason_cannot_clear_when_only_a_change_can_help() {
+        // Arrange
+        let lasting = [
+            ResourceLimitReason::TransactionTooLarge { bytes: 2, limit: 1 },
+            ResourceLimitReason::OverCapacity,
+            ResourceLimitReason::Exhausted,
+            ResourceLimitReason::Other,
+        ];
+
+        // Act
+        let answers = lasting.map(ResourceLimitReason::can_clear);
+
+        // Assert
+        assert_eq!(answers, [false; 4]);
+        assert!(ResourceLimitReason::ReadMemory.can_clear());
+        assert!(ResourceLimitReason::Memory.can_clear());
+        assert!(WriteStallReason::L0Slots.can_clear());
+        assert!(!WriteStallReason::ShuttingDown.can_clear());
     }
 }

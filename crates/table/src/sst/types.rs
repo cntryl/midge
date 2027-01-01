@@ -1,5 +1,6 @@
 //! SST core types and structures
 
+use cntryl_midge_core::common::ResourceLimitReason;
 #[cfg(test)]
 use cntryl_midge_core::types::KeyState;
 use cntryl_midge_core::types::RangeTombstone;
@@ -30,7 +31,8 @@ pub fn validate_range_tombstone_size(
         .checked_add(end_len)
         .and_then(|size| size.checked_add(20));
     if encoded_len.is_none_or(|size| size > cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE) {
-        return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(
+        return Err(cntryl_midge_core::common::MidgeError::resource_limit(
+            ResourceLimitReason::Other,
             "SST range tombstone exceeds the 64 MiB decoded block limit".to_string(),
         ));
     }

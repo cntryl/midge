@@ -1,6 +1,7 @@
 use super::{invalid, Catalog, FrozenFlush, MidgeResult, ResourceReservation, Transaction};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpRole};
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
@@ -53,7 +54,10 @@ impl<'a> FlushRows<'a> {
                         "flush point index",
                     )?;
                     points.try_reserve(additional).map_err(|error| {
-                        cntryl_midge_core::common::MidgeError::ResourceLimit(error.to_string())
+                        cntryl_midge_core::common::MidgeError::resource_limit(
+                            ResourceLimitReason::Other,
+                            error.to_string(),
+                        )
                     })?;
                 }
                 points.insert(

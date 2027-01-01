@@ -2,6 +2,7 @@ use super::{cloud_integration::sealing::CloudDrain, EventLoop, HandleOutcome};
 use crate::runtime::durability::{DurabilityWaiter, TestDurabilityWaiter};
 use crate::runtime::{CloudHandoff, RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
+use cntryl_midge_core::common::WriteStallReason;
 
 impl EventLoop {
     pub(super) fn freeze_writer(
@@ -320,7 +321,8 @@ impl EventLoop {
             self.state
                 .family_awaits_flush_for_durability(family, self.state.applied_sequence)
         }) {
-            return Err(MidgeError::WriteStall(
+            return Err(MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "unlogged cloud writes require a flush".into(),
             ));
         }

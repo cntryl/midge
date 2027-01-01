@@ -9,6 +9,7 @@ use super::super::RuntimeMsg;
 use super::super::RuntimeResponse;
 use super::EventLoop;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
+use cntryl_midge_core::common::{ResourceLimitReason, WriteStallReason};
 use crossbeam::channel::Receiver;
 
 /// Describes the source of a durability completion: a cloud acknowledgement
@@ -352,7 +353,8 @@ impl EventLoop {
             return Ok(None);
         }
         current.checked_add(1).map(Some).ok_or_else(|| {
-            cntryl_midge_core::common::MidgeError::ResourceLimit(
+            cntryl_midge_core::common::MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "WAL durability generation space exhausted".to_string(),
             )
         })
@@ -462,7 +464,8 @@ impl EventLoop {
         let _ = self.drain_pending_writes(msg_rx, MAX_DRAIN);
 
         if self.wal_group_in_flight() && !self.pipeline.wal_transition.is_fenced() {
-            return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "WAL durability barrier is deferred while WAL work is in flight".into(),
             ));
         }
@@ -1145,7 +1148,7 @@ mod tests {
         assert!(matches!(
             error,
             cntryl_midge_core::common::MidgeError::ResourceLimit(message)
-                if message.contains("generation space exhausted")
+                if message.message().contains("generation space exhausted")
         ));
         assert_eq!(event_loop.pipeline.durability.current_key(), u64::MAX);
         assert_eq!(event_loop.state.wal.frontiers.local_durable(), 0);

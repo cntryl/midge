@@ -5,6 +5,7 @@
 
 use crate::diagnostics::RuntimeDiagnostics;
 use crate::runtime::snapshot_pins::SnapshotPinRegistry;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::metadata::Manifest;
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -979,7 +980,10 @@ impl RuntimeState {
                 Some(Allocation::NeedsReservation { .. }) => Err(MidgeError::Busy(
                     "extend the journal sequence reservation before allocating".into(),
                 )),
-                None => Err(MidgeError::ResourceLimit("sequence space exhausted".into())),
+                None => Err(MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
+                    "sequence space exhausted".into(),
+                )),
             };
         }
         // Memory mode keeps no reservation: nothing outlives the process.
@@ -988,7 +992,10 @@ impl RuntimeState {
                 self.sequence = *range.end();
                 Ok(range)
             }
-            _ => Err(MidgeError::ResourceLimit("sequence space exhausted".into())),
+            _ => Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "sequence space exhausted".into(),
+            )),
         }
     }
 
@@ -1025,7 +1032,10 @@ impl RuntimeState {
     /// Get the next transaction ID
     pub fn next_txn_id(&mut self) -> MidgeResult<u64> {
         let next = self.transaction.next_id.checked_add(1).ok_or_else(|| {
-            MidgeError::ResourceLimit("transaction ID space exhausted".to_string())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "transaction ID space exhausted".to_string(),
+            )
         })?;
         self.transaction.next_id = next;
         Ok(next)

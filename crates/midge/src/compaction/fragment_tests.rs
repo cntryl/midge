@@ -353,7 +353,7 @@ fn should_retain_source_when_the_fragment_boundary_exceeds_its_memory_budget() -
 
     // Assert
     assert!(matches!(result, Err(MidgeError::ResourceLimit(message))
-        if message.contains("fragment split boundary")));
+        if message.message().contains("fragment split boundary")));
     assert!(fs.get_file("source.sst").is_some());
     assert_eq!(budget.used(), 0);
     Ok(())

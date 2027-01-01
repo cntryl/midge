@@ -3,6 +3,7 @@ use super::{jobs, pool, CompactionJobActor, CompactionMode};
 use crate::compaction::{CompactionPlan, LeveledCompactionConfig};
 use crate::runtime::{RuntimeMsg, RuntimeState};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::Ordering;
@@ -40,7 +41,10 @@ fn cursor_charge(state: &RuntimeState, plan: &CompactionPlan) -> MidgeResult<Opt
                         )
                     })
                     .ok_or_else(|| {
-                        MidgeError::ResourceLimit("compaction cursor size overflow".into())
+                        MidgeError::resource_limit(
+                            ResourceLimitReason::Other,
+                            "compaction cursor size overflow".into(),
+                        )
                     })?,
             )
         } else {

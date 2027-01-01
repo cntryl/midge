@@ -907,7 +907,7 @@ mod cloud_many_families {
             "flush staging"
         };
         assert!(
-            matches!(rejected, Err(MidgeError::WriteStall(ref message)) if message.contains(expected_boundary)),
+            matches!(rejected, Err(MidgeError::WriteStall(ref message)) if message.message().contains(expected_boundary)),
             "{rejected:?} {before:?}"
         );
         assert_eq!(private_wal_files(path), wal_before);

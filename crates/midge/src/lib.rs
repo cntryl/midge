@@ -252,7 +252,10 @@ pub mod __internal {
 
 // Errors
 pub use cntryl_midge_core::cloud_layout::CloudObjectLayout;
-pub use cntryl_midge_core::common::{LatencySummary, MidgeError, MidgeResult, Severity};
+pub use cntryl_midge_core::common::{
+    LatencySummary, MidgeError, MidgeResult, ResourceLimit, ResourceLimitReason, Severity,
+    WriteStall, WriteStallReason,
+};
 
 // Engine / Transactions
 pub use cntryl_midge_core::types::ColumnFamilyId;

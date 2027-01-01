@@ -7,6 +7,7 @@ use super::{
     RANGE_TABLE_ENTRY_LEN, RANGE_VERSION,
 };
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::stream::FileWriter;
 use cntryl_midge_core::io::{Fs, FsPath};
@@ -146,7 +147,10 @@ pub(super) fn write_range_index_file(
     owned_paths.track(path);
     file.write_all(&[0; RANGE_HEADER_LEN])?;
     let table_bytes = range_tables_len(nodes.len()).ok_or_else(|| {
-        MidgeError::ResourceLimit("transaction range index table overflow".to_string())
+        MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "transaction range index table overflow".to_string(),
+        )
     })?;
     write_zeroes(&mut file, table_bytes)?;
     let node_section_offset = file.stream_position()?;

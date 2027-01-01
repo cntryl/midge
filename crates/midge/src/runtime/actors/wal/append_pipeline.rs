@@ -7,6 +7,7 @@ use super::{
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition::{WalAppendTicket, WalSyncTicket};
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::wal::append_completion::{AppendResult, WalAppendPrefix};
 use cntryl_midge_durability::wal::sequenced::SequencedWalUnit;
@@ -191,7 +192,12 @@ impl WalActor {
         let bytes = units.iter().try_fold(0u64, |bytes, unit| {
             bytes
                 .checked_add(u64::try_from(unit.frame_size_bound()?).unwrap_or(u64::MAX))
-                .ok_or_else(|| MidgeError::ResourceLimit("WAL append admission overflow".into()))
+                .ok_or_else(|| {
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
+                        "WAL append admission overflow".into(),
+                    )
+                })
         })?;
         storage.admit_write_wal(bytes, || self.reclaimable_cloud_wal_bytes(state))?;
         Ok(bytes)

@@ -222,7 +222,7 @@ fn should_enforce_pending_byte_limit_before_the_l0_hard_ceiling() -> MidgeResult
     // Assert
     assert!(
         matches!(&rejected, Err(MidgeError::WriteStall(message))
-            if message.contains("pending compaction")),
+            if message.message().contains("pending compaction")),
         "{rejected:?}"
     );
     assert_eq!(metrics.sst_count, 4);

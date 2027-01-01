@@ -30,6 +30,7 @@
 
 use crate::wal::types::{WalOpKind, WalOpRole, WalRecord};
 use bytes::{Buf, Bytes};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 
 const MAGIC: [u8; 2] = *b"MW";
@@ -281,11 +282,14 @@ fn encode_into_inner(record: &WalRecord, buf: &mut Vec<u8>) -> MidgeResult<()> {
         // shrink the frame below the frame limit, so check the uncompressed
         // length here or an acknowledged record fails every later replay.
         if v.len() > crate::wal::frame::WAL_MAX_VALUE_LEN {
-            return Err(MidgeError::ResourceLimit(format!(
-                "WAL record value is {} bytes; replay accepts at most {} bytes",
-                v.len(),
-                crate::wal::frame::WAL_MAX_VALUE_LEN
-            )));
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                format!(
+                    "WAL record value is {} bytes; replay accepts at most {} bytes",
+                    v.len(),
+                    crate::wal::frame::WAL_MAX_VALUE_LEN
+                ),
+            ));
         }
         // Preserve Some(empty) distinctly from None by always emitting VALUE when present.
         let (write_val, comp_byte) = cntryl_midge_core::codec::compress_wal_value_borrowed(v);
