@@ -8,11 +8,9 @@ This matrix defines what Midge supports today and what must be true before a cap
 |---|---|---|
 | Local single-process embedded mode | Evaluation-ready | Production-ready first |
 | Cloud-backed mode | Supported pre-1.0; self-contained Sqrzl qualification is the CI authority | Stabilize compatibility and operational contracts for 1.0 |
-| `WriteOptions::strict()` | Supported for local or in-memory mode only | Freeze local-only semantics at 1.0 |
-| `WriteOptions::buffered()` | Supported for local or in-memory mode only | Freeze local-only semantics at 1.0 |
+| `WriteOptions::strict()` | Supported on every storage | Freeze semantics at 1.0 |
+| `WriteOptions::buffered()` | Supported on every storage | Freeze semantics at 1.0 |
 | `WriteOptions::best_effort()` | Supported with explicit caveats | Supported only for documented reloadable-data workflows |
-| `WriteOptions::buffered()` | Supported as the non-blocking cloud-backed durability mode | Freeze semantics at 1.0 |
-| `WriteOptions::strict()` | Supported as the waited-for cloud durability mode | Freeze semantics at 1.0 |
 | Writable recovery | Strict only; unsupported or damaged formats fail closed | Keep strict refusal behavior at every open entry point |
 | Read-only salvage | FORMAT 12 CLI export only | Preserve evidence and never activate a salvaged store for writes |
 | Verification APIs | Present; CLI JSON uses schema version 1 | Preserve the CLI JSON and process exit-code contracts; stabilize Rust API compatibility and operator guidance before 1.0 |

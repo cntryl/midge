@@ -7681,7 +7681,7 @@ mod cloud_crash_recovery {
     }
 
     #[test]
-    fn should_recover_cloud_strict_write_when_cache_lost_after_child_abort() {
+    fn should_recover_strict_cloud_write_when_cache_lost_after_child_abort() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -7737,7 +7737,7 @@ mod cloud_crash_recovery {
 
     #[cfg(feature = "failpoints")]
     #[test]
-    fn should_recover_local_cloud_async_wal_when_child_aborts_before_upload() {
+    fn should_recover_local_buffered_cloud_wal_when_child_aborts_before_upload() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -8884,7 +8884,7 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_keep_cloud_async_commit_visible_given_cloud_upload_failure_when_committing() {
+    fn should_keep_buffered_cloud_commit_visible_given_cloud_upload_failure_when_committing() {
         // Arrange
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
@@ -8925,7 +8925,7 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_recover_cloud_async_commit_given_intact_local_wal_when_upload_fails() {
+    fn should_recover_buffered_cloud_commit_given_intact_local_wal_when_upload_fails() {
         // Arrange
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
@@ -8968,7 +8968,7 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_finish_cloud_strict_upload_after_reporting_unknown_outcome_when_provider_recovers() {
+    fn should_finish_strict_cloud_upload_after_reporting_unknown_outcome_when_provider_recovers() {
         // Arrange
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();

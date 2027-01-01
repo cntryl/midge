@@ -237,7 +237,7 @@ mod cloud_eventual_flush {
     }
 
     #[test]
-    fn should_eventually_publish_sst_given_many_cloud_strict_writes_when_memtable_never_reaches_size_threshold(
+    fn should_eventually_publish_sst_given_many_strict_cloud_writes_when_memtable_never_reaches_size_threshold(
     ) {
         let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
@@ -298,7 +298,7 @@ mod cloud_eventual_flush {
     }
 
     #[test]
-    fn should_eventually_publish_sst_given_many_cloud_buffered_writes_when_memtable_never_reaches_size_threshold(
+    fn should_eventually_publish_sst_given_many_buffered_cloud_writes_when_memtable_never_reaches_size_threshold(
     ) {
         let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
@@ -1151,7 +1151,7 @@ mod cloud_many_families {
     }
 
     #[test]
-    fn should_charge_local_wal_files_when_cloud_strict_rotates_and_checkpoints() {
+    fn should_charge_local_wal_files_when_strict_cloud_commits_rotate_and_checkpoint() {
         let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let directory = tempfile::tempdir().unwrap();

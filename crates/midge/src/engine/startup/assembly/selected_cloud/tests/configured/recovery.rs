@@ -433,7 +433,7 @@ fn should_keep_checkpoint_scratch_when_a_replacement_has_the_same_length() -> Mi
 }
 
 #[test]
-fn should_recover_every_accepted_large_key_when_cloud_strict_crashes_before_flush(
+fn should_recover_every_accepted_large_key_when_a_strict_commit_crashes_before_flush(
 ) -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;

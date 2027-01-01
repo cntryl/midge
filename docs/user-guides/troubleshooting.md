@@ -59,7 +59,7 @@ diagnostic tombstone survives.
 
 Confirm the provider feature, endpoint, credential source, prefix, local cache,
 and network access. Reproduce with `CloudSimulated` first, then run the Sqrzl or
-provider qualification suite. `cloud_async` and `cloud_strict` have different
+provider qualification suite. `buffered` and `strict` have different
 acknowledgement boundaries; consult the [durability contract](transaction-durability-contract.md).
 
 ## Logging and evidence

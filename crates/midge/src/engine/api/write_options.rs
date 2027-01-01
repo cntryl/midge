@@ -111,3 +111,38 @@ impl WriteOptions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_choose_the_log_policy_when_storage_is_local_or_cloud() {
+        // Arrange
+        let cases = [
+            (
+                WriteOptions::strict(),
+                DurabilityPolicy::Strict,
+                DurabilityPolicy::CloudAsync,
+            ),
+            (
+                WriteOptions::buffered(),
+                DurabilityPolicy::Batched,
+                DurabilityPolicy::CloudAsync,
+            ),
+            (
+                WriteOptions::best_effort(),
+                DurabilityPolicy::BestEffort,
+                DurabilityPolicy::BestEffort,
+            ),
+        ];
+
+        for (options, local, cloud) in cases {
+            // Act
+            let chosen = (options.wal_policy(false), options.wal_policy(true));
+
+            // Assert
+            assert_eq!(chosen, (local, cloud), "{options:?}");
+        }
+    }
+}

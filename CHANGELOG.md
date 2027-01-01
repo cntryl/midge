@@ -34,6 +34,13 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Changed
 
+- Breaking: `WriteOptions` has three levels that mean the same on every storage
+  and say when a write becomes safe: `strict()`, `buffered()` and
+  `best_effort()`. `sync()` and `cloud_strict()` are now `strict()`,
+  `cloud_buffered()` is now `buffered()`, and `cloud_async()` has no exact
+  successor. `DurabilityPolicy` and the `is_*` methods are gone, and metric
+  labels follow the new names (#1591). See the
+  [migration guide](docs/operations/migration-guide.md).
 - Breaking: `MidgeError::WriteStall` and `MidgeError::ResourceLimit` carry a
   value with a reason instead of a `String` (#1581). `Display` text is
   unchanged. See the [migration guide](docs/operations/migration-guide.md).
@@ -41,7 +48,7 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   that can apply later.
 - Buffered local commits continue while a batched WAL sync runs (#1554). Until
   that sync completes, a crash can also lose up to 4 MiB of later buffered
-  writes, plus the transaction that crosses the limit. `sync()` is unchanged.
+  writes, plus the transaction that crosses the limit. `strict()` is not affected.
 - A backup on a replaced cloud writer can fail with `Fenced`, because the new
   writer may delete WAL that the backup still needs (#1548).
 - A backup on a replaced local writer can fail, because the new writer may

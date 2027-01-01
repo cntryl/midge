@@ -5000,7 +5000,7 @@ mod edge_cases {
     }
 
     #[test]
-    fn should_preserve_all_concurrent_cloud_async_puts_given_flush_and_restart() {
+    fn should_preserve_all_concurrent_buffered_cloud_puts_given_flush_and_restart() {
         // Arrange
         for_each_storage_mode(&["cloud"], |mode, opts| {
             let mut engine = open_with_mode(&opts, mode);

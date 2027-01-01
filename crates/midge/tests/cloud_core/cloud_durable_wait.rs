@@ -190,7 +190,7 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
 }
 
 #[test]
-fn should_publish_cloud_buffered_spilled_writes_when_the_background_seal_is_due() {
+fn should_publish_buffered_cloud_spilled_writes_when_the_background_seal_is_due() {
     // Arrange: force the write to spill before commit and let the normal
     // pending-write threshold wake the cloud publisher.
     let cache = tempfile::tempdir().expect("cache");
@@ -245,7 +245,7 @@ fn should_publish_cloud_buffered_spilled_writes_when_the_background_seal_is_due(
 }
 
 #[test]
-fn should_cover_commit_sequence_given_cloud_async_write_when_its_upload_lands() {
+fn should_cover_commit_sequence_given_buffered_cloud_write_when_its_upload_lands() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
@@ -349,12 +349,12 @@ fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload()
 }
 
 #[test]
-fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_opens() {
+fn should_lose_unacknowledged_buffered_cloud_write_given_cache_loss_when_successor_opens() {
     assert_successor_recovers_only_the_published_prefix(WriteOptions::buffered());
 }
 
 #[test]
-fn should_replay_only_published_cloud_buffered_writes_when_the_old_cache_is_lost() {
+fn should_replay_only_published_buffered_cloud_writes_when_the_old_cache_is_lost() {
     assert_successor_recovers_only_the_published_prefix(WriteOptions::buffered());
 }
 
@@ -413,7 +413,7 @@ fn assert_successor_recovers_only_the_published_prefix(options: WriteOptions) {
 }
 
 #[test]
-fn should_keep_acknowledged_cloud_async_write_given_cache_loss_when_wait_returned_covered() {
+fn should_keep_acknowledged_buffered_cloud_write_given_cache_loss_when_wait_returned_covered() {
     // Arrange
     let cache = tempfile::tempdir().expect("cache");
     let fresh_cache = tempfile::tempdir().expect("fresh cache");

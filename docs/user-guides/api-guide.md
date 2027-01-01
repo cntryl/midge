@@ -383,10 +383,12 @@ for the exact isolation and durability boundaries.
 
 ## Durability and cloud
 
-`WriteOptions::strict`, `buffered`, and `best_effort` describe local behavior.
-For cloud-backed storage, `cloud_async` returns after the local barrier while
-upload continues, and `cloud_strict` waits for the cloud upload. To pay the
-cloud wait only where it matters, commit with `cloud_async` through
+Every commit chooses when its write becomes safe, with the same three options
+on every storage. `WriteOptions::strict` returns when the write is safe: synced
+on local storage, uploaded on cloud storage. `buffered` logs the write, which
+becomes safe soon after. `best_effort` does not log it, so it becomes safe when
+it is flushed. To pay the cloud wait only where it matters, commit with
+`buffered` through
 `Transaction::commit_with_sequence`, then call
 `Engine::wait_cloud_durable(sequence, timeout)` where the caller needs the
 write to survive loss of the local cache; `Engine::cloud_durable_sequence`

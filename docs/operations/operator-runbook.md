@@ -11,7 +11,7 @@ local and cloud-backed operation in controlled deployments.
   cloud behavior. Provider-backed cloud storage is supported pre-1.0,
   continuously qualified through Sqrzl, and requires the matching feature and
   deployment-specific provider configuration.
-- Choose a `WriteOptions` policy for every transaction commit. Use `sync()` when
+- Choose a `WriteOptions` policy for every transaction commit. Use `strict()` when
   the commit must survive a local process or machine crash after acknowledgement.
 - Keep the database path private to one active engine writer. Midge is not a
   multi-process lock coordinator.
@@ -134,11 +134,11 @@ the native protocol to initialize. Its timestamp alone never authorizes removal.
 
 ## Cloud-specific notes
 
-`cloud_async()` waits for local visibility and cache fsync. Cloud upload proceeds in
-the background. On a same-cache restart, Midge merges and replays intact local
-WAL with remote WAL before opening. This does not make `cloud_async()` durable
-against local cache loss: `cloud_strict()` waits for the required cloud upload,
-while an asynchronous write whose local bytes and unacknowledged upload are both
+`buffered()` waits for local visibility. The cache fsync and cloud upload proceed
+in the background. On a same-cache restart, Midge merges and replays intact local
+WAL with remote WAL before opening. This does not make `buffered()` durable
+against local cache loss: `strict()` waits for the required cloud upload,
+while a buffered write whose local bytes and unacknowledged upload are both
 lost cannot be recovered. Test cache-loss and restart behavior with the exact
 provider and feature set before relying on it.
 

@@ -861,7 +861,7 @@ mod cloud_write_durability {
     }
 
     #[test]
-    fn should_read_exact_committed_values_when_using_cloud_async() {
+    fn should_read_exact_committed_values_when_using_buffered_cloud_commits() {
         // Arrange
         let opts = opts_for_mode("cloud");
         let engine = open_with_mode(&opts, "cloud");

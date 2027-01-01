@@ -71,7 +71,7 @@ fn should_abort_in_child_process_when_remote_wal_is_selected() {
 }
 
 #[test]
-fn should_recover_cloud_strict_write_from_authoritative_remote_wal_after_local_cache_loss() {
+fn should_recover_strict_cloud_write_from_authoritative_remote_wal_after_local_cache_loss() {
     // Arrange
     let opts = opts_for_mode("cloud");
     let db_path = cloud_db_path(&opts);

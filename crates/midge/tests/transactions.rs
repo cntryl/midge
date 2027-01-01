@@ -219,7 +219,7 @@ mod transaction_basic {
     }
 
     #[test]
-    fn should_succeed_given_empty_cloud_strict_cloud_transaction_when_committed() {
+    fn should_succeed_given_empty_strict_cloud_transaction_when_committed() {
         // Arrange
         let opts = opts_for_mode("cloud");
         let engine = open_with_mode(&opts, "cloud");

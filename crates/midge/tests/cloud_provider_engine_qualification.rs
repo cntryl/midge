@@ -139,7 +139,7 @@ fn should_recover_engine_from_sqrzl_s3_after_local_cache_loss() {
 }
 
 #[test]
-fn should_recover_spilled_cloud_strict_transaction_when_sqrzl_cache_is_lost() {
+fn should_recover_spilled_strict_cloud_transaction_when_sqrzl_cache_is_lost() {
     // Arrange
     let label = "sqrzl-spilled-sync";
     require_sqrzl(label);

@@ -2,7 +2,44 @@
 
 ## 0.12.1 to 0.13.0
 
-The database and SST formats are unchanged. The error type is not.
+The database and SST formats are unchanged. The write options and the error type
+are not.
+
+### Write options
+
+`WriteOptions` now has three levels, which mean the same on every storage. They
+say when a write becomes safe:
+
+- `strict()`: when the commit returns. Synced on local storage, uploaded on
+  cloud storage.
+- `buffered()`: soon after the commit returns. A crash before that can lose it.
+- `best_effort()`: when its data is flushed.
+
+| 0.12.x | 0.13.0 |
+|--------|--------|
+| `sync()` | `strict()` |
+| `cloud_strict()` | `strict()` |
+| `cloud_buffered()` | `buffered()` |
+| `cloud_async()` | `strict()` or `buffered()`, see below |
+| `buffered()`, `best_effort()` | unchanged, and `buffered()` now works on cloud storage |
+| `policy()`, `DurabilityPolicy` and the `is_*` methods | removed |
+
+`cloud_async()` waited for the local sync but not for the upload, and nothing
+does exactly that now. **Changing it to `buffered()` gives up the local sync**,
+so a crash of the process or machine can lose the last commits. Use `strict()`
+where that is not acceptable; it also waits for the upload. To confirm a
+`buffered()` commit later, pass the sequence from `commit_with_sequence()` to
+`Engine::wait_cloud_durable`.
+
+No option is refused for its storage any more, so code that expected
+`InvalidArgument` for a mismatch no longer gets it.
+
+Dashboards change too. The `midge.durability` attribute is `strict`,
+`buffered` or `best_effort`: `sync` and `cloud_strict` became `strict`, and
+`cloud_async` is gone. In `RuntimeMetricsSnapshot::latency`, `commit_sync` and
+`commit_cloud_strict` became `commit_strict`, and `commit_cloud_async` is gone.
+
+### Errors
 
 `MidgeError::WriteStall` and `MidgeError::ResourceLimit` no longer carry a
 `String`. They carry `WriteStall` and `ResourceLimit`, which answer `reason()`,

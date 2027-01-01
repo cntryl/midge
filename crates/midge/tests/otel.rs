@@ -394,7 +394,7 @@ fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeRes
 
 #[cfg(feature = "cloud-common")]
 #[test]
-fn should_export_wal_upload_when_a_cloud_strict_commit_completes() -> MidgeResult<()> {
+fn should_export_wal_upload_when_a_strict_cloud_commit_completes() -> MidgeResult<()> {
     // Arrange
     let trace = traces();
     let metrics = MetricsHost::new();
@@ -656,7 +656,7 @@ mod upload_links {
     }
 
     #[test]
-    fn should_link_the_wal_upload_to_the_cloud_strict_commit_inside_a_host_span() -> MidgeResult<()>
+    fn should_link_the_wal_upload_to_the_strict_cloud_commit_inside_a_host_span() -> MidgeResult<()>
     {
         // Arrange
         let (trace, dispatch) = TraceHost::new();
@@ -690,7 +690,7 @@ mod upload_links {
     }
 
     #[test]
-    fn should_link_the_upload_when_it_starts_after_an_async_commit_returns() -> MidgeResult<()> {
+    fn should_link_the_upload_when_it_starts_after_a_buffered_commit_returns() -> MidgeResult<()> {
         // Arrange
         let (trace, dispatch) = TraceHost::new();
         let _host = tracing::dispatcher::set_default(&dispatch);

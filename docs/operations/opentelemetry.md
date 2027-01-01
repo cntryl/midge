@@ -128,7 +128,7 @@ manifest uploads do not have spans.
 | `midge.cloud.bytes` | Counter | `By` | `midge.cloud.direction` |
 | `midge.transaction.conflicts` | Counter | `{conflict}` | `midge.conflict.kind` |
 
-- `midge.durability` uses `sync`, `buffered`, `best_effort`, `cloud_async`, or `cloud_strict`.
+- `midge.durability` uses `strict`, `buffered` or `best_effort`.
 - `midge.read.kind` uses `point` or `scan`, and `midge.cache.result` uses `hit` or `miss`.
 - `midge.stall.reason` uses `memory`, `compaction`, `cloud`, or `no_space`.
 - `midge.compaction.pending_bytes` is computed when the host collects, with or

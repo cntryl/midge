@@ -66,16 +66,16 @@ All ops in a commit become visible atomically. There is no partial visibility.
 
 ### Commit behavior
 
-A read-only commit validates the options for the storage mode and releases the snapshot without waiting for storage. `commit_with_sequence` returns the snapshot's start sequence. Incompatible options return `MidgeError::InvalidArgument` and release the snapshot.
+A read-only commit releases the snapshot without waiting for storage. `commit_with_sequence` returns the snapshot's start sequence.
 
 For read-write transactions, the caller blocks until the runtime completes the work required by the selected durability policy.
 
 | `WriteOptions` | WAL behavior |
 |---|---|
-| `sync()` | A write commit appends an independent `TxnBatch` WAL frame and establishes a covering local fsync before returning. An empty read-write or assertion-only commit appends no frame but still establishes an explicit local fsync barrier, which also covers prior buffered commits. Concurrent non-overlapping strict write commits may share the physical fsync. |
-| `buffered()` | WAL write, no fsync. Crash between write and fsync loses data. |
+| `strict()`, local | A write commit appends an independent `TxnBatch` WAL frame and establishes a covering local fsync before returning. An empty read-write or assertion-only commit appends no frame but still establishes an explicit local fsync barrier, which also covers prior buffered commits. Concurrent non-overlapping strict write commits may share the physical fsync. |
+| `buffered()` | WAL write, no fsync. The engine syncs, and on cloud storage uploads, in the background. A crash before that loses data. |
 | `best_effort()` | WAL skipped entirely. Data lives only in the memtable until flush. |
-| `cloud_strict()` | Uses the cloud durability path and waits for the cloud durability frontier before returning. A fully empty commit with no assertions validates cloud-mode compatibility without sealing. An assertion-only commit performs its server-side validation and requests coverage of the current runtime sequence without allocating a new one. It returns immediately when that sequence is already cloud-durable; otherwise it seals a pending covering WAL segment when needed or joins its in-flight upload and waits. |
+| `strict()`, cloud | Waits for the cloud durability frontier before returning. A fully empty commit with no assertions returns without sealing. An assertion-only commit performs its server-side validation and requests coverage of the current runtime sequence without allocating a new one. It returns immediately when that sequence is already cloud-durable; otherwise it seals a pending covering WAL segment when needed or joins its in-flight upload and waits. |
 
 ### Rollback behavior
 
@@ -153,7 +153,7 @@ Write intents leave that pool for spill files on the local disk when it is full,
 or when the transaction outgrows one WAL record. In-memory databases have no WAL
 and keep every intent in the pool.
 
-A transaction with only assertions and no writes commits without allocating a sequence, appending to the WAL, or touching a memtable. It validates at the runtime's serialization point, then applies the selected durability barrier: local `sync()` performs a covering WAL fsync, while `cloud_strict()` requests cloud coverage at the current runtime sequence. An already-covered cloud sequence returns immediately; a pending sequence seals when necessary or joins its covering in-flight upload and waits.
+A transaction with only assertions and no writes commits without allocating a sequence, appending to the WAL, or touching a memtable. It validates at the runtime's serialization point, then applies the selected durability barrier: `strict()` performs a covering WAL fsync on local storage, and requests cloud coverage at the current runtime sequence on cloud storage. An already-covered cloud sequence returns immediately; a pending sequence seals when necessary or joins its covering in-flight upload and waits.
 
 ### Waiting for earlier commits
 

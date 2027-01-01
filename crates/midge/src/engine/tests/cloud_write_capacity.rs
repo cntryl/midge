@@ -153,7 +153,7 @@ fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
 }
 
 #[test]
-fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory() {
+fn should_confirm_strict_cloud_commit_when_segment_needs_less_than_upload_memory() {
     // Arrange
     let mib = 32;
 
@@ -166,7 +166,7 @@ fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory
 }
 
 #[test]
-fn should_confirm_cloud_strict_commits_when_accepted_segment_exceeds_upload_memory() {
+fn should_confirm_strict_cloud_commits_when_accepted_segment_exceeds_upload_memory() {
     // Arrange: the store is healthy and the commit is below the replay limit.
     let mib = 40;
 
@@ -262,7 +262,7 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
+fn should_confirm_strict_cloud_commit_when_slow_uploads_fit_upload_memory() {
     // Arrange
     let earlier_uploads = 1;
 
@@ -275,7 +275,7 @@ fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_confirm_cloud_strict_commit_when_slow_uploads_hold_the_upload_memory() {
+fn should_confirm_strict_cloud_commit_when_slow_uploads_hold_the_upload_memory() {
     // Arrange: the third upload only has to wait for the first two.
     let earlier_uploads = 2;
 

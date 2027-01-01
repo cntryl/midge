@@ -8,11 +8,12 @@ This page is intentionally only a pointer. If another guide disagrees with the
 contract, treat the contract, Rust API documentation, and recovery tests as the
 authorities.
 
-`WriteOptions::buffered()` returns after cloud WAL append and visibility.
-`WriteOptions::buffered()` waits for local WAL sync and its durable recovery
-boundary. `WriteOptions::strict()` waits for cloud publication. These
-options apply to cloud-backed storage. Use `sync()` or `buffered()` on local
-storage. The durability contract also covers empty and read-only transactions.
+`WriteOptions::strict()` returns when the write is safe: synced on local
+storage, uploaded on cloud storage. `WriteOptions::buffered()` returns after the
+WAL append, and the write becomes safe soon after.
+`WriteOptions::best_effort()` skips the WAL, so the write becomes safe when it
+is flushed. The durability contract also covers empty and read-only
+transactions.
 
 Manifest publication requires one
 required filesystem sync for its durable journal/checkpoint boundary. Midge
