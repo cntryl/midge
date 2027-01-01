@@ -21,7 +21,12 @@ const IDLE_SLICE: Duration = Duration::from_millis(50);
 /// sweep checks its authority first, so let these small objects collect.
 const CHAIN_BATCH: usize = 32;
 const SWEEP_LIMIT: usize = 256;
+/// A provider can refuse every deletion for as long as its bucket policy is
+/// wrong. Each pass costs requests, so wait longer after each that deleted
+/// nothing, and try only a few objects until one works.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const PROBE_LIMIT: usize = 8;
 
 /// Unpublished proofs are dropped together if the CAS is refused or uncertain.
 pub(super) struct WalBatch {
@@ -98,6 +103,8 @@ pub(super) struct Retirement {
     sweep: Option<sweep::Sweep>,
     next_check: Option<Instant>,
     not_before: Option<Instant>,
+    /// Passes in a row that deleted nothing.
+    failed_passes: u32,
 }
 
 impl Retirement {
@@ -112,6 +119,7 @@ impl Retirement {
             sweep: None,
             next_check: None,
             not_before: None,
+            failed_passes: 0,
         }
     }
 
@@ -342,9 +350,14 @@ impl Retirement {
             all: oldest.all.min(limit),
             history: oldest.history.min(limit),
         };
+        let most = if self.failed_passes == 0 {
+            SWEEP_LIMIT
+        } else {
+            PROBE_LIMIT
+        };
         let mut ready = Vec::new();
         let mut index = 0;
-        while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
+        while index < self.pending.len() && ready.len() < most {
             if self.pending[index].ready(oldest) {
                 ready.push(self.pending.swap_remove(index));
             } else {
@@ -357,13 +370,32 @@ impl Retirement {
         ready
     }
 
+    fn retry_delay(&self) -> Duration {
+        let doublings = self.failed_passes.saturating_sub(1).min(16);
+        (RETRY_DELAY * (1 << doublings)).min(MAX_RETRY_DELAY)
+    }
+
     fn collect_sweep(&mut self) {
         let Some(sweep) = self.sweep.take_if(|sweep| sweep.is_finished()) else {
             return;
         };
         let outcome = sweep.finish();
+        self.failed_passes = if outcome.retry.is_empty() || outcome.removed > 0 {
+            0
+        } else {
+            self.failed_passes.saturating_add(1)
+        };
+        // 1, 2, 4, 8 and so on: a refusal that never clears stays visible.
+        if let (true, Some(error)) = (self.failed_passes.is_power_of_two(), &outcome.error) {
+            ::tracing::warn!(
+                %error,
+                passes = self.failed_passes,
+                objects = outcome.retry.len() + self.pending.len(),
+                "replaced cloud objects cannot be deleted and stay in the bucket"
+            );
+        }
         self.deleted.extend(outcome.deleted);
-        self.not_before = (!outcome.retry.is_empty()).then(|| Instant::now() + RETRY_DELAY);
+        self.not_before = (!outcome.retry.is_empty()).then(|| Instant::now() + self.retry_delay());
         self.pending.extend(outcome.retry);
     }
 }

@@ -234,3 +234,66 @@ fn should_keep_an_object_without_failing_when_its_cleanup_record_does_not_fit() 
     );
     Ok(())
 }
+
+/// Run one pass now, as if the wait before it had passed.
+fn reclaim_now(writer: &mut Writer) -> Duration {
+    writer.retirement.not_before = None;
+    writer.reclaim_due(&Fixture::deadline());
+    while writer.retirement.sweep.is_some() {
+        std::thread::sleep(Duration::from_millis(1));
+        writer.retirement.collect_sweep();
+    }
+    writer.retirement.not_before.map_or(Duration::ZERO, |due| {
+        due.duration_since(super::Instant::now())
+    })
+}
+
+#[test]
+fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeResult<()> {
+    // Arrange
+    const OBJECTS: usize = 100;
+    const PASSES: usize = 20;
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    for index in 0..OBJECTS {
+        let key = format!("wal/{index}");
+        let digest = Sha256::digest([7; 64]).into();
+        let deadline = Fixture::deadline();
+        let io = BlockingCloud::new(&fixture.cloud, &deadline);
+        io.put_with_precondition(&key, vec![7; 64], &StoragePrecondition::IfAbsent)?;
+        let metadata = io.range_identity(&key)?.expect("retired generation");
+        let retirement = &mut fixture.writer.retirement;
+        retirement.defer(0, Tier::Wal, key, metadata, digest);
+    }
+    fixture.provider.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: Vec::new(),
+        operations: vec![Operation::Delete],
+    });
+    let deletes = |fixture: &Fixture| {
+        let trace = fixture.provider.trace();
+        let of_wal = |id: &RequestId| id.operation == Operation::Delete && id.key.contains("wal/");
+        trace.iter().filter(|(id, _)| of_wal(id)).count()
+    };
+
+    // Act
+    let mut waits = Vec::new();
+    for _ in 0..PASSES {
+        waits.push(reclaim_now(&mut fixture.writer));
+    }
+    let refused = deletes(&fixture);
+    fixture.provider.set_schedule(Schedule::Eager);
+    for _ in 0..3 {
+        reclaim_now(&mut fixture.writer);
+    }
+
+    // Assert
+    assert!(refused >= OBJECTS, "{refused}");
+    assert!(refused <= OBJECTS + PASSES * 8, "{refused}");
+    assert!(waits[PASSES - 1] > Duration::from_secs(50), "{waits:?}");
+    assert!(waits[0] <= Duration::from_secs(1), "{waits:?}");
+    assert!(fixture.writer.retirement.pending.is_empty());
+    assert_eq!(deletes(&fixture), refused + OBJECTS);
+    Ok(())
+}

@@ -17,8 +17,13 @@ const WORKERS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct Outcome {
+    /// Deleted tables. Their catalog entries can go now.
     pub deleted: Vec<Identity>,
+    /// Deleted objects of every kind.
+    pub removed: usize,
     pub retry: Vec<Candidate>,
+    /// Why the last object to be retried stays.
+    pub error: Option<MidgeError>,
 }
 
 pub(super) struct Sweep {
@@ -171,6 +176,7 @@ impl Pass {
                 });
             match result {
                 Ok(()) => {
+                    outcome.lock().removed += 1;
                     if let Tier::Table(id, _) = candidate.tier {
                         outcome.lock().deleted.push(id);
                     }
@@ -180,7 +186,9 @@ impl Pass {
                 Err(error)
                     if is_temporary(&error) || matches!(error, MidgeError::ResourceLimit(_)) =>
                 {
-                    outcome.lock().retry.push(candidate);
+                    let mut outcome = outcome.lock();
+                    outcome.retry.push(candidate);
+                    outcome.error = Some(error);
                 }
                 Err(_) => {}
             }

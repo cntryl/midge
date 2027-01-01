@@ -60,7 +60,11 @@ pub struct RecentDeleteRange {
 }
 
 const INITIAL_FLUSH_RETRY_BACKOFF: Duration = Duration::from_millis(10);
-const MAX_FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+/// Most time between attempts of a flush that keeps failing. Each attempt
+/// builds and uploads its files again and can leave them in the bucket.
+const MAX_FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+/// Most time between attempts while a caller or local disk space is waiting.
+const PROMPT_FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImmutableFlushPhase {

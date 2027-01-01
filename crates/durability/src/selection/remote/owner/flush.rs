@@ -179,12 +179,18 @@ impl CloudFlushHandle {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
         let publication = staged.deadline;
         let installed = staged.installed.clone();
-        let checked = self.check_staged(staged, memory, &publication)?;
-        if let Some(scope) = &self.scope {
-            scope.check("recovery checkpoint publication")?;
-        }
-        // The proofs' charge covers this copy. A retry builds new outputs.
-        let outputs = checked.outputs.clone();
+        // The proofs' charge covers this copy. A retry builds new outputs, so
+        // delete these when no edit can select them.
+        let outputs = staged.outputs();
+        let checked = self
+            .check_staged(staged, memory, &publication)
+            .and_then(|checked| {
+                if let Some(scope) = &self.scope {
+                    scope.check("recovery checkpoint publication")?;
+                }
+                Ok(checked)
+            })
+            .inspect_err(|_| discard_withdrawn(&installed, &outputs))?;
         let turn = Turn::default();
         let receipt = self
             .control
@@ -238,6 +244,11 @@ impl CloudFlushHandle {
 }
 
 impl Staged {
+    fn outputs(&self) -> Vec<VerifiedTable> {
+        let tables = self.proofs.iter().flat_map(FrozenFlush::tables);
+        tables.cloned().collect()
+    }
+
     fn check(
         &self,
         read: &Read,

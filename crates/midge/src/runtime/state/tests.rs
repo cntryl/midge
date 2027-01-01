@@ -240,7 +240,7 @@ fn should_select_due_pending_immutable_before_active_memtable() {
 }
 
 #[test]
-fn should_cap_immutable_flush_retry_backoff_at_one_second() {
+fn should_wait_longer_between_flush_retries_when_failures_continue() {
     // Arrange
     let mut state = RuntimeState::new(isolated_test_db_path(), false);
     let immutable = Arc::new(SkipListMemtable::new());
@@ -252,23 +252,27 @@ fn should_cap_immutable_flush_retry_backoff_at_one_second() {
         .expect("track immutable");
 
     // Act
-    let mut final_delay = Duration::ZERO;
+    let mut delays = Vec::new();
     for _ in 0..32 {
-        final_delay = state
+        let delay = state
             .mark_immutable_flush_failed(tracked.flush_id)
             .expect("mark failed");
+        delays.push(delay);
         state.make_immutable_flush_retry_due(0);
         state.begin_next_immutable_flush().expect("begin retry");
     }
+    state
+        .mark_immutable_flush_failed(tracked.flush_id)
+        .expect("mark failed");
+    state.hasten_flush_retries();
+    let hastened = state.flush_retry_deadline_timeout(|_, _| true);
 
-    // Assert
-    assert_eq!(final_delay, MAX_FLUSH_RETRY_BACKOFF);
-    assert!(
-        state
-            .flush_retry_deadline_timeout(|_, _| true)
-            .is_none_or(|delay| delay <= MAX_FLUSH_RETRY_BACKOFF),
-        "maintenance retry deadline must remain bounded"
-    );
+    // Assert: each attempt can leave an uploaded file behind, so a failure
+    // that lasts must not be retried every second.
+    assert_eq!(delays[0], Duration::from_millis(10));
+    assert_eq!(delays[31], Duration::from_secs(30));
+    assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(hastened.is_some_and(|delay| delay <= Duration::from_secs(1)));
 }
 
 #[test]
