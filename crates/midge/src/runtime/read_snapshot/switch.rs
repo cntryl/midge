@@ -21,12 +21,13 @@ pub(crate) type SnapshotCell = arc_swap::ArcSwap<ReadSnapshot>;
 /// One published flush, as a replacement for its memtable.
 pub(crate) struct FlushSwitch {
     memtable: Weak<SkipListMemtable>,
-    table: SelectedTable,
+    /// Every table the flush wrote: together they hold the memtable's rows.
+    tables: Vec<SelectedTable>,
     budget: ResourceBudget,
     pools: Option<EngineMemory>,
     /// Local storage only. A cloud object stays while its handle is held.
     protector: Option<ViewProtector>,
-    /// Keeps the table for a reader that has not registered yet.
+    /// Keeps the tables for a reader that has not registered yet.
     _table_pin: Arc<HashSet<String>>,
 }
 
@@ -55,21 +56,26 @@ impl ReadSnapshot {
 }
 
 impl FlushSwitch {
-    /// The installed view must still protect `table`.
+    /// The installed view must still protect `tables`.
     pub(crate) fn new(
         memtable: &Arc<SkipListMemtable>,
-        table: SelectedTable,
+        tables: Vec<SelectedTable>,
         budget: ResourceBudget,
         pools: Option<EngineMemory>,
         protector: Option<ViewProtector>,
     ) -> MidgeResult<Self> {
-        let table_pin = Arc::new(HashSet::from([table.name().to_owned()]));
+        let table_pin = Arc::new(
+            tables
+                .iter()
+                .map(|table| table.name().to_owned())
+                .collect::<HashSet<_>>(),
+        );
         if let Some(protector) = &protector {
             protector.protect(&table_pin)?;
         }
         Ok(Self {
             memtable: Arc::downgrade(memtable),
-            table,
+            tables,
             budget,
             pools,
             protector,
@@ -105,9 +111,9 @@ impl FlushSwitch {
     }
 
     fn replace(&self, old: &ReadSnapshotSources) -> MidgeResult<Arc<ReadSnapshotSources>> {
-        let sst_view = SelectedTables::with_table(
+        let sst_view = SelectedTables::with_tables(
             &old.sst_view,
-            &self.table,
+            &self.tables,
             &self.budget,
             self.pools.as_ref(),
         )?;

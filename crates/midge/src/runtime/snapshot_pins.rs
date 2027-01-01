@@ -176,9 +176,10 @@ impl SnapshotPinRegistry {
 
     /// Move every registered reader of a flushed memtable to its table.
     pub(crate) fn switch_readers(&self, switch: FlushSwitch) {
+        // Declared first, so a replaced memtable is freed after the lock is released.
+        let mut replacements = HashMap::new();
         let mut switches = self.switches.write();
         switches.retain(FlushSwitch::is_live);
-        let mut replacements = HashMap::new();
         for mut pin in self.active.iter_mut() {
             Self::switch_reader(&mut pin, &switch, &mut replacements);
         }
@@ -239,7 +240,8 @@ impl SnapshotPinRegistry {
                 .is_some()
         };
         // The last reader of a flushed memtable releases its table here.
-        if !self.switches.read().is_empty() {
+        let finished = |switch: &FlushSwitch| !switch.is_live();
+        if self.switches.read().iter().any(finished) {
             self.switches.write().retain(FlushSwitch::is_live);
         }
         removed

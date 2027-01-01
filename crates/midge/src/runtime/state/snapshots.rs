@@ -104,22 +104,24 @@ impl RuntimeState {
         Some((views.families.get(&family)?, selection.catalog()))
     }
 
-    /// How to move readers of `memtable` to the installed table `name`.
+    /// How to move readers of `memtable` to the installed tables `names`, which
+    /// must be every table that its flush wrote.
     pub(crate) fn flush_switch(
         &self,
         family: u32,
         memtable: &Arc<SkipListMemtable>,
-        name: &str,
+        names: &[String],
     ) -> MidgeResult<FlushSwitch> {
         let views = self
             .manifest
             .selected_views
             .as_ref()
             .ok_or_else(|| MidgeError::Fenced("no installed selection".into()))?;
-        let table = views
-            .families
-            .get(&family)
-            .and_then(|view| view.selected_table(name))
+        let view = views.families.get(&family);
+        let tables = names
+            .iter()
+            .map(|name| view.and_then(|view| view.selected_table(name)))
+            .collect::<Option<Vec<_>>>()
             .ok_or_else(|| MidgeError::Fenced("flushed table is not installed".into()))?;
         let protector = match &views.selection {
             Selection::Local(selection) => Some(selection.view_protector()),
@@ -127,7 +129,7 @@ impl RuntimeState {
         };
         FlushSwitch::new(
             memtable,
-            table,
+            tables,
             self.local_view_budget()?,
             self.memory.clone(),
             protector,

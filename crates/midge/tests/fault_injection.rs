@@ -5715,7 +5715,7 @@ mod background_flush_pipeline {
     }
 
     #[test]
-    fn should_stall_commit_until_reader_drops_when_another_transaction_pins_the_flushed_memtable() {
+    fn should_stall_commit_until_a_scan_ends_when_it_holds_the_flushed_memtable() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -5726,11 +5726,13 @@ mod background_flush_pipeline {
         let cf = engine
             .create_column_family("reader-pin")
             .expect("create column family");
-        let (mut writer, reader) = flush_under_snapshots(&engine, cf.id(), || {
-            let begin = |mode| engine.begin_tx(cf.id(), mode).expect("begin transaction");
+        let begin = |mode| engine.begin_tx(cf.id(), mode).expect("begin transaction");
+        let reader = std::cell::OnceCell::new();
+        let (mut writer, scan) = flush_under_snapshots(&engine, cf.id(), || {
+            let reader = reader.get_or_init(|| begin(TransactionMode::ReadOnly));
             (
                 begin(TransactionMode::ReadWrite),
-                begin(TransactionMode::ReadOnly),
+                reader.scan(&cntryl_midge::Query::new()).expect("open scan"),
             )
         });
         writer
@@ -5739,7 +5741,7 @@ mod background_flush_pipeline {
 
         // Act
         let stalled = writer.commit(WriteOptions::sync());
-        drop(reader);
+        drop(scan);
         let mut retry = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin retry");
@@ -5754,7 +5756,7 @@ mod background_flush_pipeline {
             matches!(stalled, Err(MidgeError::WriteStall(_))),
             "{stalled:?}"
         );
-        retried.expect("commit once the reader is gone");
+        retried.expect("commit once the scan is gone");
     }
 
     #[test]
