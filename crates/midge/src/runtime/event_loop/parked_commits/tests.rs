@@ -546,3 +546,32 @@ fn should_answer_at_its_own_deadline_when_another_commit_is_slow_to_sync() -> Mi
     applied_at(&slow);
     Ok(())
 }
+
+#[test]
+fn should_wait_for_room_when_the_disk_has_space_for_the_flush_but_not_the_log() -> MidgeResult<()> {
+    // Arrange: the flush headroom already covers the write, and a compaction
+    // holds the rest of the disk.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    let budget = cntryl_midge_storage::LocalStorageBudget::new(4 * 1024 * 1024, 0);
+    event_loop.actors.wal_actor.set_local_budget(budget.clone());
+    let message = write(1, b"key", None);
+    let RuntimeMsg::ApplyTransaction { ops, .. } = &message else {
+        unreachable!("a transaction")
+    };
+    event_loop.prepare_cloud_transaction_memtables(ops, true)?;
+    let free = budget.budget_snapshot().free_bytes;
+    let compaction = budget.reserve_compaction_staging(free - 16)?;
+
+    // Act
+    let waiting = submit(&mut event_loop, message);
+    turn(&mut event_loop);
+    let early = waiting.try_recv();
+    drop(compaction);
+    let applied = early.is_err().then(|| answer(&mut event_loop, &waiting));
+
+    // Assert
+    assert!(early.is_err(), "refused instead of waiting: {early:?}");
+    assert!(applied_at(&applied.expect("answer")) > 0);
+    Ok(())
+}

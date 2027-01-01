@@ -784,8 +784,10 @@ impl EventLoop {
         {
             return self.park_or_fail(request, error);
         }
+        let waits_for_log = self.waits_for_log(request_id, request.durability_policy);
         match self.prepare_coalesced_cloud_memtables(
             &request.ops,
+            waits_for_log,
             !earlier.is_empty(),
             staged_growth,
         ) {
@@ -908,6 +910,18 @@ impl EventLoop {
         self.ensure_l0_write_admission(touched_cfs)
     }
 
+    /// Every check of a transaction outside a group, made before it is consumed.
+    pub(super) fn admit_whole_transaction(
+        &mut self,
+        request: &ApplyTransactionRequest,
+        touched_cfs: &[cntryl_midge_core::types::ColumnFamilyId],
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        self.admit_transaction(touched_cfs)?;
+        self.admit_waiting_commit(request.request_id, touched_cfs, &request.ops)?;
+        let waits_for_log = self.waits_for_log(request.request_id, request.durability_policy);
+        self.prepare_cloud_transaction_memtables(&request.ops, waits_for_log)
+    }
+
     fn supports_detached_commit(
         &self,
         policy: cntryl_midge_durability::wal::DurabilityPolicy,
@@ -930,13 +944,7 @@ impl EventLoop {
             return;
         };
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
-        if let Err(error) = self
-            .admit_transaction(&touched_cfs)
-            .and_then(|()| {
-                self.admit_waiting_commit(request.request_id, &touched_cfs, &request.ops)
-            })
-            .and_then(|()| self.prepare_cloud_transaction_memtables(&request.ops))
-        {
+        if let Err(error) = self.admit_whole_transaction(&request, &touched_cfs) {
             if self.waits_until(request.request_id, &error).is_some() {
                 self.park_or_refuse(request.into_message(), error);
             } else {

@@ -492,7 +492,8 @@ fn should_compact_more_than_half_of_the_disk_budget_when_data_compresses_well(
             let key = (row * 12 + file).to_be_bytes().to_vec();
             tx.put(key, vec![7; 1024], None)?;
         }
-        tx.commit(WriteOptions::strict())?;
+        // The budget is small, so a commit may have to wait for disk space.
+        tx.commit(WriteOptions::strict().with_admission_timeout(Duration::from_secs(30)))?;
         engine.flush_cf(&family)?;
     }
 
