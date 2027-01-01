@@ -42,7 +42,8 @@ fn awaiting_receipt<T>(deadline: OperationDeadline, receipt: &Receiver<T>) -> bo
 
 impl EventLoop {
     fn can_accept_selected_publication(&self) -> bool {
-        // A seal behind the publication is a transition of its own.
+        // A private seal made behind this publication is a WAL group too. Its
+        // change of layout has to end before this one's result is taken in.
         !self.wal_group_in_flight()
             && self
                 .pipeline

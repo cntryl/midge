@@ -86,6 +86,15 @@ impl Cloud {
     }
 
     fn open(&self, cache: &Path, process: &SimulatedObjectStore) -> MidgeResult<Engine> {
+        self.open_with(cache, process, Duration::from_secs(30))
+    }
+
+    fn open_with(
+        &self,
+        cache: &Path,
+        process: &SimulatedObjectStore,
+        storage_io_timeout: Duration,
+    ) -> MidgeResult<Engine> {
         let location = CloudStorageLocation::new(
             CloudProviderConfig::aws_s3_static("bucket", "us-east-1", "access", "secret"),
             "upload/",
@@ -95,6 +104,7 @@ impl Cloud {
                 .object_store_for_testing(Arc::new(process.clone()))
                 .lease_clock_for_testing(Arc::new(self.clock.clone()))
                 .lease_ttl(Duration::from_mins(10))
+                .storage_io_timeout(storage_io_timeout)
                 .shutdown_cloud_drain_timeout_for_testing(WAIT)
                 .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
                 .build()?,
@@ -485,4 +495,44 @@ fn should_reopen_with_every_row_when_a_segment_outgrew_the_upload_memory() -> Mi
     let family = reopened.get_column_family("default").unwrap().id();
     assert_rows(&reopened, family, rows)?;
     reopened.shutdown(WAIT)
+}
+
+#[test]
+fn should_publish_every_waiting_segment_when_together_they_outlast_one_storage_timeout(
+) -> MidgeResult<()> {
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    const CONTROL_WRITE: Duration = Duration::from_secs(1);
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let cloud = Cloud::new();
+    let mut engine = cloud.open_with(cache.path(), &cloud.store, TIMEOUT)?;
+    let family = engine.get_column_family("default").unwrap().id();
+    let (upload, release) = hold_first_upload();
+    commit_row(&engine, family, 0)?;
+    upload.recv_timeout(WAIT).expect("the first upload starts");
+    let rows = 24;
+    for row in 1..rows {
+        commit_row(&engine, family, row)?;
+    }
+    let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
+    tx.put(b"last".to_vec(), b"row".to_vec(), None)?;
+    let last = tx.commit_with_sequence(WriteOptions::cloud_async())?;
+    let before = cloud.wal_uploads();
+
+    // Act
+    cloud
+        .store
+        .delay_requests("upload/midge_primary_lease.json", CONTROL_WRITE);
+    release.send(()).unwrap();
+    let published = engine.wait_cloud_durable(last, WAIT * 3);
+    let segments = cloud.wal_uploads() - before;
+    cloud.store.delay_requests("upload/", Duration::ZERO);
+
+    // Assert
+    assert!(published?, "the waiting segments were never published");
+    let waited = CONTROL_WRITE * u32::try_from(segments).unwrap();
+    assert!(waited > TIMEOUT, "only {segments} segments waited");
+    commit_when_room(&engine, family, rows)?;
+    engine.shutdown(WAIT)
 }

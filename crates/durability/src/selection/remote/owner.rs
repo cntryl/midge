@@ -591,7 +591,7 @@ impl Coordinator {
             let deadline = OperationDeadline::from_budget(self.timeout);
             let Some(request) = request else {
                 if let Some(cut) = pending.take() {
-                    pending = self.attempt(cut, &deadline);
+                    pending = self.attempt(cut);
                 } else {
                     self.writer.reclaim_due(&deadline);
                 }
@@ -610,7 +610,7 @@ impl Coordinator {
                     pending = self.seal(commits, &reply, &deadline);
                 }
                 Command::Publish(cut, commits, completed) => {
-                    pending = self.attempt(PendingCut::new(cut.0, commits, completed), &deadline);
+                    pending = self.attempt(PendingCut::new(cut.0, commits, completed));
                 }
                 Command::Inspect(checkpoint, memory, reply) => {
                     let deadline = deadline.earlier(checkpoint.deadline);
@@ -709,19 +709,18 @@ impl Coordinator {
         }));
         let commits = cut.sealed_segment().zip(commits).into_iter().collect();
         // Even a departed waiter cannot cancel the already admitted cut.
-        self.attempt(PendingCut::new(cut, commits, completed), deadline)
+        self.attempt(PendingCut::new(cut, commits, completed))
     }
 
-    fn attempt(
-        &mut self,
-        mut pending: PendingCut,
-        deadline: &OperationDeadline,
-    ) -> Option<PendingCut> {
+    fn attempt(&mut self, mut pending: PendingCut) -> Option<PendingCut> {
         let mut retryable_upload = false;
         let mut retryable_pressure = false;
-        let result = self
-            .writer
-            .drive_publication(&pending.cut, deadline, |writer, upload| {
+        let timeout = self.timeout;
+        let step_deadline = || OperationDeadline::from_budget(timeout);
+        let result = self.writer.drive_publication(
+            &pending.cut,
+            step_deadline,
+            |writer, upload, deadline| {
                 // The cut can also owe older segments, recovered from a
                 // previous process. No traced commit is in those.
                 let commits = pending
@@ -764,7 +763,8 @@ impl Coordinator {
                         && !ResourceBudget::is_capacity_refusal(error)
                 });
                 staged
-            });
+            },
+        );
         // An unresolved control change fences the writer. Otherwise nothing
         // uncertain was submitted, and the same cut can be published later.
         retryable_upload |=
@@ -779,6 +779,10 @@ impl Coordinator {
                 &mut pending.failures
             };
             *failures = failures.saturating_add(1);
+            // 1, 2, 4, 8 and so on: a refusal that never clears stays visible.
+            if let (true, Err(error)) = (failures.is_power_of_two(), &result) {
+                ::tracing::warn!(%error, attempts = *failures, "the cloud WAL upload is delayed");
+            }
             pending.due = Instant::now() + policy.delay_after(*failures);
             return Some(pending);
         }
