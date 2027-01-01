@@ -27,6 +27,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- In-memory databases free the memory of deleted, range-deleted and expired
+  keys. Under memtable pressure they copy the live rows into a new memtable, so
+  writes no longer stall for good with almost nothing live (#1588).
 - Local databases delete the SSTs, WAL and metadata of earlier writers once
   they are replaced. Before, every restart left files behind for good. On the
   next open they also delete SSTs that earlier versions left, if the catalog

@@ -130,6 +130,14 @@ impl EngineMemory {
         &self.memtables
     }
 
+    /// Memory for the copy that replaces a memory-mode memtable.
+    pub(crate) fn reserve_rebuilt_memtable(
+        &self,
+        bytes: usize,
+    ) -> MidgeResult<ResourceReservation> {
+        self.memtables.reserve(bytes, "rebuilt memtable")
+    }
+
     pub(crate) fn account_recovered_tables(&self, state: &RuntimeState) -> MidgeResult<()> {
         for family in state.column_families.values() {
             for table in std::iter::once(&family.memtable).chain(&family.immutable_memtables) {
