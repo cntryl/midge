@@ -457,6 +457,10 @@ impl RuntimeHandle {
         self.lifecycle.begin_shutdown();
         let active_transactions = self.lifecycle.active_transaction_count();
         if active_transactions != 0 {
+            // Commits that wait for room are among them; answer those now.
+            let _ = self
+                .msg_tx
+                .send_timeout(RuntimeMsg::RefuseParkedCommits, deadline.remaining());
             return Err(MidgeError::Busy(format!(
                 "{active_transactions} transaction(s) are still active"
             )));
@@ -677,7 +681,7 @@ impl RuntimeHandle {
         submission: TransactionSubmission,
     ) -> MidgeResult<RuntimeResponse> {
         let started = std::time::Instant::now();
-        let deadline = OperationDeadline::from_start(started, self.runtime_response_timeout);
+        let (deadline, admission) = self.commit_deadlines(started, submission.admission_timeout);
         self.slow_write_admission(
             submission
                 .ops
@@ -708,7 +712,7 @@ impl RuntimeHandle {
             response_tx: None,
             caller_span,
         };
-        self.submit_transaction(message, started, deadline, has_writes)
+        self.submit_transaction(message, started, deadline, admission, has_writes)
     }
 
     pub(crate) fn send_spilled_transaction_and_wait(
@@ -717,7 +721,7 @@ impl RuntimeHandle {
         submission: SpilledTransactionSubmission,
     ) -> MidgeResult<RuntimeResponse> {
         let started = std::time::Instant::now();
-        let deadline = OperationDeadline::from_start(started, self.runtime_response_timeout);
+        let (deadline, admission) = self.commit_deadlines(started, submission.admission_timeout);
         if self.write_admission.enabled() {
             self.slow_write_admission(submission.source.touched_cf_ids()?, &deadline)?;
         }
@@ -732,7 +736,65 @@ impl RuntimeHandle {
             response_tx: None,
             caller_span: submission.caller_span,
         };
-        self.submit_transaction(message, started, deadline, has_writes)
+        self.submit_transaction(message, started, deadline, admission, has_writes)
+    }
+
+    /// When a commit's response is due, and until when it may wait for room.
+    /// A commit that may wait gets the response budget on top of the wait, so
+    /// that a refusal at its admission deadline still reaches it.
+    fn commit_deadlines(
+        &self,
+        started: std::time::Instant,
+        admission_timeout: Option<Duration>,
+    ) -> (OperationDeadline, Option<OperationDeadline>) {
+        let budget = admission_timeout.map_or(self.runtime_response_timeout, |timeout| {
+            timeout.saturating_add(self.runtime_response_timeout)
+        });
+        (
+            OperationDeadline::from_start(started, budget),
+            admission_timeout.map(|timeout| OperationDeadline::from_start(started, timeout)),
+        )
+    }
+
+    /// Queue a commit. A full queue refuses one that did not ask to wait, and
+    /// holds the others until their admission deadline.
+    fn queue_commit(
+        &self,
+        mut message: RuntimeMsg,
+        admission: Option<OperationDeadline>,
+    ) -> MidgeResult<()> {
+        const SEND_SLICE: Duration = Duration::from_millis(100);
+        loop {
+            // Shutdown waits for this guard, so hold it for one slice only.
+            let guard = self.lifecycle.begin_submission()?;
+            let wait = admission.map_or(Duration::ZERO, |deadline| {
+                deadline.remaining().min(SEND_SLICE)
+            });
+            let sent = if wait.is_zero() {
+                self.msg_tx.try_send(message)
+            } else {
+                self.msg_tx
+                    .send_timeout(message, wait)
+                    .map_err(|error| match error {
+                        crossbeam::channel::SendTimeoutError::Timeout(unsent) => {
+                            crossbeam::channel::TrySendError::Full(unsent)
+                        }
+                        crossbeam::channel::SendTimeoutError::Disconnected(unsent) => {
+                            crossbeam::channel::TrySendError::Disconnected(unsent)
+                        }
+                    })
+            };
+            drop(guard);
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(crossbeam::channel::TrySendError::Full(unsent))
+                    if admission.is_some_and(|deadline| !deadline.is_expired()) =>
+                {
+                    message = unsent;
+                }
+                Err(error) => return Err(self.map_submission_error(error)),
+            }
+        }
     }
 
     /// A refused submission has no effects. Once the queue accepts it, the
@@ -742,21 +804,23 @@ impl RuntimeHandle {
         message: RuntimeMsg,
         started: std::time::Instant,
         deadline: OperationDeadline,
+        admission: Option<OperationDeadline>,
         has_writes: bool,
     ) -> MidgeResult<RuntimeResponse> {
         let request_id = message.request_id().ok_or_else(|| {
             MidgeError::Internal("transaction submission missing request ID".into())
         })?;
         let kind = message.kind_name();
-        let submission_guard = self.lifecycle.begin_submission()?;
         let response_rx = self
             .router
             .register_with_deadline(request_id, kind, started, deadline);
-        if let Err(error) = self.msg_tx.try_send(message) {
-            self.router.cancel(request_id);
-            return Err(self.map_submission_error(error));
+        if let Some(admission) = admission {
+            self.router.set_admission_deadline(request_id, admission);
         }
-        drop(submission_guard);
+        if let Err(error) = self.queue_commit(message, admission) {
+            self.router.cancel(request_id);
+            return Err(error);
+        }
 
         self.receive_routed_response(
             &response_rx,

@@ -44,6 +44,7 @@ impl IngestCoordinator {
         }
         self.submit(
             runtime,
+            submission.admission_timeout.is_some(),
             submission.ops.len(),
             collect_submit_timing,
             |request_id| runtime.send_apply_transaction_and_wait(request_id, submission),
@@ -61,6 +62,7 @@ impl IngestCoordinator {
         }
         self.submit(
             runtime,
+            submission.admission_timeout.is_some(),
             submission.source.len(),
             collect_submit_timing,
             |request_id| runtime.send_spilled_transaction_and_wait(request_id, submission),
@@ -78,11 +80,15 @@ impl IngestCoordinator {
     fn submit(
         &self,
         runtime: &RuntimeHandle,
+        may_wait: bool,
         expected_op_count: usize,
         collect_submit_timing: bool,
         send: impl FnOnce(u64) -> MidgeResult<RuntimeResponse>,
     ) -> MidgeResult<u64> {
-        self.check_write_stall(runtime)?;
+        // A commit that may wait for room is not refused on a hint.
+        if !may_wait {
+            self.check_write_stall(runtime)?;
+        }
         let request_id = next_request_id()?;
         let started_at = submit_timing_phase_start(collect_submit_timing);
         let response = send(request_id);

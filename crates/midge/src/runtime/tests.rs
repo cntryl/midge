@@ -40,6 +40,7 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: cntryl_midge_core::types::ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
     assert!(matches!(
         handle.send_apply_transaction_and_wait(730_001, submission(b"seed"))?,
@@ -936,6 +937,7 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
                 durability_policy: Some(DurabilityPolicy::Batched),
                 start_sequence: None,
                 conflict_policy: ConflictPolicy::LastWriteWins,
+                admission_timeout: None,
             },
             false,
         )
@@ -1022,6 +1024,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act
@@ -1059,6 +1062,7 @@ fn should_count_transaction_queue_rejections_once_without_retaining_requests() {
             start_sequence: 0,
             conflict_policy: ConflictPolicy::LastWriteWins,
             caller_span: cntryl_midge_core::telemetry::CallerSpan::default(),
+            admission_timeout: None,
         },
     );
     assert!(matches!(spilled, Err(MidgeError::WriteStall(_))));
@@ -1504,6 +1508,7 @@ fn should_answer_outcome_unknown_for_pending_apply_transaction_given_event_loop_
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act
@@ -1587,6 +1592,7 @@ fn should_finish_accepted_transaction_given_caller_times_out_before_event_loop_r
         durability_policy: Some(DurabilityPolicy::Strict),
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let caller = thread::spawn(move || {
@@ -2266,6 +2272,7 @@ fn should_bound_routed_transaction_response_when_runtime_accepts_without_respond
         durability_policy: None,
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act
@@ -2402,6 +2409,7 @@ fn should_count_abandoned_request_given_routed_transaction_when_caller_times_out
         durability_policy: None,
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act

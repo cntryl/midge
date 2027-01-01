@@ -9,13 +9,13 @@
 //! without [`EventLoop::respond`], must note or finish it here.
 
 use super::EventLoop;
-use crate::runtime::{RuntimeMsg, RuntimeResponse, TransactionOp};
+use crate::runtime::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// The column families one commit writes or asserts on.
-enum Families {
+pub(super) enum Families {
     One(u32),
     /// Several, or not known: every settle of any family waits for it.
     Several(Vec<u32>),
@@ -23,7 +23,7 @@ enum Families {
 }
 
 impl Families {
-    fn of(families: impl Iterator<Item = u32>) -> Self {
+    pub(super) fn of(families: impl Iterator<Item = u32>) -> Self {
         let mut first = None;
         let mut several = Vec::new();
         for family in families {
@@ -42,6 +42,39 @@ impl Families {
                 Self::Several(several)
             }
             None => Self::Unknown,
+        }
+    }
+
+    /// The families that are known. Empty for [`Self::Unknown`].
+    pub(super) fn known(&self) -> &[u32] {
+        match self {
+            Self::One(family) => std::slice::from_ref(family),
+            Self::Several(families) => families,
+            Self::Unknown => &[],
+        }
+    }
+
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => true,
+            _ => other.known().iter().any(|family| self.contains(*family)),
+        }
+    }
+
+    pub(super) fn of_message(message: &RuntimeMsg) -> Self {
+        match message {
+            RuntimeMsg::ApplyTransaction {
+                ops, assertions, ..
+            } => {
+                let written = ops.iter().map(crate::runtime::transaction_spill::op_cf_id);
+                let asserted = assertions.iter().map(|assertion| assertion.cf_id);
+                Self::of(written.chain(asserted))
+            }
+            // Reading the spilled runs for it would block this thread.
+            RuntimeMsg::ApplySpilledTransaction { source, .. } => {
+                source.family().map_or(Self::Unknown, Self::One)
+            }
+            _ => Self::Unknown,
         }
     }
 
@@ -120,35 +153,18 @@ impl EventLoop {
     /// Note a commit taken from the request queue. Noting one again, when it
     /// leaves a queue of this thread, changes nothing.
     pub(super) fn note_commit_received(&self, message: &RuntimeMsg) {
-        let (request_id, families) = match message {
-            RuntimeMsg::ApplyTransaction {
-                request_id,
-                ops,
-                assertions,
-                ..
-            } => {
-                let written = ops.iter().map(|op| match op {
-                    TransactionOp::Put { cf_id, .. }
-                    | TransactionOp::Delete { cf_id, .. }
-                    | TransactionOp::DeleteRange { cf_id, .. } => *cf_id,
-                });
-                let asserted = assertions.iter().map(|assertion| assertion.cf_id);
-                (*request_id, Families::of(written.chain(asserted)))
-            }
-            RuntimeMsg::ApplySpilledTransaction {
-                request_id, source, ..
-            } => (
-                *request_id,
-                // Reading the spilled runs for it would block this thread.
-                source.family().map_or(Families::Unknown, Families::One),
-            ),
-            _ => return,
+        let (RuntimeMsg::ApplyTransaction { request_id, .. }
+        | RuntimeMsg::ApplySpilledTransaction { request_id, .. }) = message
+        else {
+            return;
         };
+        let (request_id, families) = (*request_id, Families::of_message(message));
         self.settle.0.borrow_mut().open.insert(request_id, families);
     }
 
     /// Call after a commit was answered by any route.
     pub(super) fn finish_commit(&self, request_id: u64) {
+        self.parked.forget(request_id);
         for (waiter, cf_id) in self.settle.finish(request_id) {
             self.answer_settle(waiter, cf_id);
         }
@@ -193,8 +209,9 @@ impl EventLoop {
             .retain(|waiter| waiter.request_id != wait_request_id);
     }
 
-    /// Whether a caller may trust a new transaction's reads of `cf_id`.
-    fn settle_allowed(&self, cf_id: u32) -> MidgeResult<()> {
+    /// Whether a caller may trust a new transaction's reads of `cf_id`, and
+    /// whether a commit of it can still be applied.
+    pub(super) fn settle_allowed(&self, cf_id: u32) -> MidgeResult<()> {
         if !self.state.column_families.contains_key(&cf_id) {
             return Err(MidgeError::InvalidArgument(format!(
                 "column family {cf_id} does not exist"

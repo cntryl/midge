@@ -41,6 +41,7 @@ fn write(cf_id: u32, key: &'static [u8], policy: DurabilityPolicy) -> Transactio
         start_sequence: None,
         conflict_policy: ConflictPolicy::LastWriteWins,
         charge: None,
+        admission_timeout: None,
     }
 }
 

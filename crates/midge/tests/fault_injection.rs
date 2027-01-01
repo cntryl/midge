@@ -14,6 +14,9 @@ mod cloud_wal_fixture;
 #[path = "common/spill_fixture.rs"]
 mod spill_fixture;
 
+#[path = "fault_injection/admission_wait.rs"]
+mod admission_wait;
+
 #[path = "fault_injection/maintenance_concurrency.rs"]
 mod maintenance_concurrency;
 

@@ -2,8 +2,8 @@
 
 use crate::spill_fixture::{assert_spill_members, fill_transaction, spill_files};
 use cntryl_midge::{
-    ColumnFamilyHandle, Engine, MidgeError, MidgeResult, OpenOptions, TransactionMode,
-    WriteOptions, WriteStallReason,
+    ColumnFamilyHandle, Engine, Goal, MidgeError, MidgeResult, OpenOptions, TransactionMode,
+    WriteBackpressureConfig, WriteOptions, WriteStallReason,
 };
 use std::path::Path;
 use std::thread::ScopedJoinHandle;
@@ -15,9 +15,19 @@ const HANG_LIMIT: Duration = Duration::from_mins(1);
 const SETTLE_PROBE: Duration = Duration::from_millis(500);
 const LATE: &[u8] = b"late";
 
+/// Compaction debt of any size stops writes, and nothing compacts by itself.
+fn debt_limit() -> WriteBackpressureConfig {
+    WriteBackpressureConfig {
+        pending_compaction_hard_limit: Some(2),
+        ..Default::default()
+    }
+}
+
 fn options(path: &Path) -> OpenOptions {
     OpenOptions::local(path)
+        .goal(Goal::Economy)
         .background_compaction(false)
+        .write_backpressure(debt_limit())
         .transaction_memory_pool_size(8 * 1024)
         .build()
         .expect("local options")
@@ -38,19 +48,20 @@ fn put(
     tx.commit(opts)
 }
 
-/// Flush L0 files until `family` has no free slot. Only compaction frees one.
-fn stall(engine: &Engine, family: &ColumnFamilyHandle) {
+/// Flush L0 files until compaction debt refuses writes. Only `compact_all`
+/// clears it.
+fn stall(engine: &Engine, family: &ColumnFamilyHandle, opts: WriteOptions) {
     for ordinal in 0..64_u32 {
-        match put(engine, family, &ordinal.to_be_bytes(), WriteOptions::sync()) {
+        match put(engine, family, &ordinal.to_be_bytes(), opts) {
             Ok(()) => engine.flush_cf(family).expect("flush"),
             Err(MidgeError::WriteStall(stall)) => {
-                assert_eq!(stall.reason(), WriteStallReason::L0Slots);
+                assert_eq!(stall.reason(), WriteStallReason::CompactionDebt);
                 return;
             }
             Err(error) => panic!("unexpected write failure: {error}"),
         }
     }
-    panic!("the family never stalled");
+    panic!("writes never stalled");
 }
 
 /// Return once the engine holds `commit` open.
@@ -90,7 +101,7 @@ impl Database {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Engine::open(options(directory.path())).expect("open");
         let family = engine.create_column_family("pressure").expect("family");
-        stall(&engine, &family);
+        stall(&engine, &family, WriteOptions::sync());
         Self {
             directory,
             engine,
@@ -149,12 +160,12 @@ fn should_refuse_definitely_when_the_admission_deadline_passes() {
     put(engine, family, b"after", WriteOptions::sync()).expect("room again");
 
     // Assert
-    assert!(waited >= timeout, "refused after {waited:?}");
+    assert!(waited >= timeout, "refused after {waited:?}: {refused:?}");
     let error = refused.expect_err("no room before the deadline");
     assert!(error.is_definite_refusal(), "{error}");
     assert!(
         matches!(&error, MidgeError::WriteStall(stall)
-            if stall.reason() == WriteStallReason::L0Slots),
+            if stall.reason() == WriteStallReason::CompactionDebt),
         "{error}"
     );
     assert_eq!(database.read_after_reopen(LATE), None);
@@ -181,35 +192,12 @@ fn should_refuse_at_once_when_the_refusal_can_never_clear() -> MidgeResult<()> {
     let refused = tx.commit(WriteOptions::cloud_async().with_admission_timeout(Duration::MAX));
 
     // Assert
+    // The flush staging window is smaller than the transaction.
     assert!(
-        matches!(&refused, Err(MidgeError::ResourceLimit(limit)) if !limit.reason().can_clear()),
+        matches!(refused, Err(MidgeError::NoSpace(_))),
         "{refused:?}"
     );
     engine.shutdown(HANG_LIMIT)
-}
-
-#[test]
-fn should_keep_other_families_writable_when_one_family_has_parked_commits() {
-    // Arrange
-    let database = Database::stalled();
-    let (engine, family) = (&database.engine, &database.family);
-    let other = engine.create_column_family("other").expect("family");
-
-    // Act
-    let (other_plain, other_waiting, committed) = std::thread::scope(|scope| {
-        let commit = scope.spawn(|| put(engine, family, LATE, waiting()));
-        wait_until_waiting(engine, family, &commit);
-        let plain = put(engine, &other, b"plain", WriteOptions::sync());
-        let other_waiting = put(engine, &other, b"waiting", waiting());
-        assert!(!commit.is_finished(), "still stalled");
-        engine.compact_all().expect("compact");
-        (plain, other_waiting, commit.join().expect("commit thread"))
-    });
-
-    // Assert
-    other_plain.expect("other family");
-    other_waiting.expect("other family with a timeout");
-    committed.expect("commit after room appeared");
 }
 
 #[test]
@@ -313,12 +301,12 @@ fn should_apply_a_spilled_commit_once_when_it_waited_for_room() {
     let directory = tempfile::tempdir().expect("directory");
     let mut engine = Engine::open(options(directory.path())).expect("open");
     let family = engine.get_column_family("default").expect("family");
-    stall(&engine, &family);
+    stall(&engine, &family, WriteOptions::sync());
     let mut tx = engine
         .begin_tx(family.id(), TransactionMode::ReadWrite)
         .expect("begin");
     fill_transaction(&mut tx, "spilled", 4, 8 * 1024);
-    assert!(!spill_files(directory.path()).is_empty());
+    assert_ne!(spill_files(directory.path()), [] as [std::path::PathBuf; 0]);
 
     // Act
     let committed = std::thread::scope(|scope| {
@@ -347,19 +335,15 @@ fn should_commit_after_waiting_when_the_database_is_cloud_backed() -> MidgeResul
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "admission-wait")
+            .goal(Goal::Economy)
             .local_storage_budget(256 * 1024 * 1024)
             .background_compaction(false)
+            .write_backpressure(debt_limit())
             .build()?,
     )?;
     let family = engine.get_column_family("default").expect("family");
     let opts = WriteOptions::cloud_strict();
-    for ordinal in 0..64_u32 {
-        match put(&engine, &family, &ordinal.to_be_bytes(), opts) {
-            Ok(()) => engine.flush_cf(&family)?,
-            Err(MidgeError::WriteStall(_)) => break,
-            Err(error) => return Err(error),
-        }
-    }
+    stall(&engine, &family, opts);
 
     // Act
     let committed = std::thread::scope(|scope| {

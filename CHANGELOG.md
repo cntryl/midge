@@ -11,6 +11,11 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Added
 
+- `WriteOptions::with_admission_timeout(duration)` lets a commit wait for room
+  instead of failing at once. It is applied without a second attempt when room
+  appears in time, and otherwise returns the usual `WriteStall`, with nothing of
+  it left to apply. Waiting commits of one column family do not hold up others
+  (#1582).
 - `Transaction::staged_bytes()` and `Engine::max_transaction_bytes()`. A
   transaction within the limit is never refused for its size, so a bulk writer
   can split its work before a commit fails (#1585).

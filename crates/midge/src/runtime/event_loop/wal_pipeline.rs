@@ -221,6 +221,10 @@ impl EventLoop {
                 .is_some_and(requires_applied_prefix)
     }
 
+    pub(super) fn queued_wal_messages(&self) -> usize {
+        self.pipeline.wal_commits.deferred.len()
+    }
+
     pub(super) fn has_deferred_wal_messages(&self) -> bool {
         !self.pipeline.wal_commits.deferred.is_empty()
     }
@@ -282,17 +286,7 @@ impl EventLoop {
         if !self.wal_group_in_flight() {
             return Some(request);
         }
-        self.defer_wal_pipeline_message(RuntimeMsg::ApplyTransaction {
-            request_id: request.request_id,
-            ops: request.ops,
-            charge: request.charge,
-            assertions: request.assertions,
-            durability_policy: request.durability_policy,
-            start_sequence: request.start_sequence,
-            conflict_policy: request.conflict_policy,
-            response_tx: None,
-            caller_span: request.caller,
-        });
+        self.defer_wal_pipeline_message(request.into_message());
         None
     }
 
@@ -319,7 +313,7 @@ impl EventLoop {
             && message.is_mutation()
         {
             self.reject_pipeline_message(
-                &message,
+                message,
                 MidgeError::Fenced(
                     "strict WAL prefix failed before this write was admitted".into(),
                 ),
@@ -342,8 +336,8 @@ impl EventLoop {
             RuntimeMsg::Shutdown | RuntimeMsg::ShutdownWithResponse { .. }
         );
         if request_id.is_some() && !shutdown && self.deferred_callers_at_limit() {
-            self.reject_pipeline_message(
-                &message,
+            self.park_or_refuse(
+                message,
                 MidgeError::write_stall(
                     WriteStallReason::QueueFull,
                     "ordered WAL admission queue is full".into(),
@@ -360,8 +354,8 @@ impl EventLoop {
             {
                 Some(reservation)
             } else {
-                self.reject_pipeline_message(
-                    &message,
+                self.park_or_refuse(
+                    message,
                     MidgeError::write_stall(
                         WriteStallReason::QueueFull,
                         "ordered WAL admission byte limit is full".into(),
@@ -422,28 +416,21 @@ impl EventLoop {
         at_limit(deferred)
     }
 
-    fn reject_pipeline_message(&self, message: &RuntimeMsg, error: MidgeError) {
-        let response = RuntimeResponse::Error {
-            request_id: message.request_id().unwrap_or_default(),
-            error,
+    /// Answer a queued request by the channel its caller waits on. The request
+    /// is dropped first: a retry needs the memory of the refused commit.
+    pub(super) fn reject_pipeline_message(&self, message: RuntimeMsg, error: MidgeError) {
+        let request_id = message.request_id().unwrap_or_default();
+        let response = RuntimeResponse::Error { request_id, error };
+        let inline = match message {
+            RuntimeMsg::ApplyTransaction { response_tx, .. }
+            | RuntimeMsg::ApplySpilledTransaction { response_tx, .. } => response_tx,
+            _ => None,
         };
-        match message {
-            RuntimeMsg::ApplyTransaction {
-                response_tx: Some(sender),
-                ..
-            }
-            | RuntimeMsg::ApplySpilledTransaction {
-                response_tx: Some(sender),
-                ..
-            } => {
-                let _ = sender.send(response);
-                self.finish_commit(message.request_id().unwrap_or_default());
-            }
-            _ => {
-                if let Some(request_id) = message.request_id() {
-                    self.respond(request_id, response);
-                }
-            }
+        if let Some(sender) = inline {
+            let _ = sender.send(response);
+            self.finish_commit(request_id);
+        } else {
+            self.respond(request_id, response);
         }
     }
 
@@ -683,7 +670,7 @@ impl EventLoop {
             for pending in deferred {
                 if pending.message.is_mutation() {
                     self.reject_pipeline_message(
-                        &pending.message,
+                        pending.message,
                         MidgeError::Fenced(
                             "WAL prefix failed before this write was admitted".into(),
                         ),

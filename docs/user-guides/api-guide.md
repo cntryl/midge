@@ -131,7 +131,9 @@ deadline; an explicit runtime timeout must be greater than
 APIs that already accept a timeout, including `shutdown`, `verify_storage`,
 `wait_for_write_stall_clear`, `settle_commits`, `wait_cloud_durable`, and
 `get_runtime_metrics_with_timeout`, honor the caller's operation-specific
-budget. Fire-and-forget messages do not wait for a
+budget. A commit made with `WriteOptions::with_admission_timeout` may wait that
+long for room, and its response is due `runtime_response_timeout` later.
+Fire-and-forget messages do not wait for a
 response. Engine drop hands teardown to a reaper which may continue waiting for
 durability workers so writer fencing is not released early.
 
@@ -281,6 +283,17 @@ while let Some((key, value)) = rows.next().transpose()? {
     println!("{key:?} = {value:?}");
 }
 ```
+
+A commit that write pressure refuses fails with `WriteStall`. To wait for room
+instead of building the transaction again, give the commit a deadline:
+
+```rust
+let opts = WriteOptions::sync().with_admission_timeout(Duration::from_secs(30));
+tx.commit(opts)?;
+```
+
+See [transactions and MVCC](../transactions-and-mvcc.md) for what a waiting
+commit holds and what ends its wait.
 
 A scan bounded by a small `limit` fills the block cache like a point read; an
 unbounded or large scan reads through it without inserting, so it cannot evict

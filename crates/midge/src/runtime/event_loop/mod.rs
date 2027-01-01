@@ -182,6 +182,7 @@ pub struct EventLoop {
     pipeline: PipelineCoordination,
     authority: AuthorityReadResources,
     settle: settle::OpenCommits,
+    parked: parked_commits::ParkedCommits,
     shutdown: ShutdownState,
     diagnostics: EventLoopDiagnostics,
 }
@@ -321,6 +322,7 @@ impl EventLoop {
             },
             authority: AuthorityReadResources::new(read_diagnostics, config),
             settle: settle::OpenCommits::default(),
+            parked: parked_commits::ParkedCommits::default(),
             shutdown: ShutdownState {
                 shutting_down: false,
                 shutdown_cloud_drain_timeout: config.shutdown_cloud_drain_timeout,

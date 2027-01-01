@@ -104,6 +104,8 @@ pub(crate) struct TransactionSubmission {
     pub durability_policy: Option<DurabilityPolicy>,
     pub start_sequence: Option<u64>,
     pub conflict_policy: ConflictPolicy,
+    /// How long a refusal for write pressure may wait for room.
+    pub admission_timeout: Option<std::time::Duration>,
 }
 
 /// Bundled inputs for one spilled `ApplySpilledTransaction` submission.
@@ -116,6 +118,7 @@ pub(crate) struct SpilledTransactionSubmission {
     pub start_sequence: u64,
     pub conflict_policy: ConflictPolicy,
     pub caller_span: cntryl_midge_core::telemetry::CallerSpan,
+    pub admission_timeout: Option<std::time::Duration>,
 }
 
 /// Where a runtime message stands relative to an active storage-verification
@@ -334,6 +337,9 @@ pub enum RuntimeMsg {
 
     /// Best-effort cancel for a previous `SettleCommits` request.
     CancelSettleCommits { wait_request_id: u64 },
+    /// Shutdown was asked for: answer the commits that wait for room, which
+    /// would otherwise keep their transactions open. No response.
+    RefuseParkedCommits,
 
     /// Test-only actor entry point; see [`TestRuntimeMsg`].
     ///
@@ -567,6 +573,7 @@ impl RuntimeMsg {
             RuntimeMsg::CompactionComplete { .. }
             | RuntimeMsg::CancelWaitForWriteStallClear { .. }
             | RuntimeMsg::CancelSettleCommits { .. }
+            | RuntimeMsg::RefuseParkedCommits
             | RuntimeMsg::Shutdown => None,
 
             RuntimeMsg::Test(msg) => msg.request_id(),
@@ -603,6 +610,7 @@ impl RuntimeMsg {
             RuntimeMsg::CancelWaitForWriteStallClear { .. } => "CancelWaitForWriteStallClear",
             RuntimeMsg::SettleCommits { .. } => "SettleCommits",
             RuntimeMsg::CancelSettleCommits { .. } => "CancelSettleCommits",
+            RuntimeMsg::RefuseParkedCommits => "RefuseParkedCommits",
             RuntimeMsg::Test(msg) => msg.kind_name(),
         }
     }

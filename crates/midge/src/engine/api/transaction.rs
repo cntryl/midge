@@ -784,7 +784,9 @@ impl Transaction {
             Ok(CommitAction::Submit {
                 policy,
                 confirmation,
-            }) => self.submit_and_confirm(policy, confirmation, &mut timing),
+            }) => {
+                self.submit_and_confirm(policy, confirmation, opts.admission_timeout(), &mut timing)
+            }
             Err(error) => Err(error),
         };
 
@@ -827,6 +829,7 @@ impl Transaction {
         &mut self,
         policy: cntryl_midge_durability::wal::DurabilityPolicy,
         confirmation: Confirmation,
+        admission_timeout: Option<std::time::Duration>,
         timing: &mut Option<CommitTiming>,
     ) -> MidgeResult<u64> {
         let conflict_policy = match self.conflict_policy() {
@@ -845,6 +848,7 @@ impl Transaction {
             key_assertions,
             Some(policy),
             conflict_policy,
+            admission_timeout,
             timing.is_some(),
         );
         CommitTiming::record_submit(timing, started);
@@ -870,6 +874,7 @@ impl Transaction {
         key_assertions: Vec<crate::runtime::KeyAssertion>,
         durability_policy: Option<cntryl_midge_durability::wal::DurabilityPolicy>,
         conflict_policy: crate::runtime::ConflictPolicy,
+        admission_timeout: Option<std::time::Duration>,
         collect_submit_timing: bool,
     ) -> MidgeResult<u64> {
         if self.write_set.has_spills() {
@@ -887,6 +892,7 @@ impl Transaction {
                     caller_span: cntryl_midge_core::telemetry::CallerSpan::capture_for_family(
                         self.cf_id,
                     ),
+                    admission_timeout,
                 },
                 collect_submit_timing,
             )
@@ -903,6 +909,7 @@ impl Transaction {
                     durability_policy,
                     start_sequence: Some(self.start_sequence()),
                     conflict_policy,
+                    admission_timeout,
                 },
                 collect_submit_timing,
             )

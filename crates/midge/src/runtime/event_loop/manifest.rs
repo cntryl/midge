@@ -156,6 +156,7 @@ impl ManifestCoordinator {
         event_loop: &mut EventLoop,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) {
+        event_loop.fail_parked_commits_of_dropped_family(cf_id);
         let error_message = format!("column family {cf_id} was dropped");
         event_loop.pipeline.compaction_retries.clear(cf_id);
         event_loop.fail_settle_waiters_for_dropped_family(cf_id);
