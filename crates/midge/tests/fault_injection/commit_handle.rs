@@ -5,7 +5,7 @@ use cntryl_midge::{
     WriteStallReason,
 };
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Long enough that only a hang ends it.
 const HANG_LIMIT: Duration = Duration::from_mins(1);
@@ -23,8 +23,11 @@ fn open(path: &Path) -> MidgeResult<Engine> {
     )
 }
 
-/// Holds every WAL upload until released, and reports each one.
+/// Holds every WAL upload until released, and reports each one. The hold ends
+/// by itself after `HANG_LIMIT` in all, so a `submit` that blocks on an upload
+/// fails its test instead of sitting out the hold of each upload in turn.
 struct Uploads {
+    expires: Instant,
     entered: crossbeam::channel::Receiver<()>,
     release: Option<crossbeam::channel::Sender<()>>,
 }
@@ -33,13 +36,15 @@ impl Uploads {
     fn hold() -> Self {
         let (entered_tx, entered) = crossbeam::channel::unbounded();
         let (release, resume) = crossbeam::channel::bounded::<()>(0);
+        let expires = Instant::now() + HANG_LIMIT;
         fail::cfg_callback(UPLOAD, move || {
             let _ = entered_tx.send(());
             // Returns once the sender is dropped.
-            let _ = resume.recv_timeout(HANG_LIMIT);
+            let _ = resume.recv_deadline(expires);
         })
         .expect("hold uploads");
         Self {
+            expires,
             entered,
             release: Some(release),
         }
@@ -49,7 +54,16 @@ impl Uploads {
         self.entered.recv_timeout(HANG_LIMIT).expect("upload");
     }
 
+    /// Fails if anything sat out the hold, which no submission may do.
+    fn assert_held(&self) {
+        assert!(
+            Instant::now() < self.expires,
+            "a submit blocked on an upload"
+        );
+    }
+
     fn release(&mut self) {
+        self.assert_held();
         self.release = None;
     }
 }
@@ -222,6 +236,7 @@ fn should_refuse_a_submission_when_too_many_commits_are_in_flight() -> MidgeResu
             Ok(handle) => handles.push(handle),
             Err(error) => break error,
         }
+        uploads.assert_held();
         assert!(
             handles.len() <= 4096,
             "nothing bounds the commits in flight"
