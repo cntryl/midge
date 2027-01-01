@@ -360,6 +360,9 @@ impl ResponseRouter {
             .abandoned
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Held across the removal: an answer that finds the route gone must
+        // also find the commit here, or nothing would release it.
+        let mut commits = self.abandoned_commits();
         let Some((_, mut pending)) = self.pending.remove(&request_id) else {
             return false;
         };
@@ -367,9 +370,10 @@ impl ResponseRouter {
             commit.abandon();
             // Once applied, no conflict check is left to run.
             if !commit.is_applied() {
-                self.abandoned_commits().insert(request_id, commit);
+                commits.insert(request_id, commit);
             }
         }
+        drop(commits);
         let context = AbandonedRequest {
             request_kind: pending.request_kind,
             timeout,
@@ -783,6 +787,65 @@ mod tests {
             router.late_responses_total(),
             1,
             "a failed boundary send is a late response"
+        );
+    }
+
+    #[test]
+    fn should_release_a_commit_when_its_answer_arrives_while_its_caller_gives_up() {
+        use crate::runtime::pending_commit::{CommitObserver, Confirmation};
+        /// Lets the answer arrive in the middle of the abandonment.
+        struct Held {
+            answer: Sender<()>,
+            answered: Receiver<()>,
+            released: Arc<AtomicUsize>,
+        }
+        impl CommitObserver for Held {
+            fn applied(&self) {}
+            fn answered(&mut self, _: &RuntimeResponse) {}
+            fn abandoned(&mut self) {
+                self.answer.send(()).unwrap();
+                // The answer may have to wait until the abandonment is over.
+                let _ = self.answered.recv_timeout(Duration::from_millis(200));
+            }
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.released.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Arrange
+        let router = ResponseRouter::new();
+        let request_id = 21;
+        let released = Arc::new(AtomicUsize::new(0));
+        let (answer, answer_now) = channel::bounded(1);
+        let (answer_done, answered) = channel::bounded(1);
+        let _receiver = router.register(request_id, "ApplyTransaction");
+        let held = Box::new(Held {
+            answer,
+            answered,
+            released: Arc::clone(&released),
+        });
+        let commit = PendingCommit::new(Confirmation::AtApplication, None, held);
+        router.set_commit(request_id, commit);
+
+        // Act
+        let gave_up = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                answer_now.recv().unwrap();
+                router.complete(RuntimeResponse::Ok { request_id });
+                // The commit, and with it the other end, may be gone by now.
+                let _ = answer_done.send(());
+            });
+            router.abandon(request_id, Duration::ZERO)
+        });
+
+        // Assert
+        assert!(gave_up);
+        assert_eq!(
+            released.load(Ordering::SeqCst),
+            1,
+            "an answered commit must not keep its snapshot"
         );
     }
 
