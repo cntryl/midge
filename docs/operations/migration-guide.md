@@ -55,6 +55,7 @@ settings that only tuned Midge itself are gone:
 | `with_memtable_flush_threshold` | `with_memtable_size_limit`; a memtable is flushed when it reaches its size |
 | `lease_clock_skew_tolerance` | always half of `lease_ttl`, which was the default |
 | `cloud_write_policy` | removed; commit with `strict()`, or wait for a `buffered()` commit with `Engine::wait_cloud_durable` |
+| `workload`, `WorkloadProfile` | removed; use `Goal::Throughput` for heavy writes. Set `with_memtable_size_limit` to keep the larger memtable that `WriteHeavy` gave |
 | `background_compaction`, `compaction_concurrency`, `flush_concurrency`, `compaction_levels`, `write_backpressure` | removed |
 | `transaction_memory_pool_size`, `drop_transaction_wait_timeout` | removed |
 

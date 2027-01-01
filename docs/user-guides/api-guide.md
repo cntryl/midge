@@ -32,7 +32,7 @@ engine.shutdown(Duration::from_secs(30))?;
 
 `OpenOptions` also provides `in_memory`, `cloud`, and `cloud_simulated`. Build
 options before opening. Public builder controls include `goal`,
-`memory_budget`, `workload`, `with_memtable_size_limit`,
+`memory_budget`, `with_memtable_size_limit`,
 `operation_timeout`, `open_timeout`, `lease_ttl`, `on_lease_loss`, and
 `ttl_clock`. Most applications need only a location and a memory budget.
 

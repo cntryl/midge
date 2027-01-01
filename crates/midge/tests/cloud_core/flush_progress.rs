@@ -2,7 +2,7 @@ use super::cloud_flush_fixture::{value, MIB, PREFIX};
 use cntryl_midge::__internal::simulation::{Schedule, SimulatedClock, SimulatedObjectStore};
 use cntryl_midge::{
     CloudProviderConfig, CloudStorageLocation, Engine, Goal, MemoryBudget, MidgeResult,
-    OpenOptions, TransactionMode, WorkloadProfile, WriteOptions,
+    OpenOptions, TransactionMode, WriteOptions,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -23,7 +23,6 @@ fn options(
     .lease_clock_for_testing(Arc::new(clock.clone()))
     .memory_budget(MemoryBudget::Bytes(memory))
     .goal(Goal::Throughput)
-    .workload(WorkloadProfile::WriteHeavy)
     .background_compaction_for_testing(false)
 }
 

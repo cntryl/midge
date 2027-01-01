@@ -3,7 +3,7 @@
 use cntryl_midge::{
     Bytes, CloudProviderConfig, CloudStorageLocation, CloudWritePolicy, ColumnFamilyHandle, Engine,
     MemoryBudget, MidgeError, OpenOptions, OpenOptionsBuilder, Query, RuntimeMetricsSnapshot,
-    TransactionMode, WorkloadProfile, WriteOptions,
+    TransactionMode, WriteOptions,
 };
 use cntryl_midge::{ResourceLimitReason, WriteStallReason};
 use cntryl_midge_core::common::time::calendar::{aws_dates, http_date};
@@ -1430,7 +1430,6 @@ fn local_options(path: &Path) -> OpenOptions {
 fn stress_memory_and_workers(builder: OpenOptionsBuilder) -> OpenOptionsBuilder {
     let builder = builder
         .memory_budget(MemoryBudget::Auto)
-        .workload(WorkloadProfile::default())
         .with_memtable_size_limit(8 * 1024 * 1024)
         .memtable_flush_threshold_for_testing(4 * 1024 * 1024);
     if let Ok(workers) = std::env::var("MIDGE_STRESS_COMPACTION_WORKERS") {

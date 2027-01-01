@@ -67,7 +67,7 @@ pub fn prepare_sqrzl_namespace(provider: &cntryl_midge::CloudProviderConfig) -> 
 
 use cntryl_midge::{
     CloudWritePolicy, ColumnFamilyHandle, Engine, Goal, MemoryBudget, MidgeResult, OpenOptions,
-    Storage, WorkloadProfile, WriteOptions,
+    Storage, WriteOptions,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,7 +158,6 @@ impl MidgeOptions {
 
         open_opts = open_opts
             .memory_budget(MemoryBudget::Auto)
-            .workload(WorkloadProfile::default())
             .goal(Goal::default())
             .background_compaction_for_testing(self.enable_compaction)
             .with_memtable_size_limit(self.memtable_size)

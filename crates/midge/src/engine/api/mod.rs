@@ -24,7 +24,6 @@ pub use kv::{Key, Value};
 pub use options::CloudWritePolicy;
 pub use options::{
     Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget, Storage,
-    WorkloadProfile,
 };
 pub use query::Query;
 pub(crate) use transaction::TransactionInit;

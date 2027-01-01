@@ -9,7 +9,7 @@ use bytes::Bytes;
 use cntryl_midge::ResourceLimitReason;
 use cntryl_midge::{
     init_benchmark_telemetry, Engine, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions,
-    Query, TransactionMode, WorkloadProfile, WriteOptions,
+    Query, TransactionMode, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -193,7 +193,6 @@ fn qualification_target_sst_size(base_records: u64) -> usize {
 fn options(path: &Path, base_records: u64) -> MidgeResult<OpenOptions> {
     OpenOptions::local(path)
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(4 * 1024 * 1024 * 1024))
         .with_memtable_size_limit(256 * 1024 * 1024)
         .target_sst_size_for_testing(qualification_target_sst_size(base_records))

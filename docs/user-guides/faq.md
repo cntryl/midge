@@ -28,8 +28,7 @@ There is no standalone `Engine::delete_range` operation.
 
 ## How do I tune Midge?
 
-Start with `Goal`, `MemoryBudget`, and `WorkloadProfile`. Midge
-derives the other sizes, limits and schedules from them.
+Start with `Goal` and `MemoryBudget`. Midge derives the other sizes, limits and schedules from them.
 
 ## How do I report a problem?
 

@@ -5,10 +5,9 @@ hardware, workload, storage mode, cache warmth, compaction, and durability
 policy. Measure the workload that matters and keep the command, features,
 dataset, and variance with every result.
 
-Start with `Goal::{Latency, Throughput, Economy}`, `MemoryBudget`, and
-`WorkloadProfile`. Public overrides include memtable limits, transaction pool
-size, block-cache policy, cloud write policy, storage I/O timeout, and
-background compaction. Record the resolved options.
+Start with `Goal::{Latency, Throughput, Economy}` and `MemoryBudget`. Midge
+derives the other sizes. `with_memtable_size_limit` overrides the memtable
+size. Record the resolved options.
 
 `sync`, `buffered`, and `best_effort` measure different durability contracts;
 do not compare them as equivalent writes. A write stall or resource limit is a

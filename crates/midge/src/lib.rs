@@ -299,8 +299,7 @@ pub use config::{CompactionLevelConfig, WriteBackpressureConfig};
 #[doc(hidden)]
 pub use engine::api::CloudWritePolicy;
 pub use engine::{
-    Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget, Storage,
-    WorkloadProfile, WriteOptions,
+    Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget, Storage, WriteOptions,
 };
 
 // Key/value types

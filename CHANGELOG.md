@@ -46,7 +46,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Breaking: fewer settings. `operation_timeout` replaces
   `runtime_response_timeout` and `storage_io_timeout`, a memtable is flushed
   when it reaches its size limit, and Midge derives its compaction, flush,
-  backpressure, seal and clock settings itself. The traits `EngineApi`,
+  backpressure, seal and clock settings itself. `workload` and
+  `WorkloadProfile` are gone; `Goal` covers them. The traits `EngineApi`,
   `EngineAdministration`, `TransactionConditions`, `DynEngine`,
   `DynTransaction` and the type `ErasedEngine` are gone (#1594). See the
   [migration guide](docs/operations/migration-guide.md).

@@ -122,40 +122,6 @@ impl SharedMemoryBudget {
     }
 }
 
-/// Workload profile for optimizing derived parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WorkloadProfile {
-    /// Balanced read/write workload (default).
-    #[default]
-    Mixed,
-
-    /// Write-heavy workload (>70% writes).
-    ///
-    /// - Larger memtables
-    /// - More aggressive compaction
-    /// - Lower bloom filter priority
-    WriteHeavy,
-
-    /// Read-mostly workload (>70% reads).
-    ///
-    /// - More aggressive bloom filters
-    /// - Higher cache allocation
-    /// - Lower compaction priority
-    ReadMostly,
-
-    /// Range scan workload.
-    ///
-    /// - Sequential access optimization
-    /// - Lower bloom filter priority (not useful for ranges)
-    RangeScan,
-
-    /// TTL-heavy workload with frequent expirations.
-    ///
-    /// - More aggressive compaction
-    /// - Higher tombstone cleanup priority
-    TtlHeavy,
-}
-
 #[cfg(feature = "internal-testing")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
@@ -225,7 +191,6 @@ pub struct OpenOptions {
     memory_budget: MemoryBudget,
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
-    workload: WorkloadProfile,
     derived_memory_budget: usize,
     memtable: MemtableConfig,
     block_cache_size: usize,
@@ -264,7 +229,6 @@ pub struct OpenOptionsBuilder {
     memory_budget: MemoryBudget,
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
-    workload: WorkloadProfile,
     memtable: MemtableConfigInput,
     compaction: crate::compaction::OpenCompactionConfig,
     cloud: CloudWritePolicyConfig,
@@ -476,12 +440,6 @@ impl OpenOptions {
             .max(self.derived_memory_budget / 8)
             .saturating_mul(4)
             .saturating_add(1024 * 1024)
-    }
-
-    /// Return the configured workload profile.
-    #[must_use]
-    pub fn workload(&self) -> WorkloadProfile {
-        self.workload
     }
 
     /// Return the derived memtable size limit.
@@ -795,7 +753,6 @@ impl OpenOptionsBuilder {
             memory_budget: MemoryBudget::default(),
             cloud_wal_recovery_memory_budget: None,
             shared_memory_budget: None,
-            workload: WorkloadProfile::default(),
             memtable: MemtableConfigInput::default(),
             compaction: crate::compaction::OpenCompactionConfig::new(
                 0,
@@ -881,13 +838,6 @@ impl OpenOptionsBuilder {
     #[must_use]
     pub fn transaction_memory_pool_size_for_testing(mut self, bytes: usize) -> Self {
         self.memtable.transaction_pool_size = Some(bytes);
-        self
-    }
-
-    /// Set the workload profile hint.
-    #[must_use]
-    pub fn workload(mut self, profile: WorkloadProfile) -> Self {
-        self.workload = profile;
         self
     }
 
@@ -1237,11 +1187,10 @@ impl OpenOptionsBuilder {
         }
         .min(total_memory)
         .max(1);
-        let l0_compaction_trigger = match (self.goal, self.workload) {
-            (Goal::Latency, _) => 3,
-            (_, WorkloadProfile::WriteHeavy) => 8,
-            (Goal::Throughput, _) => 6,
-            _ => 4,
+        let l0_compaction_trigger = match self.goal {
+            Goal::Latency => 3,
+            Goal::Throughput => 6,
+            Goal::Economy => 4,
         };
         let compression_policy = Self::derive_compression_policy(self.goal);
 
@@ -1266,7 +1215,6 @@ impl OpenOptionsBuilder {
             memory_budget: self.memory_budget,
             cloud_wal_recovery_memory_budget: self.cloud_wal_recovery_memory_budget,
             shared_memory_budget: self.shared_memory_budget,
-            workload: self.workload,
             derived_memory_budget: total_memory,
             memtable: MemtableConfig {
                 size_limit: pools.memtable_size_limit,
@@ -1498,15 +1446,10 @@ impl OpenOptionsBuilder {
         total_memory: usize,
         max_memtable_size: usize,
     ) -> MidgeResult<usize> {
-        let base_memtable: usize = match self.goal {
+        let desired_memtable: usize = match self.goal {
             Goal::Latency => 64 * 1024 * 1024,
             Goal::Throughput => 256 * 1024 * 1024,
             Goal::Economy => 32 * 1024 * 1024,
-        };
-        let desired_memtable = match self.workload {
-            WorkloadProfile::WriteHeavy => base_memtable.saturating_mul(2),
-            WorkloadProfile::ReadMostly => base_memtable / 2,
-            _ => base_memtable,
         };
         match self.memtable.size_limit {
             Some(0) => Err(MidgeError::InvalidArgument(

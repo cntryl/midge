@@ -2,7 +2,6 @@
 
 use cntryl_midge::{
     Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, OpenOptionsBuilder, Storage,
-    WorkloadProfile,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,13 +33,11 @@ fn should_derive_same_pools_when_builder_calls_are_reordered() {
     // Act
     let first = OpenOptions::in_memory()
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(budget)
         .build()
         .expect("build first order");
     let second = OpenOptions::in_memory()
         .memory_budget(budget)
-        .workload(WorkloadProfile::WriteHeavy)
         .goal(Goal::Throughput)
         .build()
         .expect("build second order");
@@ -202,7 +199,7 @@ fn should_derive_runtime_response_timeout_above_storage_timeout_when_not_overrid
 }
 
 #[test]
-fn should_reject_runtime_response_timeout_when_not_above_storage_timeout() {
+fn should_reject_operation_timeout_when_not_above_storage_timeout() {
     // Arrange
     let timeout = Duration::from_secs(30);
 
@@ -211,14 +208,14 @@ fn should_reject_runtime_response_timeout_when_not_above_storage_timeout() {
         .storage_io_timeout_for_testing(timeout)
         .runtime_response_timeout_for_testing(timeout)
         .build()
-        .expect_err("runtime response timeout must enclose storage I/O");
+        .expect_err("the operation timeout must enclose one storage request");
 
     // Assert
     assert!(matches!(
         error,
         MidgeError::InvalidArgument(message)
-            if message.contains("runtime response timeout")
-                && message.contains("greater than storage I/O timeout")
+            if message.contains("operation_timeout must be greater than")
+                && message.contains("one storage request")
     ));
 }
 
@@ -265,7 +262,6 @@ fn should_build_config_given_minimal_defaults_when_only_path_provided() {
     assert_eq!(opts.storage(), &Storage::InMemory);
     assert_eq!(opts.goal(), Goal::Latency);
     assert_eq!(opts.memory_budget(), MemoryBudget::Auto);
-    assert_eq!(opts.workload(), WorkloadProfile::Mixed);
 }
 
 // ============================================================================
@@ -385,54 +381,6 @@ fn should_override_memtable_size_given_explicit_builder_when_building() {
 }
 
 // ============================================================================
-// WORKLOAD PROFILE OPTIMIZATION TESTS
-// ============================================================================
-
-#[test]
-fn should_optimize_params_given_write_heavy_profile_when_configured() {
-    // Arrange
-    let normal = OpenOptions::in_memory()
-        .workload(WorkloadProfile::Mixed)
-        .build()
-        .expect("build normal options");
-
-    // Act
-    let write_heavy = OpenOptions::in_memory()
-        .workload(WorkloadProfile::WriteHeavy)
-        .build()
-        .expect("build write-heavy options");
-
-    // Assert
-    assert_eq!(write_heavy.workload(), WorkloadProfile::WriteHeavy);
-    assert!(
-        write_heavy.memtable_size_limit() >= normal.memtable_size_limit(),
-        "Write-heavy should have larger memtables"
-    );
-}
-
-#[test]
-fn should_optimize_params_given_read_mostly_profile_when_configured() {
-    // Arrange
-    let normal = OpenOptions::in_memory()
-        .workload(WorkloadProfile::Mixed)
-        .build()
-        .expect("build normal options");
-
-    // Act
-    let read_mostly = OpenOptions::in_memory()
-        .workload(WorkloadProfile::ReadMostly)
-        .build()
-        .expect("build read-mostly options");
-
-    // Assert
-    assert_eq!(read_mostly.workload(), WorkloadProfile::ReadMostly);
-    assert!(
-        read_mostly.block_cache_size() >= normal.block_cache_size(),
-        "Read-mostly should prioritize cache"
-    );
-}
-
-// ============================================================================
 // INTERACTION TESTS (Multiple Knobs)
 // ============================================================================
 
@@ -444,7 +392,6 @@ fn should_derive_consistent_params_given_all_knobs_set_when_building() {
     let opts = OpenOptions::in_memory()
         .goal(Goal::Throughput)
         .memory_budget(MemoryBudget::Bytes(1024 * 1024 * 1024)) // 1GB
-        .workload(WorkloadProfile::WriteHeavy)
         .build()
         .expect("build options");
 
@@ -452,7 +399,7 @@ fn should_derive_consistent_params_given_all_knobs_set_when_building() {
     assert_eq!(opts.goal(), Goal::Throughput);
     assert!(
         opts.memtable_size_limit() > 64 * 1024 * 1024,
-        "Write-heavy + throughput should have large memtables"
+        "Throughput should have large memtables"
     );
 }
 
@@ -542,7 +489,6 @@ fn should_clone_options_preserving_all_settings_given_configured_opts_when_cloni
     // Arrange
     let original = OpenOptions::in_memory()
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .runtime_response_timeout_for_testing(Duration::from_secs(45))
         .build()
         .expect("build options");
@@ -553,7 +499,6 @@ fn should_clone_options_preserving_all_settings_given_configured_opts_when_cloni
     // Assert
     assert_eq!(cloned.storage(), original.storage());
     assert_eq!(cloned.goal(), original.goal());
-    assert_eq!(cloned.workload(), original.workload());
     assert_eq!(cloned.memtable_size_limit(), original.memtable_size_limit());
     assert_eq!(cloned.operation_timeout(), original.operation_timeout());
 }

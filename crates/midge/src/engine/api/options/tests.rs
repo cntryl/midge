@@ -229,13 +229,6 @@ fn should_have_auto_as_default_memory_budget() {
     assert_eq!(MemoryBudget::default(), MemoryBudget::Auto);
 }
 
-// ========== WorkloadProfile Enum Tests ==========
-
-#[test]
-fn should_have_mixed_as_default_workload() {
-    assert_eq!(WorkloadProfile::default(), WorkloadProfile::Mixed);
-}
-
 // ========== Cloud Provider Constructor Tests ==========
 
 #[test]
@@ -735,7 +728,6 @@ fn should_create_in_memory_options() {
     assert_eq!(opts.storage, Storage::InMemory);
     assert_eq!(opts.goal, Goal::Latency);
     assert_eq!(opts.memory_budget, MemoryBudget::Auto);
-    assert_eq!(opts.workload, WorkloadProfile::Mixed);
 }
 
 #[test]
@@ -802,12 +794,6 @@ fn should_set_memory_budget_when_calling_memory_budget() {
 }
 
 #[test]
-fn should_set_workload_when_calling_workload() {
-    let opts = OpenOptions::in_memory().workload(WorkloadProfile::WriteHeavy);
-    assert_eq!(opts.workload, WorkloadProfile::WriteHeavy);
-}
-
-#[test]
 fn should_support_fluent_builder_chain() {
     // Arrange
     // (no setup required)
@@ -815,7 +801,6 @@ fn should_support_fluent_builder_chain() {
     // Act
     let opts = OpenOptions::local("./db")
         .goal(Goal::Latency)
-        .workload(WorkloadProfile::ReadMostly)
         .build()
         .expect("build options");
 
@@ -827,7 +812,6 @@ fn should_support_fluent_builder_chain() {
         }
     );
     assert_eq!(opts.goal, Goal::Latency);
-    assert_eq!(opts.workload, WorkloadProfile::ReadMostly);
 }
 
 #[test]
@@ -845,25 +829,6 @@ fn should_derive_parameters_when_building() {
     assert!(opts.memtable_size_limit() > 0);
     assert!(opts.target_sst_size() > 0);
     assert!(opts.block_cache_size() > 0);
-}
-
-#[test]
-fn should_use_different_memtable_sizes_for_different_workloads() {
-    // Arrange
-    // (no setup required)
-
-    // Act
-    let normal = OpenOptions::in_memory()
-        .workload(WorkloadProfile::Mixed)
-        .build()
-        .expect("build normal options");
-    let write_heavy = OpenOptions::in_memory()
-        .workload(WorkloadProfile::WriteHeavy)
-        .build()
-        .expect("build write-heavy options");
-
-    // Assert
-    assert!(write_heavy.memtable_size_limit() >= normal.memtable_size_limit());
 }
 
 #[test]
@@ -909,7 +874,6 @@ fn should_clone_options() {
     // itself doesn't derive PartialEq).
     let original = OpenOptions::in_memory()
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .with_memtable_size_limit(16 * 1024 * 1024)
         .transaction_memory_pool_size_for_testing(2 * 1024 * 1024);
 
@@ -920,7 +884,6 @@ fn should_clone_options() {
 
     // Assert: clone carries every field forward independently
     assert_eq!(cloned_opts.goal(), original_opts.goal());
-    assert_eq!(cloned_opts.workload(), original_opts.workload());
     assert_eq!(
         cloned_opts.memtable_size_limit(),
         original_opts.memtable_size_limit()
@@ -930,7 +893,6 @@ fn should_clone_options() {
         original_opts.transaction_memory_pool_size()
     );
     assert_eq!(cloned_opts.goal(), Goal::Throughput);
-    assert_eq!(cloned_opts.workload(), WorkloadProfile::WriteHeavy);
     assert_eq!(cloned_opts.memtable_size_limit(), 16 * 1024 * 1024);
 }
 

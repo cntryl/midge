@@ -1,6 +1,6 @@
 use cntryl_midge::{
     ColumnFamilyHandle, Engine, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, Query,
-    SharedMemoryBudget, TransactionMode, WorkloadProfile, WriteOptions,
+    SharedMemoryBudget, TransactionMode, WriteOptions,
 };
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -234,7 +234,6 @@ fn should_finish_shutdown_flush_after_reopening_at_8_mib() {
             "8mib-reopen-flush",
         )
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
         .build()
         .unwrap()
@@ -298,7 +297,6 @@ fn should_scan_overlapping_long_indexes_at_32_mib() {
             "overlapping-indexes",
         )
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
         .background_compaction_for_testing(false)
         .build()

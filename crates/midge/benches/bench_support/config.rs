@@ -159,7 +159,6 @@ impl MidgeOptions {
         // Apply user-specified high-level knobs
         open_opts = open_opts
             .memory_budget(cntryl_midge::MemoryBudget::Auto)
-            .workload(cntryl_midge::WorkloadProfile::default())
             .goal(cntryl_midge::Goal::default())
             .background_compaction_for_testing(self.enable_compaction)
             .compaction_concurrency_for_testing(workers)

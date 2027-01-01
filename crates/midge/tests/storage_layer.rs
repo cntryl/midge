@@ -784,8 +784,7 @@ mod streaming_scan_hardening {
 mod compression_compatibility {
     use crate::selected_sst::{seeded_bytes, single, tables};
     use cntryl_midge::{
-        Engine, EngineHealth, Goal, OpenOptions, Query, TransactionMode, WorkloadProfile,
-        WriteOptions,
+        Engine, EngineHealth, Goal, OpenOptions, Query, TransactionMode, WriteOptions,
     };
     use cntryl_midge_core::codec::CompressionAlgo;
     use cntryl_midge_table::sst::v12::{Footer, FOOTER_SIZE};
@@ -836,7 +835,6 @@ mod compression_compatibility {
     fn local_options(path: &Path, goal: Goal) -> cntryl_midge::OpenOptions {
         OpenOptions::local(path)
             .goal(goal)
-            .workload(WorkloadProfile::WriteHeavy)
             .background_compaction_for_testing(false)
             .build()
             .expect("build local throughput options")
