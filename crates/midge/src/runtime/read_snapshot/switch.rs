@@ -1,4 +1,5 @@
-//! Move a snapshot from a flushed memtable to the table that holds its rows.
+//! Move a snapshot from a replaced memtable to what now holds its rows: the
+//! tables that its flush wrote or, in memory mode, its copy without dead keys.
 //!
 //! The replacement keeps every other source, and above all the reader's own
 //! SST view: a later view can hold a compaction that dropped rows which
@@ -6,10 +7,11 @@
 //! a flush writes every version and range tombstone of the memtable.
 
 use super::{
-    Arc, MidgeResult, ReadSnapshot, ReadSnapshotSources, SelectedTable, SelectedTables,
+    Arc, MidgeError, MidgeResult, ReadSnapshot, ReadSnapshotSources, SelectedTable, SelectedTables,
     SkipListMemtable,
 };
 use crate::runtime::memory::EngineMemory;
+use crate::runtime::sst_read_view::SstReadView;
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
 use cntryl_midge_durability::selection::local::ViewProtector;
 use std::collections::HashSet;
@@ -18,9 +20,21 @@ use std::sync::Weak;
 /// The sources of one transaction. Readers load them once per operation.
 pub(crate) type SnapshotCell = arc_swap::ArcSwap<ReadSnapshot>;
 
-/// One published flush, as a replacement for its memtable.
-pub(crate) struct FlushSwitch {
+/// What takes the place of one memtable.
+pub(crate) struct MemtableSwitch {
     memtable: Weak<SkipListMemtable>,
+    target: Target,
+}
+
+enum Target {
+    Flushed(Box<FlushedTables>),
+    /// The copy must hold every row that a switched reader can see. Weak, so
+    /// that a copy which was itself replaced is not kept alive.
+    Rebuilt(Weak<SkipListMemtable>),
+}
+
+/// One published flush.
+struct FlushedTables {
     /// Every table the flush wrote: together they hold the memtable's rows.
     tables: Vec<SelectedTable>,
     budget: ResourceBudget,
@@ -55,7 +69,7 @@ impl ReadSnapshot {
     }
 }
 
-impl FlushSwitch {
+impl MemtableSwitch {
     /// The installed view must still protect `tables`.
     pub(crate) fn new(
         memtable: &Arc<SkipListMemtable>,
@@ -75,12 +89,23 @@ impl FlushSwitch {
         }
         Ok(Self {
             memtable: Arc::downgrade(memtable),
-            tables,
-            budget,
-            pools,
-            protector,
-            _table_pin: table_pin,
+            target: Target::Flushed(Box::new(FlushedTables {
+                tables,
+                budget,
+                pools,
+                protector,
+                _table_pin: table_pin,
+            })),
         })
+    }
+
+    /// `copy` was built from `memtable` for a horizon and an expiry time that
+    /// are not newer than those of any reader.
+    pub(crate) fn rebuilt(memtable: &Arc<SkipListMemtable>, copy: &Arc<SkipListMemtable>) -> Self {
+        Self {
+            memtable: Arc::downgrade(memtable),
+            target: Target::Rebuilt(Arc::downgrade(copy)),
+        }
     }
 
     /// Whether any reader can still hold the memtable.
@@ -104,25 +129,27 @@ impl FlushSwitch {
         match self.replace(&snapshot.sources) {
             Ok(sources) => Replacement(Some((Arc::clone(&snapshot.sources), sources))),
             Err(error) => {
-                tracing::warn!(%error, "a reader keeps a flushed memtable");
+                tracing::warn!(%error, "a reader keeps a replaced memtable");
                 Replacement(None)
             }
         }
     }
 
     fn replace(&self, old: &ReadSnapshotSources) -> MidgeResult<Arc<ReadSnapshotSources>> {
-        let sst_view = SelectedTables::with_tables(
-            &old.sst_view,
-            &self.tables,
-            &self.budget,
-            self.pools.as_ref(),
-        )?;
-        // Tracked while the old view and the table pin still protect each name.
-        if let Some(protector) = &self.protector {
-            protector.protect(&sst_view.pinned_sst_names())?;
-        }
+        let (sst_view, replacement) = match &self.target {
+            Target::Flushed(flush) => (
+                flush.view_for(&old.sst_view)?,
+                Arc::new(SkipListMemtable::new()),
+            ),
+            Target::Rebuilt(copy) => (
+                Arc::clone(&old.sst_view),
+                copy.upgrade().ok_or_else(|| {
+                    MidgeError::Internal("the copy of a memtable was replaced".into())
+                })?,
+            ),
+        };
         let memtable = if self.holds(&old.memtable) {
-            Arc::new(SkipListMemtable::new())
+            replacement
         } else {
             Arc::clone(&old.memtable)
         };
@@ -140,5 +167,17 @@ impl FlushSwitch {
             memory_mode: old.memory_mode,
             diagnostics: Arc::clone(&old.diagnostics),
         }))
+    }
+}
+
+impl FlushedTables {
+    fn view_for(&self, old: &SstReadView) -> MidgeResult<Arc<SstReadView>> {
+        let view =
+            SelectedTables::with_tables(old, &self.tables, &self.budget, self.pools.as_ref())?;
+        // Tracked while the old view and the table pin still protect each name.
+        if let Some(protector) = &self.protector {
+            protector.protect(&view.pinned_sst_names())?;
+        }
+        Ok(view)
     }
 }

@@ -17,6 +17,11 @@ const VALUE: [u8; 128] = [7; 128];
 const BATCH: u32 = 100;
 /// Rounds of `BATCH` rows: more than five times the hard limit in total.
 const SEVERAL_BUDGETS: u32 = 400;
+/// Rounds whose deletes nearly fill the memtable.
+const DEAD_BEFORE: u32 = 120;
+/// Up to here the writes fit only if those deletes are freed: about 60 more
+/// rounds fit then, and about 7 while an open transaction holds the old table.
+const NEEDS_REBUILD: u32 = 160;
 
 struct ManualClock(AtomicU64);
 
@@ -285,5 +290,83 @@ fn should_keep_accepting_writes_when_rows_expire_for_several_budgets() -> MidgeR
     // Assert
     assert_eq!(seen, Some(VALUE.to_vec()));
     assert_eq!(latest(&engine, &key("churn", 1, 0))?, None);
+    Ok(())
+}
+
+/// A caller that waits for room before it commits holds its transaction open
+/// meanwhile. That transaction must not be what keeps the memory short (#1599).
+#[test]
+fn should_report_room_when_the_waiting_caller_holds_an_open_transaction() -> MidgeResult<()> {
+    // Arrange
+    let engine = open()?;
+
+    // Act
+    for round in 0..SEVERAL_BUDGETS {
+        for delete in [false, true] {
+            let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+            for row in 0..BATCH {
+                if delete {
+                    tx.delete(key("churn", round, row))?;
+                } else {
+                    tx.put(key("churn", round, row), VALUE.to_vec(), None)?;
+                }
+            }
+            let clear = engine.wait_for_write_stall_clear(0, std::time::Duration::from_secs(5))?;
+
+            // Assert
+            assert!(clear, "round {round}, delete {delete}: no room reported");
+            tx.commit(WriteOptions::best_effort())?;
+        }
+    }
+    Ok(())
+}
+
+/// An open transaction moves to the copy, so the copy must keep a row that
+/// expired only after the transaction fixed its read time.
+#[test]
+fn should_keep_rows_an_open_transaction_sees_when_they_expire_before_the_rebuild() -> MidgeResult<()>
+{
+    // Arrange: dead rows make a rebuild worthwhile before the reader opens.
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000_000)));
+    let engine = open_with(Some(Arc::clone(&clock)))?;
+    commit(&engine, |tx| {
+        tx.put(b"short".to_vec(), b"value".to_vec(), Some(10))
+    })?;
+    churn(&engine, 0..DEAD_BEFORE)?;
+    let reader = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+
+    // Act: the row expires, then writes need the memory of the dead rows.
+    clock.0.fetch_add(60_000, Ordering::SeqCst);
+    churn(&engine, DEAD_BEFORE..NEEDS_REBUILD)?;
+
+    // Assert
+    assert_eq!(read(&reader, b"short")?, Some(b"value".to_vec()));
+    assert_eq!(latest(&engine, b"short")?, None);
+    Ok(())
+}
+
+#[test]
+fn should_still_find_a_conflict_when_the_open_transaction_moved_to_the_copy() -> MidgeResult<()> {
+    // Arrange
+    let engine = open()?;
+    commit(&engine, |tx| {
+        tx.put(b"contested".to_vec(), b"old".to_vec(), None)
+    })?;
+    churn(&engine, 0..DEAD_BEFORE)?;
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    tx.set_conflict_policy(ConflictPolicy::AbortOnWriteConflict);
+    tx.put(b"contested".to_vec(), b"mine".to_vec(), None)?;
+
+    // Act: another writer wins, then writes need the memory of the dead rows.
+    commit(&engine, |tx| tx.delete(b"contested".to_vec()))?;
+    churn(&engine, DEAD_BEFORE..NEEDS_REBUILD)?;
+
+    // Assert
+    assert_eq!(read(&tx, b"contested")?, Some(b"mine".to_vec()));
+    let error = tx
+        .commit(WriteOptions::best_effort())
+        .expect_err("the other writer committed first");
+    assert!(matches!(error, MidgeError::WriteConflict(_)), "{error:?}");
+    assert_eq!(latest(&engine, b"contested")?, None);
     Ok(())
 }

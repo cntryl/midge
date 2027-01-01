@@ -5,7 +5,7 @@ use super::{
     MAX_RECENT_DELETE_RANGES,
 };
 use crate::runtime::{
-    read_snapshot::{FlushSwitch, KnownTables, OutputPins, PreparedCloudView, SelectedTables},
+    read_snapshot::{KnownTables, MemtableSwitch, OutputPins, PreparedCloudView, SelectedTables},
     sst_read_view::SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -111,7 +111,7 @@ impl RuntimeState {
         family: u32,
         memtable: &Arc<SkipListMemtable>,
         names: &[String],
-    ) -> MidgeResult<FlushSwitch> {
+    ) -> MidgeResult<MemtableSwitch> {
         let views = self
             .manifest
             .selected_views
@@ -127,7 +127,7 @@ impl RuntimeState {
             Selection::Local(selection) => Some(selection.view_protector()),
             Selection::Cloud(_) => None,
         };
-        FlushSwitch::new(
+        MemtableSwitch::new(
             memtable,
             tables,
             self.local_view_budget()?,
