@@ -112,17 +112,12 @@ fn flush(handle: &CatalogHandle, rows: &RecoveredWal, memory: &ResourceBudget) {
         .unwrap()
         .retain(source.clone())
         .unwrap();
-    let edit = CatalogEdit::PrepareFlush {
+    let edit = CatalogEdit::Flush {
         built,
         through: rows.through,
     };
     handle
         .publish(selected.root(), [30; 16], edit, TIMEOUT)
-        .unwrap();
-    let prepared = handle.selected(TIMEOUT).unwrap();
-    let commit = CatalogEdit::CommitIntent([30; 16]);
-    handle
-        .publish(prepared.root(), [31; 16], commit, TIMEOUT)
         .unwrap();
 }
 
@@ -251,7 +246,7 @@ fn should_keep_inherited_files_when_the_writer_stops_before_replacing_its_root()
     let fault = device.inject(Fault {
         op: FaultOp::Rename,
         path: "ROOT.tmp".into(),
-        nth: 2, // The prepare succeeds and the commit does not.
+        nth: 1,
         effect: FaultEffect::Before,
         error: FaultError::Io,
     });

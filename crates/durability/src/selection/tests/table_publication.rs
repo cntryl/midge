@@ -360,7 +360,7 @@ fn should_decode_the_output_once_when_publishing_a_built_flush() {
         .unwrap()
         .retain(source.clone())
         .unwrap();
-    let edit = local::CatalogEdit::PrepareFlush { built, through: 3 };
+    let edit = local::CatalogEdit::Flush { built, through: 3 };
     let outcome = handle.publish(selected.root(), [10; 16], edit, TIMEOUT);
 
     // Assert

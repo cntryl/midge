@@ -57,19 +57,10 @@ fn should_reuse_live_readers_when_a_frozen_memtable_is_flushed() -> MidgeResult<
     let factory = TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None)?;
     let built = factory.flush(&frozen, 4, &memory)?.retain(frozen.clone())?;
     let table = built.table().id();
-    let edit = CatalogEdit::PrepareFlush { built, through: 4 };
-    handle.publish(selected.root(), [10; 16], edit, timeout)?;
-    let pending = Arc::new(handle.selected(timeout)?);
-    state.install_local_views(pending.clone(), &memory)?;
-    let (_, preparing) = publish(&state);
+    let edit = CatalogEdit::Flush { built, through: 4 };
 
     // Act
-    handle.publish(
-        pending.root(),
-        [11; 16],
-        CatalogEdit::CommitIntent([10; 16]),
-        timeout,
-    )?;
+    handle.publish(selected.root(), [10; 16], edit, timeout)?;
     let committed = Arc::new(handle.selected(timeout)?);
     let pressure = memory.reserve(memory.limit() - memory.used(), "test pressure")?;
     let denied = state.install_local_views(committed.clone(), &memory);
@@ -78,7 +69,7 @@ fn should_reuse_live_readers_when_a_frozen_memtable_is_flushed() -> MidgeResult<
     state.install_local_views(committed, &memory)?;
     state.get_cf_mut(0).unwrap().immutable_memtables.clear();
     let (through, current) = publish(&state);
-    let regressed = state.install_local_views(pending, &memory);
+    let regressed = state.install_local_views(Arc::new(selected), &memory);
     state.column_families[&0]
         .memtable
         .put_with_seq(b"d".to_vec(), b"new".to_vec(), 7, None)?;
@@ -86,9 +77,8 @@ fn should_reuse_live_readers_when_a_frozen_memtable_is_flushed() -> MidgeResult<
     let (latest, updated) = publish(&state);
 
     // Assert
-    assert!(Arc::ptr_eq(&freezing, &preparing));
     assert!(matches!(denied, Err(MidgeError::ResourceLimit(_))));
-    assert!(Arc::ptr_eq(&preparing, &unchanged));
+    assert!(Arc::ptr_eq(&freezing, &unchanged));
     assert!(matches!(regressed, Err(MidgeError::WriteConflict(_))));
     assert_eq!(state.manifest.files[0].name, table.name());
     assert_eq!(pinned.get(b"a", earlier)?, Some(b"old".to_vec()));
@@ -138,11 +128,8 @@ fn should_preserve_family_views_when_a_selected_handle_fails_verification() -> M
     let factory = TableFactory::from_selection(&created, 1, 4096, CompressionPolicy::None)?;
     let built = factory.flush(&source, 2, &memory)?.retain(source.clone())?;
     let table = built.table().id();
-    let prepare = CatalogEdit::PrepareFlush { built, through: 2 };
-    handle.publish(created.root(), [11; 16], prepare, timeout)?;
-    let pending = handle.selected(timeout)?;
-    let commit = CatalogEdit::CommitIntent([11; 16]);
-    handle.publish(pending.root(), [12; 16], commit, timeout)?;
+    let flush = CatalogEdit::Flush { built, through: 2 };
+    handle.publish(created.root(), [11; 16], flush, timeout)?;
     let selected = Arc::new(handle.selected(timeout)?);
     let path = directory.path().join(table.name());
     let original = std::fs::read(&path)?;
@@ -186,13 +173,13 @@ fn should_keep_pinned_snapshots_stable_when_refreshing_a_worker_selection() -> M
     let (journal, initial) = local::open(fs.clone(), [1; 16], &memory, timeout)?;
     let (_writer, handle) = journal.into_writer_with_catalog(memory.clone())?;
     let cache = SnapshotCache::new();
-    let prepare = |source: Arc<SkipListMemtable>, through, id| -> MidgeResult<LocalSelection> {
+    let flush = |source: Arc<SkipListMemtable>, through, id| -> MidgeResult<LocalSelection> {
         let selected = handle.selected(timeout)?;
         let factory = TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None)?;
         let built = factory
             .flush(&source, through, &memory)?
             .retain(source.clone())?;
-        let edit = CatalogEdit::PrepareFlush { built, through };
+        let edit = CatalogEdit::Flush { built, through };
         handle.publish(selected.root(), id, edit, timeout)?;
         handle.selected(timeout)
     };
@@ -213,29 +200,17 @@ fn should_keep_pinned_snapshots_stable_when_refreshing_a_worker_selection() -> M
     };
     let rows = Arc::new(SkipListMemtable::new());
     rows.put_with_seq(b"k".to_vec(), b"live".to_vec(), 1, None)?;
-    let prepared = prepare(rows, 2, [10; 16])?;
-    handle.publish(
-        prepared.root(),
-        [11; 16],
-        CatalogEdit::CommitIntent([10; 16]),
-        timeout,
-    )?;
+    let first = flush(rows, 2, [10; 16])?;
     let deletes = Arc::new(SkipListMemtable::new());
     deletes.delete_range_with_seq(b"a", b"z", 3)?;
-    let pending = prepare(deletes, 4, [12; 16])?;
-    refresh(&pending)?;
+    refresh(&first)?;
     let (earlier, pinned) = cache.load_family(0).unwrap();
 
     // Act
-    handle.publish(
-        pending.root(),
-        [13; 16],
-        CatalogEdit::CommitIntent([12; 16]),
-        timeout,
-    )?;
-    let stale = refresh(&pending);
+    let second = flush(deletes, 4, [12; 16])?;
+    let stale = refresh(&first);
     let unchanged = cache.load_family(0).unwrap();
-    refresh(&handle.selected(timeout)?)?;
+    refresh(&second)?;
     let (later, current) = cache.load_family(0).unwrap();
 
     // Assert

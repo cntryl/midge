@@ -95,15 +95,14 @@ impl ConcurrentFixture {
             .flush(source, through, &budget)?
             .retain(source.clone())?;
         let table = built.table().id();
-        let publish = |edit| -> MidgeResult<_> {
+        let publish = |edit| -> MidgeResult<()> {
             let id = *uuid::Uuid::new_v4().as_bytes();
             let current = catalog.selected(HANG_LIMIT)?;
             let receipt = catalog.publish(current.root(), id, edit, HANG_LIMIT)?;
             assert_eq!(receipt, CatalogOutcome::Published);
-            Ok(id)
+            Ok(())
         };
-        let intent = publish(CatalogEdit::PrepareFlush { built, through })?;
-        publish(CatalogEdit::CommitIntent(intent))?;
+        publish(CatalogEdit::Flush { built, through })?;
         for target in 1..=level {
             publish(CatalogEdit::Promote {
                 inputs: vec![table.table],

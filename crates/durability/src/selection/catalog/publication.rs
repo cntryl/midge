@@ -10,13 +10,6 @@ use crate::selection::table::DurableTable;
 const RESIDUE_ENTRIES: usize = 1024;
 
 impl Catalog {
-    pub(in crate::selection) fn is_flush(&self, intent: Identity) -> bool {
-        self.intents
-            .pending
-            .get(&intent)
-            .is_some_and(|edit| edit.through.is_some())
-    }
-
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.intents.pending.len()
@@ -35,13 +28,6 @@ impl Catalog {
 
     pub(in crate::selection) fn next_pending(&self) -> Option<Identity> {
         self.intents.pending.keys().next().copied()
-    }
-
-    pub(in crate::selection) fn compaction_inputs(&self, intent: Identity) -> &[Identity] {
-        self.intents
-            .pending
-            .get(&intent)
-            .map_or(&[], |edit| edit.inputs.as_slice())
     }
 
     pub(in crate::selection) fn retired_table(&self, id: Identity) -> Option<&VerifiedTable> {
@@ -294,28 +280,27 @@ impl Catalog {
         fs: &dyn Fs,
         proven: &[DurableTable],
     ) -> MidgeResult<()> {
-        for edit in self
+        let staged = self
             .intents
             .pending
             .iter()
             .filter(|(id, _)| !previous.pending(**id))
-            .map(|(_, edit)| edit)
-        {
-            for output in &edit.outputs {
-                if proven.iter().any(|proof| proof.table() == output) {
-                    continue;
-                }
-                output.sync(fs)?;
-                output.check_contents(fs)?;
-            }
-        }
-        for (id, placement) in &self.live.tables {
-            if !previous.live.tables.contains_key(id)
-                && !previous
+            .flat_map(|(_, edit)| &edit.outputs);
+        let selected = self
+            .live
+            .tables
+            .iter()
+            .filter(|(&id, _)| !previous.live.tables.contains_key(&id))
+            .map(|(_, placement)| &placement.table)
+            .filter(|table| {
+                !previous
                     .pending_outputs()
-                    .any(|prepared| *prepared == placement.table)
-            {
-                placement.table.check_contents(fs)?;
+                    .any(|prepared| prepared == *table)
+            });
+        for table in staged.chain(selected) {
+            if !proven.iter().any(|proof| proof.table() == table) {
+                table.sync(fs)?;
+                table.check_contents(fs)?;
             }
         }
         Ok(())

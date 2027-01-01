@@ -111,7 +111,7 @@ fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
                 handle.publish_with_flush_budget(
                     original.root(),
                     [10; 16],
-                    CatalogEdit::PrepareFlush { built, through },
+                    CatalogEdit::Flush { built, through },
                     TIMEOUT,
                     &flush_budget,
                 )
@@ -147,14 +147,14 @@ fn assert_flush_crosses_wal_check(through: u64, constrain_index: bool) {
         synced,
         "WAL sync or rotation queued behind flush verification"
     );
-    assert_checked_flush_recovers(&device, writer, &handle, through, selected);
+    drop(handle);
+    assert_checked_flush_recovers(&device, writer, through, selected);
 }
 
 #[cfg(feature = "failpoints")]
 fn assert_checked_flush_recovers(
     device: &CrashDevice,
     writer: Box<dyn crate::wal::traits::WalWriter>,
-    handle: &local::CatalogHandle,
     through: u64,
     selected: Result<CatalogOutcome, MidgeError>,
 ) {
@@ -162,18 +162,6 @@ fn assert_checked_flush_recovers(
         assert_eq!(selected.unwrap(), CatalogOutcome::Published);
     } else {
         assert!(matches!(selected, Err(MidgeError::WriteConflict(_))));
-    }
-    let pending = handle.selected(TIMEOUT).unwrap();
-    assert_eq!(pending.catalog().pending([10; 16]), through == 3);
-    if through == 3 {
-        handle
-            .publish(
-                pending.root(),
-                [11; 16],
-                CatalogEdit::CommitIntent([10; 16]),
-                TIMEOUT,
-            )
-            .unwrap();
     }
     drop(writer);
     device.power_loss_with(|_| 0);
@@ -231,11 +219,8 @@ fn should_commit_while_flush_output_verification_is_held() {
         let (handle, root) = (&handle, original.root());
         threads.spawn(move || {
             gate.run(|| {
-                let edit = CatalogEdit::PrepareFlush { built, through: 3 };
-                handle.publish(root, [10; 16], edit, TIMEOUT).unwrap();
-                let pending = handle.selected(TIMEOUT).unwrap();
-                let commit = CatalogEdit::CommitIntent([10; 16]);
-                let result = handle.publish(pending.root(), [11; 16], commit, TIMEOUT);
+                let edit = CatalogEdit::Flush { built, through: 3 };
+                let result = handle.publish(root, [10; 16], edit, TIMEOUT);
                 flush_done.send(result.unwrap()).unwrap();
             });
         });
@@ -355,7 +340,7 @@ fn should_preserve_the_selection_when_admission_fails() {
 }
 
 #[test]
-fn should_preserve_the_wal_suffix_when_preparing_a_flush_after_later_barriers() {
+fn should_preserve_the_wal_suffix_when_publishing_a_flush_after_later_barriers() {
     // Arrange
     let device = CrashDevice::new();
     let memory = ResourceBudget::new(2 * 1024 * 1024);
@@ -374,7 +359,7 @@ fn should_preserve_the_wal_suffix_when_preparing_a_flush_after_later_barriers() 
         .retain(source.clone())
         .unwrap();
     let table = built.table().id();
-    let flush = |through| CatalogEdit::PrepareFlush {
+    let flush = |through| CatalogEdit::Flush {
         built: built.clone(),
         through,
     };
@@ -387,16 +372,12 @@ fn should_preserve_the_wal_suffix_when_preparing_a_flush_after_later_barriers() 
     // The first input has no row at sequence 5. A later barrier must not
     // let it hide that transaction by claiming a frontier of 6.
     let missing = handle.publish(old.root(), [9; 16], flush(6), TIMEOUT);
-    handle
-        .publish(old.root(), [10; 16], flush(3), TIMEOUT)
-        .unwrap();
-    let pending = handle.selected(TIMEOUT).unwrap();
+    let current = handle.selected(TIMEOUT).unwrap();
     let create = CatalogEdit::CreateFamily("new".into());
     handle
-        .publish(pending.root(), [11; 16], create, TIMEOUT)
+        .publish(current.root(), [11; 16], create, TIMEOUT)
         .unwrap();
-    let commit = || CatalogEdit::CommitIntent([10; 16]);
-    let stale = handle.publish(pending.root(), [12; 16], commit(), TIMEOUT);
+    let stale = handle.publish(current.root(), [12; 16], flush(3), TIMEOUT);
     let fresh = handle.selected(TIMEOUT).unwrap();
     append_one(writer.as_ref(), 10);
     writer.sync_with_timeout(TIMEOUT).unwrap();
@@ -405,7 +386,7 @@ fn should_preserve_the_wal_suffix_when_preparing_a_flush_after_later_barriers() 
         .unwrap()
         .unwrap();
     handle
-        .publish(fresh.root(), [13; 16], commit(), TIMEOUT)
+        .publish(fresh.root(), [13; 16], flush(3), TIMEOUT)
         .unwrap();
 
     // Assert
@@ -444,7 +425,7 @@ fn should_leave_later_buffered_rows_unselected_when_a_flush_is_published() {
         .retain(source.clone())
         .unwrap();
     let table = built.table().id();
-    let flush = |through| CatalogEdit::PrepareFlush {
+    let flush = |through| CatalogEdit::Flush {
         built: built.clone(),
         through,
     };
@@ -456,16 +437,7 @@ fn should_leave_later_buffered_rows_unselected_when_a_flush_is_published() {
     handle
         .publish(original.root(), [10; 16], flush(3), TIMEOUT)
         .unwrap();
-    let pending = handle.selected(TIMEOUT).unwrap();
     append_one(writer.as_ref(), 10);
-    handle
-        .publish(
-            pending.root(),
-            [11; 16],
-            CatalogEdit::CommitIntent([10; 16]),
-            TIMEOUT,
-        )
-        .unwrap();
     let committed = handle.selected(TIMEOUT).unwrap();
     let (installed, before) = recovered(&device);
     let durable = writer.selected_prefix();
@@ -479,7 +451,6 @@ fn should_leave_later_buffered_rows_unselected_when_a_flush_is_published() {
     assert_eq!(installed.family_frontier(0).unwrap(), 3);
     assert_eq!(installed.tables().next().unwrap().1.id(), table);
     assert_eq!(durable, Some(prefix));
-    assert_eq!(pending.root().active, original.root().active);
     assert_eq!(committed.root().active, original.root().active);
     assert_eq!(before.len(), 0);
     assert_eq!(after, [5, 8, 11]);
@@ -519,7 +490,7 @@ fn should_reclaim_only_exact_retired_wal_files_when_the_last_backup_cut_is_relea
             .publish(
                 selected.root(),
                 [10; 16],
-                CatalogEdit::PrepareFlush {
+                CatalogEdit::Flush {
                     built: built.clone(),
                     through: wal.through,
                 },
@@ -527,18 +498,6 @@ fn should_reclaim_only_exact_retired_wal_files_when_the_last_backup_cut_is_relea
             )
             .unwrap();
         drop(selected);
-        let pending = handle.selected(TIMEOUT).unwrap();
-
-        // Act
-        handle
-            .publish(
-                pending.root(),
-                [11; 16],
-                CatalogEdit::CommitIntent([10; 16]),
-                TIMEOUT,
-            )
-            .unwrap();
-        drop(pending);
         assert_eq!(
             handle.selected(TIMEOUT).unwrap().root().retired,
             retired.segment
@@ -599,7 +558,7 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
         .retain(source.clone())
         .unwrap();
     let table = built.table().id();
-    let edit = CatalogEdit::PrepareFlush {
+    let edit = CatalogEdit::Flush {
         built: built.clone(),
         through: wal.through,
     };
@@ -608,13 +567,6 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     handle
         .publish(selected.root(), [10; 16], edit, TIMEOUT)
         .unwrap();
-    let pending = handle.selected(TIMEOUT).unwrap();
-    assert!(pending.catalog().pending([10; 16]));
-    assert_eq!(pending.catalog().tables().count(), 0);
-    let commit = CatalogEdit::CommitIntent([10; 16]);
-    handle
-        .publish(pending.root(), [11; 16], commit, TIMEOUT)
-        .unwrap();
     let live = handle.selected(TIMEOUT).unwrap();
     assert_eq!(live.catalog().family_frontier(0).unwrap(), 3);
     let factory = TableFactory::from_selection(&live, 0, 4096, CompressionPolicy::None).unwrap();
@@ -622,7 +574,7 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     let output = factory
         .verify_output(&replacement.name(), memory.clone())
         .unwrap();
-    let edit = CatalogEdit::PrepareCompaction {
+    let edit = CatalogEdit::Compact {
         inputs: vec![table.table],
         level: 1,
         outputs: vec![output.clone()],
@@ -631,18 +583,11 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     handle
         .publish(live.root(), [12; 16], edit, TIMEOUT)
         .unwrap();
-    let compacting = handle.selected(TIMEOUT).unwrap();
-    assert_eq!(compacting.catalog().tables().next().unwrap().1.id(), table);
-    let commit = CatalogEdit::CommitIntent([12; 16]);
-    handle
-        .publish(compacting.root(), [13; 16], commit, TIMEOUT)
-        .unwrap();
     let compacted = handle.selected(TIMEOUT).unwrap();
-    assert_eq!(compacting.root().active, live.root().active);
     assert_eq!(compacted.root().active, live.root().active);
     let retired_path = cntryl_midge_core::io::FsPath::new(table.name());
     assert!(device.fs().exists(&retired_path).unwrap());
-    drop((selected, pending, live, compacting));
+    drop((selected, live));
     assert_eq!(writer.selected_prefix(), Some(prefix));
     assert_eq!(recovered(&device).1, [] as [u64; 0]);
     writer.sync_with_timeout(TIMEOUT).unwrap();
@@ -892,24 +837,17 @@ pub(super) fn replace_table(
     live: &mut crate::selection::table::TableId,
     round: u32,
 ) -> cntryl_midge_core::common::MidgeResult<()> {
-    let id = |step: u8| {
-        let mut id = [step; 16];
-        id[..4].copy_from_slice(&round.to_le_bytes());
-        id
-    };
+    let mut id = [1; 16];
+    id[..4].copy_from_slice(&round.to_le_bytes());
     let installed = handle.selected(TIMEOUT)?;
     let factory = TableFactory::from_selection(&installed, 0, 4096, CompressionPolicy::None)?;
     let output = factory.flush(&super::frozen(), 3, memory)?.id();
-    let edit = CatalogEdit::PrepareCompaction {
+    let edit = CatalogEdit::Compact {
         inputs: vec![live.table],
         level: round,
         outputs: vec![factory.verify_output(&output.name(), memory.clone())?],
     };
-    handle.publish(installed.root(), id(1), edit, TIMEOUT)?;
-    drop(installed);
-    let prepared = handle.selected(TIMEOUT)?;
-    let commit = CatalogEdit::CommitIntent(id(1));
-    handle.publish(prepared.root(), id(2), commit, TIMEOUT)?;
+    handle.publish(installed.root(), id, edit, TIMEOUT)?;
     *live = output;
     Ok(())
 }

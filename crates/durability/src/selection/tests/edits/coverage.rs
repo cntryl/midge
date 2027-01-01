@@ -14,13 +14,13 @@ use cntryl_midge_core::common::{MidgeResult, DEFAULT_STORAGE_IO_TIMEOUT as TIMEO
 use cntryl_midge_core::io::{Fs, FsPath, ReadFs};
 use local::{CatalogEdit, CatalogHandle, CatalogOutcome, TableFactory};
 
-/// Build, prepare and commit one flush of family 0 holding rows at `sequences`.
+/// Build and publish one flush of family 0 holding rows at `sequences`.
 fn flush(
     handle: &CatalogHandle,
     memory: &ResourceBudget,
     sequences: &[u64],
     through: u64,
-    ids: [u8; 2],
+    id: u8,
 ) -> MidgeResult<CatalogOutcome> {
     let source = Arc::new(SkipListMemtable::new());
     for &sequence in sequences {
@@ -31,11 +31,8 @@ fn flush(
     let built = factory
         .flush(&source, through, memory)?
         .retain(source.clone())?;
-    let prepare = CatalogEdit::PrepareFlush { built, through };
-    handle.publish(selected.root(), [ids[0]; 16], prepare, TIMEOUT)?;
-    let pending = handle.selected(TIMEOUT)?;
-    let commit = CatalogEdit::CommitIntent([ids[0]; 16]);
-    handle.publish(pending.root(), [ids[1]; 16], commit, TIMEOUT)
+    let edit = CatalogEdit::Flush { built, through };
+    handle.publish(selected.root(), [id; 16], edit, TIMEOUT)
 }
 
 fn seal(writer: &dyn WalWriter) -> u64 {
@@ -62,7 +59,7 @@ fn should_not_reread_covered_wal_segments_when_flushing_a_family_again() {
     append_family(writer.as_ref(), other, 1).unwrap();
     append_family(writer.as_ref(), 0, 4).unwrap();
     let shared = seal(writer.as_ref());
-    flush(&handle, &memory, &[5], 6, [10, 11]).unwrap();
+    flush(&handle, &memory, &[5], 6, 10).unwrap();
     append_family(writer.as_ref(), 0, 7).unwrap();
     seal(writer.as_ref());
     let reread = device.inject(Fault {
@@ -74,7 +71,7 @@ fn should_not_reread_covered_wal_segments_when_flushing_a_family_again() {
     });
 
     // Act
-    let second = flush(&handle, &memory, &[8], 9, [12, 13]);
+    let second = flush(&handle, &memory, &[8], 9, 12);
 
     // Assert
     assert!(!device.fired(reread), "a covered segment was read again");
@@ -98,10 +95,10 @@ fn should_refuse_a_flush_that_omits_a_row_when_its_segment_was_already_checked()
     append_family(writer.as_ref(), 0, 1).unwrap();
     append_family(writer.as_ref(), 0, 4).unwrap();
     seal(writer.as_ref());
-    flush(&handle, &memory, &[2], 3, [10, 11]).unwrap();
+    flush(&handle, &memory, &[2], 3, 10).unwrap();
 
     // Act: the second source lacks the row at sequence 5.
-    let omitted = flush(&handle, &memory, &[2], 6, [12, 13]);
+    let omitted = flush(&handle, &memory, &[2], 6, 12);
 
     // Assert
     assert!(omitted.is_err());
@@ -139,7 +136,7 @@ fn should_commit_while_retired_segment_verification_is_held() {
             .unwrap();
         append_family(writer.as_ref(), 0, 1).unwrap();
         let retired = local::segment_path(seal(writer.as_ref()));
-        flush(&handle, &memory, &[2], 3, [10, 11]).unwrap();
+        flush(&handle, &memory, &[2], 3, 10).unwrap();
 
         // Act
         held.recv_timeout(WATCHDOG).unwrap();
@@ -196,7 +193,7 @@ fn should_check_a_retired_segment_once_when_its_removal_is_refused() {
             .unwrap();
         append_family(writer.as_ref(), 0, 1).unwrap();
         let retired = FsPath::new(local::segment_path(seal(writer.as_ref())).0);
-        flush(&handle, &memory, &[2], 3, [10, 11]).unwrap();
+        flush(&handle, &memory, &[2], 3, 10).unwrap();
         checks.recv_timeout(WATCHDOG).unwrap();
 
         // Act

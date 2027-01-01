@@ -149,33 +149,24 @@ fn should_keep_all_referenced_objects_when_discarding_rejected_work() -> MidgeRe
     let task = candidate(&catalog, &budget)?;
     let selected = task.installed.catalog().tables().next().unwrap().1;
     let output = &task.outputs[0];
-    let intent = [10; 16];
+    let live = catalog.discard_candidate(selected, TIMEOUT);
+
+    // Act
     catalog.publish(
         task.installed.root(),
-        intent,
-        CatalogEdit::PrepareCompaction {
+        [10; 16],
+        CatalogEdit::Compact {
             inputs: vec![selected.id().table],
             level: 1,
             outputs: vec![output.clone()],
         },
         TIMEOUT,
     )?;
-
-    // Act
-    let live = catalog.discard_candidate(selected, TIMEOUT);
-    let prepared = catalog.discard_candidate(output, TIMEOUT);
-    let cut = catalog.selected(TIMEOUT)?;
-    assert!(cut.catalog().pending(intent));
-    catalog.publish(
-        cut.root(),
-        [11; 16],
-        CatalogEdit::CommitIntent(intent),
-        TIMEOUT,
-    )?;
+    let installed = catalog.discard_candidate(output, TIMEOUT);
     let retired = catalog.discard_candidate(selected, TIMEOUT);
 
     // Assert
-    assert!(live.is_err() && prepared.is_err() && retired.is_err());
+    assert!(live.is_err() && installed.is_err() && retired.is_err());
     let after = catalog.selected(TIMEOUT)?;
     assert!(after.catalog().retired(selected.id().table));
     assert!(after.catalog().tables().eq([(1, output)]));
@@ -241,27 +232,40 @@ fn should_keep_wal_progress_when_the_catalog_is_unchanged_during_compaction() ->
 }
 
 #[test]
-fn should_finish_the_prepared_replacement_on_reopen_when_the_commit_rename_fails() -> MidgeResult<()>
+fn should_replace_root_once_when_a_local_compaction_is_published() -> MidgeResult<()> {
+    // Arrange
+    let device = CrashDevice::new();
+    let budget = ResourceBudget::new(8 * 1024 * 1024);
+    let (_writer, catalog) = flushed(&device, &budget)?;
+    let task = candidate(&catalog, &budget)?;
+    let before = task.installed.root().generation;
+
+    // Act
+    let completion = task.run();
+
+    // Assert
+    completion.result?;
+    let Some(SelectedReceipt::Local(selected, _)) = completion.selected else {
+        panic!("missing local compaction receipt");
+    };
+    assert_eq!(selected.root().generation, before + 1);
+    Ok(())
+}
+
+#[test]
+fn should_keep_the_inputs_on_reopen_when_the_root_rename_of_a_compaction_fails() -> MidgeResult<()>
 {
     // Arrange
     let device = CrashDevice::new();
     let budget = ResourceBudget::new(8 * 1024 * 1024);
     let (writer, catalog) = flushed(&device, &budget)?;
     let task = candidate(&catalog, &budget)?;
-    let proof = task.outputs[0].clone();
-    let input = task
-        .installed
-        .catalog()
-        .tables()
-        .next()
-        .unwrap()
-        .1
-        .id()
-        .table;
+    let output = task.outputs[0].id().table;
+    let input = task.installed.catalog().tables().next().unwrap().1.clone();
     let fault = device.inject(Fault {
         op: FaultOp::Rename,
         path: "ROOT.tmp".into(),
-        nth: 2,
+        nth: 1,
         effect: FaultEffect::Before,
         error: FaultError::Io,
     });
@@ -281,11 +285,12 @@ fn should_finish_the_prepared_replacement_on_reopen_when_the_commit_rename_fails
         Err(MidgeError::OutcomeUnknown(_))
     ));
     assert!(completion.selected.is_none());
-    assert!(selected.catalog().tables().eq([(1, &proof)]));
-    assert!(selected.catalog().retired(input));
+    assert!(selected.catalog().tables().eq([(0, &input)]));
+    assert!(!selected.catalog().retired(output));
+    assert_eq!(selected.catalog().pending_count(), 0);
     assert_eq!(recovered.memtables.len(), 0);
     let fs = device.fs();
-    let reader = proof.open_local(&fs, budget.into())?;
+    let reader = input.open_local(&fs, budget.into())?;
     assert!(
         matches!(reader.get(b"key", 3, 0)?, KeyState::Value(value, 2, None, _) if value.as_ref() == b"live")
     );

@@ -34,6 +34,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - A cloud flush or compaction is selected with one control change instead of
   two, and metadata is not downloaded again after the provider confirms it. A
   failure before that change no longer stops the writer (#1565).
+- A local flush or compaction replaces ROOT once instead of twice, which removes
+  a round of disk syncs from each (#1566).
 - Cloud writers delete replaced roots and WAL history without waiting for a
   flush, and delete what an earlier writer left behind (#1547, #1548).
 - Cloud flush publication has its own storage budget, and an SST above the

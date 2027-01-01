@@ -196,18 +196,14 @@ fn assert_empty_compaction_recovery(case: &CrashCase, counters: &mut Counters) {
     .lease_clock_for_testing(std::sync::Arc::new(clock))
     .build()
     .unwrap();
-    // A local writer selects a remove-only intent before its result, so both
-    // restarts must finish it without consulting an old format or an SST list.
-    // A cloud writer selects only the result. Before that, the inputs stay.
+    // A writer selects only the finished result. Before that, the inputs stay.
     let committed = case.failpoint == REMOVE_COMMITTED;
-    let pending = matches!(case.backend, Backend::Local) && !committed;
-    for restart in 0..2 {
+    for _ in 0..2 {
         let mut engine = Engine::open(options.clone()).unwrap();
         counters.successful_reopens += 1;
         let recovery = engine.metrics().get_recovery_metrics().unwrap();
-        let expected = u64::from(restart == 0 && pending);
-        assert_eq!(recovery.intent_log_replay_runs, expected);
-        assert_eq!(recovery.intent_log_entries_replayed, expected);
+        assert_eq!(recovery.intent_log_replay_runs, 0);
+        assert_eq!(recovery.intent_log_entries_replayed, 0);
         let cf = engine.get_column_family("default").unwrap();
         let layout = engine.metrics().get_storage_layout().unwrap();
         let inputs_remain = layout
@@ -215,7 +211,7 @@ fn assert_empty_compaction_recovery(case: &CrashCase, counters: &mut Counters) {
             .iter()
             .flat_map(|level| &level.files)
             .any(|file| file.cf_id == cf.id());
-        assert_eq!(inputs_remain, !pending && !committed);
+        assert_eq!(inputs_remain, !committed);
         {
             let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
             let rows = tx.scan(&Query::new()).unwrap().try_collect().unwrap();

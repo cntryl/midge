@@ -43,12 +43,6 @@ struct CheckedFlush {
     retirement: history::FlushRetirement,
 }
 
-pub(super) struct PendingFlushRetirement {
-    intent: Identity,
-    prepared: Root,
-    proof: history::FlushRetirement,
-}
-
 /// A verified cut remains immutable across later WAL and catalog publications.
 pub struct LocalSelection {
     views: Arc<Views>,
@@ -341,7 +335,7 @@ impl CatalogHandle {
             return Err(invalid("expected a local catalog root"));
         }
         let flush = match &edit {
-            CatalogEdit::PrepareFlush { built, through } => {
+            CatalogEdit::Flush { built, through } => {
                 let (selection, check) =
                     self.submit(deadline, |effect, response| CatalogRequest::ReadFlush {
                         effect,
@@ -377,14 +371,14 @@ impl CatalogHandle {
             }
             _ => None,
         };
-        // A prepared output is checked here, never on the journal thread.
-        let prepared = match (&edit, &flush) {
-            (CatalogEdit::PrepareCompaction { outputs, .. }, _) => outputs.as_slice(),
+        // A new output is checked here, never on the journal thread.
+        let outputs = match (&edit, &flush) {
+            (CatalogEdit::Compact { outputs, .. }, _) => outputs.as_slice(),
             (_, Some(flush)) => std::slice::from_ref(&flush.table),
             _ => &[],
         };
         let mut checked = proven.to_vec();
-        let unproven = prepared
+        let unproven = outputs
             .iter()
             .filter(|table| !proven.iter().any(|proof| proof.table() == *table));
         checked.extend(self.make_durable(unproven)?);
@@ -538,15 +532,6 @@ impl Worker {
         }
         check_selection(journal, deadline)?;
         let previous = journal.selector.selected.clone();
-        let retirement = match &publication.edit {
-            CatalogEdit::CommitIntent(id) => self.flush_retirement.as_ref().filter(|pending| {
-                pending.intent == *id
-                    && publication
-                        .edit
-                        .matches_selection(&pending.prepared, &previous)
-            }),
-            _ => None,
-        };
         journal.prunable = self.retirement.prunable(&journal.catalog);
         let tables = super::super::retirement::Tables::capture(journal, &publication.edit);
         let operation = publication
@@ -558,7 +543,6 @@ impl Worker {
             deadline,
             Proofs {
                 flush: publication.flush.as_ref(),
-                retirement,
                 outputs: &publication.proven,
             },
             operation.as_ref(),
@@ -567,15 +551,6 @@ impl Worker {
             operation.finish(result.is_ok());
         }
         let outcome = result?;
-        if let Some(flush) = publication.flush {
-            self.flush_retirement = Some(PendingFlushRetirement {
-                intent: publication.id,
-                prepared: journal.selector.selected.clone(),
-                proof: flush.retirement,
-            });
-        } else if retirement.is_some() {
-            self.flush_retirement = None;
-        }
         self.retirement.defer(journal, &previous, tables);
         self.progress.lock().pressure = journal.history_pressure()?;
         Ok(outcome)

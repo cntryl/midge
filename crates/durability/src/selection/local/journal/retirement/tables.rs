@@ -98,8 +98,8 @@ impl Tables {
             }
         };
         match edit {
-            CatalogEdit::CommitIntent(intent) => {
-                for &id in journal.catalog.compaction_inputs(*intent) {
+            CatalogEdit::Compact { inputs, .. } => {
+                for &id in inputs {
                     add(id);
                 }
             }
