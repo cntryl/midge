@@ -491,7 +491,7 @@ fn should_refuse_checkpoint_staging_when_recovered_private_wal_uses_the_remainin
         flush_staging_bytes, point_bytes, FIXED_SST_BYTES,
     };
 
-    // Arrange: retain an acknowledged, unsealed private transaction. Its SST
+    // Arrange: keep a sealed private segment that was never uploaded. Its SST
     // fits the requested working limit only when the WAL is ignored.
     let directory = tempfile::tempdir()?;
     let path = directory.path();
@@ -500,9 +500,7 @@ fn should_refuse_checkpoint_staging_when_recovered_private_wal_uses_the_remainin
         cloud
             .options(path)
             .cloud_write_policy(crate::CloudWritePolicy {
-                wal_seal_min_segment_bytes: usize::MAX,
-                wal_seal_max_flush_delay: std::time::Duration::from_hours(1),
-                wal_seal_max_pending_writes: usize::MAX,
+                wal_seal_max_pending_writes: 1,
                 ..Default::default()
             })
             .build()?,
@@ -511,7 +509,26 @@ fn should_refuse_checkpoint_staging_when_recovered_private_wal_uses_the_remainin
     let value = vec![17; 224 * 1024];
     let mut tx = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value.clone(), None)?;
+    cloud.objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Transport)],
+        scope: vec!["wal/".into()],
+        operations: vec![Operation::Put],
+    });
     tx.commit(WriteOptions::buffered())?;
+    let give_up = Instant::now() + TIMEOUT;
+    while !cloud
+        .objects
+        .trace()
+        .iter()
+        .any(|(id, _)| id.operation == Operation::Put && id.key.starts_with("wal/"))
+    {
+        assert!(
+            Instant::now() < give_up,
+            "the sealed segment was not uploaded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     cloud.crash(writer);
     let retained: u64 = cloud
         .private
