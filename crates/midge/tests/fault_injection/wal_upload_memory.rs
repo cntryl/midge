@@ -566,7 +566,7 @@ fn hold_upload_before_compaction(
     for version in 0..5_u8 {
         let mut tx = engine.begin_tx(compacted.id(), TransactionMode::ReadWrite)?;
         tx.put(b"key".to_vec(), vec![version], None)?;
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&compacted)?;
     }
     let family = engine.get_column_family("default").unwrap().id();
@@ -590,7 +590,7 @@ fn assert_still_writable(engine: &Engine, compacted: &MidgeResult<()>) -> MidgeR
     let family = engine.get_column_family("default").unwrap().id();
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(b"after".to_vec(), b"row".to_vec(), None)?;
-    let sequence = tx.commit_with_sequence(WriteOptions::cloud_async())?;
+    let sequence = tx.commit_with_sequence(WriteOptions::buffered())?;
     assert!(engine.wait_cloud_durable(sequence, WAIT * 3)?);
     Ok(())
 }
