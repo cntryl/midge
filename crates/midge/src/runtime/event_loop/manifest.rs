@@ -158,6 +158,7 @@ impl ManifestCoordinator {
     ) {
         let error_message = format!("column family {cf_id} was dropped");
         event_loop.pipeline.compaction_retries.clear(cf_id);
+        event_loop.fail_settle_waiters_for_dropped_family(cf_id);
         if let Some(waiters) = event_loop.publication.flush_barrier_waiters.remove(&cf_id) {
             for waiter in waiters {
                 event_loop.respond(

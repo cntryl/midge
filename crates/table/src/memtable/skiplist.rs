@@ -19,6 +19,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 pub(crate) mod cursor;
 #[cfg(all(test, midge_loom))]
 mod loom_tests;
+pub(crate) mod rebuild;
 
 /// The atomics behind every link and counter. Under `cfg(midge_loom)` they come
 /// from the model checker, which explores every interleaving of the lock-free
@@ -82,7 +83,7 @@ pub struct SkipListVisibleEntry {
 
 /// A version node in the lock-free version chain (newest-first).
 #[derive(Debug)]
-struct VersionNode {
+pub(crate) struct VersionNode {
     seq: u64,
     val: Option<Bytes>,
     exp: Option<u64>,
@@ -91,6 +92,10 @@ struct VersionNode {
 }
 
 impl VersionNode {
+    pub(super) fn value_len(&self) -> usize {
+        self.val.as_ref().map_or(0, Bytes::len)
+    }
+
     fn new(seq: u64, val: Option<Bytes>, exp: Option<u64>, op: OpType) -> Self {
         Self::with_next(seq, val, exp, op, ptr::null_mut())
     }
@@ -196,6 +201,11 @@ pub struct SkipList {
     /// Versions behind a newer one of their key: all that reclamation can
     /// free. Counted only when the list reclaims versions.
     superseded_versions: AtomicUsize,
+    /// What the deleted keys hold, and the earliest expiry written: whether a
+    /// rebuild can pay. Tracked only when the list reclaims versions.
+    tombstone_bytes: AtomicUsize,
+    earliest_expiry: std::sync::atomic::AtomicU64,
+    expiring_bytes: AtomicUsize,
     /// Nodes visited by range scans and by version reclamation, so tests can
     /// pin their cost (#920, #1359).
     #[cfg(any(test, feature = "internal-testing"))]
@@ -228,6 +238,9 @@ impl SkipList {
             retained_bytes: AtomicUsize::new(0),
             reclamation: None,
             superseded_versions: AtomicUsize::new(0),
+            tombstone_bytes: AtomicUsize::new(0),
+            earliest_expiry: std::sync::atomic::AtomicU64::new(u64::MAX),
+            expiring_bytes: AtomicUsize::new(0),
             #[cfg(any(test, feature = "internal-testing"))]
             nodes_visited: AtomicUsize::new(0),
         }
@@ -236,6 +249,42 @@ impl SkipList {
     pub(super) fn with_version_reclamation(mut self) -> Self {
         self.reclamation = Some(RwLock::new(0));
         self
+    }
+
+    fn note_reclaimable(
+        &self,
+        key_len: usize,
+        value: Option<&Bytes>,
+        exp: Option<u64>,
+        op: OpType,
+    ) {
+        if self.reclamation.is_none() {
+            return;
+        }
+        let bytes = std::mem::size_of::<Node>()
+            .saturating_add(Self::version_retained_bytes(value))
+            .saturating_add(key_len);
+        if op == OpType::Delete {
+            self.tombstone_bytes.fetch_add(bytes, AO::Relaxed);
+        }
+        if let Some(expiry) = exp {
+            self.earliest_expiry
+                .fetch_min(expiry, std::sync::atomic::Ordering::Relaxed);
+            self.expiring_bytes.fetch_add(bytes, AO::Relaxed);
+        }
+    }
+
+    pub(super) fn expiring_bytes(&self) -> usize {
+        self.expiring_bytes.load(AO::Relaxed)
+    }
+
+    pub(super) fn tombstone_bytes(&self) -> usize {
+        self.tombstone_bytes.load(AO::Relaxed)
+    }
+
+    pub(super) fn earliest_expiry(&self) -> u64 {
+        self.earliest_expiry
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn protect_versions(&self) -> Option<RwLockReadGuard<'_, u64>> {
@@ -616,6 +665,8 @@ impl SkipList {
             self.retained_bytes.fetch_sub(charge, AO::Relaxed);
         };
 
+        self.note_reclaimable(key.len(), value.as_ref(), exp, op);
+
         // Stage 2: best-effort link higher levels (1..node_level-1).
         for l in 1..node_level {
             loop {
@@ -733,6 +784,7 @@ impl SkipList {
                 if self.reclamation.is_some() {
                     self.superseded_versions.fetch_add(1, AO::Relaxed);
                 }
+                self.note_reclaimable(node.key.len(), value, exp, op);
                 return true;
             }
             // The insertion window changed; retry from a fresh chain snapshot

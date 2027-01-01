@@ -33,6 +33,7 @@ mod manifest;
 mod memtable_apply;
 mod read_path;
 mod scheduler;
+mod settle;
 mod shutdown;
 mod snapshot;
 mod validation;
@@ -179,6 +180,7 @@ pub struct EventLoop {
     publication: PublicationCoordination,
     pipeline: PipelineCoordination,
     authority: AuthorityReadResources,
+    settle: settle::OpenCommits,
     shutdown: ShutdownState,
     diagnostics: EventLoopDiagnostics,
 }
@@ -317,6 +319,7 @@ impl EventLoop {
                 write_stall_waiters: WriteStallWaiters::default(),
             },
             authority: AuthorityReadResources::new(read_diagnostics, config),
+            settle: settle::OpenCommits::default(),
             shutdown: ShutdownState {
                 shutting_down: false,
                 shutdown_cloud_drain_timeout: config.shutdown_cloud_drain_timeout,
@@ -800,6 +803,7 @@ impl EventLoop {
     pub(super) fn respond(&self, request_id: u64, resp: RuntimeResponse) {
         self.routing.respond(request_id, resp);
         cntryl_midge_core::failpoints::fail_point!("midge::runtime::after_response");
+        self.finish_commit(request_id);
 
         // Optional trace
         if self.diagnostics.trace_enabled {

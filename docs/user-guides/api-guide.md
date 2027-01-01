@@ -74,8 +74,26 @@ A commit that needs a check (`insert`, `ConflictPolicy::AbortOnWriteConflict` or
 A transaction has no size limit of its own. One that outgrows a single 64 MiB WAL
 record, or the transaction memory pool, moves to spill files on the local disk and
 is logged as several records. Cloud mode also refuses a transaction that recovery
-could not replay: one above 1/16 of the memory budget or half of the local storage
-budget.
+could not replay.
+
+To stay within that limit, compare `Transaction::staged_bytes()` with
+`Engine::max_transaction_bytes()`, which is `None` for local and in-memory
+databases. A transaction whose staged size is at most the limit is never refused
+for its size, whether it stays in memory or spills. The limit is at most 1/16 of
+the memory budget and half of the local storage budget, and an explicit
+`cloud_wal_recovery_memory_budget` can lower it further.
+
+- The staged size is a bound on what recovery needs, so it is larger than the
+  key and value bytes. Every operation counts, including one that overwrites an
+  earlier one. A single large row counts about twice its value.
+- It can fall when the transaction spills, and a transaction above the limit may
+  still commit. Only a staged size within the limit carries a guarantee.
+- `assert_value` adds nothing, because assertions are not written to the WAL.
+  They are charged to the transaction memory pool when they are made.
+
+A commit within the limit can still fail for other reasons: an entry that does
+not fit one WAL record (below), and memtable, workspace or disk space that other
+work holds.
 
 Except in an in-memory database, an entry also has to fit into a WAL record. When
 key and value exceed 67,108,797 bytes together, that can depend on whether the
@@ -111,7 +129,7 @@ deadline; an explicit runtime timeout must be greater than
 `storage_io_timeout`.
 
 APIs that already accept a timeout, including `shutdown`, `verify_storage`,
-`wait_for_write_stall_clear`, `wait_cloud_durable`, and
+`wait_for_write_stall_clear`, `settle_commits`, `wait_cloud_durable`, and
 `get_runtime_metrics_with_timeout`, honor the caller's operation-specific
 budget. Fire-and-forget messages do not wait for a
 response. Engine drop hands teardown to a reaper which may continue waiting for

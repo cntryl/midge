@@ -20,11 +20,11 @@ pub(crate) struct EngineMemory {
     /// foreground memory is free, so writers keep room to make progress.
     pub(crate) read_overflow: ResourceBudget,
     memtables: ResourceBudget,
-    checkpoint_limit: Option<CheckpointLimit>,
+    pub(crate) checkpoint_limit: Option<CheckpointLimit>,
 }
 
-#[derive(Clone, Copy)]
-enum CheckpointLimit {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CheckpointLimit {
     Row(usize),
     Transaction(usize),
 }
@@ -40,14 +40,30 @@ impl CheckpointLimit {
         })
     }
 
-    fn check(self, growth: &MemtableGrowthBound) -> MidgeResult<()> {
-        // Default replay can partition one transaction across several tables.
-        // No partition can split a row. Explicit allowances also cap the sum.
-        let (bytes, limit) = match self {
-            Self::Row(limit) => (growth.largest_row, limit),
-            Self::Transaction(limit) => (growth.encoded_bytes, limit),
-        };
-        let encoded = size_bound::FIXED_SST_BYTES.saturating_add(bytes);
+    /// The part of a transaction this limit bounds. Default replay can
+    /// partition one transaction across several tables, but no partition can
+    /// split a row. Explicit allowances also cap the sum.
+    pub(crate) fn bytes(self, growth: &MemtableGrowthBound) -> usize {
+        match self {
+            Self::Row(_) => growth.largest_row,
+            Self::Transaction(_) => growth.encoded_bytes,
+        }
+    }
+
+    /// The largest [`Self::bytes`] that passes.
+    pub(crate) fn max_bytes(self) -> usize {
+        self.limit().saturating_sub(size_bound::FIXED_SST_BYTES)
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Row(limit) | Self::Transaction(limit) => limit,
+        }
+    }
+
+    pub(crate) fn check(self, growth: &MemtableGrowthBound) -> MidgeResult<()> {
+        let limit = self.limit();
+        let encoded = size_bound::FIXED_SST_BYTES.saturating_add(self.bytes(growth));
         if encoded > limit {
             return Err(MidgeError::ResourceLimit(format!(
                 "transaction needs {encoded} checkpoint bytes, recovery permits {limit}"
@@ -130,6 +146,14 @@ impl EngineMemory {
         &self.memtables
     }
 
+    /// Memory for the copy that replaces a memory-mode memtable.
+    pub(crate) fn reserve_rebuilt_memtable(
+        &self,
+        bytes: usize,
+    ) -> MidgeResult<ResourceReservation> {
+        self.memtables.reserve(bytes, "rebuilt memtable")
+    }
+
     pub(crate) fn account_recovered_tables(&self, state: &RuntimeState) -> MidgeResult<()> {
         for family in state.column_families.values() {
             for table in std::iter::once(&family.memtable).chain(&family.immutable_memtables) {
@@ -160,7 +184,7 @@ impl Drop for MemtableGrowth {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct MemtableGrowthBound {
     points: usize,
     encoded_bytes: usize,

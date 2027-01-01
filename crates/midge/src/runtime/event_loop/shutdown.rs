@@ -572,6 +572,8 @@ impl EventLoop {
 
     pub(super) fn fail_shutdown_held_work(&mut self) {
         let mut messages = Vec::new();
+        // Taken before their commits are failed below, which would settle them.
+        let waiters = self.settle.drain_waiters();
         if let Some(message) = self.routing.pending_msg.take() {
             messages.push(message);
         }
@@ -597,6 +599,7 @@ impl EventLoop {
         routed_request_ids
             .extend(std::mem::take(&mut self.state.pending_compaction_waits).into_keys());
         routed_request_ids.extend(self.pipeline.write_stall_waiters.drain());
+        routed_request_ids.extend(waiters);
         let durability_waiters = self.pipeline.durability.drain_all_waiters();
         routed_request_ids.extend(
             durability_waiters
@@ -631,6 +634,7 @@ impl EventLoop {
         };
         if let Some(response_tx) = inline_response {
             let _ = response_tx.send(response);
+            self.finish_commit(request_id);
         } else {
             self.respond(request_id, response);
         }

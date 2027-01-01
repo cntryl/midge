@@ -11,7 +11,7 @@ use std::time::Duration;
 mod observation;
 
 pub(crate) const MAX_CLOUD_RESPONSE_BYTES: usize = 1024 * 1024 * 1024;
-pub(crate) const DEFAULT_EXECUTOR_WORKERS: usize = 4;
+pub(crate) use super::DEFAULT_EXECUTOR_WORKERS;
 /// Room for a provider's error document when a request's response limit is
 /// smaller. A range read's limit is the requested length, but an error answer
 /// must still reach the provider mapper so it can classify the failure (#373).

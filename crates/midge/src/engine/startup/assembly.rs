@@ -298,7 +298,8 @@ impl FacadeAssembly {
                 opts.working_storage_budget_bytes(),
             )
             .with_local_storage(started.local_storage)
-            .with_batch_replay_limit(started.max_replayable_txn_bytes),
+            .with_batch_replay_limit(started.max_replayable_txn_bytes)
+            .with_checkpoint_limit(started.memory.checkpoint_limit),
         );
         #[cfg(feature = "otel")]
         Self::attach_otel(opts, &started.runtime_handle, &transaction_memory_pool);

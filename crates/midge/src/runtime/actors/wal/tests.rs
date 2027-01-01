@@ -1764,6 +1764,7 @@ fn should_fence_each_append_path_after_physical_commit_before_accounting() -> Mi
 }
 
 mod admission;
+mod staged_size;
 
 mod sync_receipts;
 

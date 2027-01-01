@@ -3,12 +3,14 @@
 //! Runs are key-sorted for lookup and carry a separate ordinal table. The
 //! runtime can therefore replay a spilled transaction in caller order without
 //! reconstructing its complete write set in memory.
+use super::memory::{CheckpointLimit, MemtableGrowthBound};
 use super::TransactionOp;
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use cntryl_midge_durability::wal::encoding::TxnBatchSize;
+use cntryl_midge_durability::wal::recovery::streaming;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -68,6 +70,8 @@ pub(crate) struct TransactionMemoryPool {
     local_disk: SpillDiskBudget,
     /// Replay memory for one batch record, when recovery bounds it.
     batch_replay_limit: Option<usize>,
+    /// What recovery's checkpoint bound charges a commit, when it has one.
+    checkpoint_limit: Option<CheckpointLimit>,
 }
 
 impl TransactionMemoryPool {
@@ -96,6 +100,7 @@ impl TransactionMemoryPool {
                 reserved: AtomicU64::new(0),
             })),
             batch_replay_limit: None,
+            checkpoint_limit: None,
         }
     }
 
@@ -114,6 +119,21 @@ impl TransactionMemoryPool {
     pub(crate) fn with_batch_replay_limit(mut self, limit: Option<usize>) -> Self {
         self.batch_replay_limit = limit;
         self
+    }
+
+    pub(crate) fn with_checkpoint_limit(mut self, limit: Option<CheckpointLimit>) -> Self {
+        self.checkpoint_limit = limit;
+        self
+    }
+
+    /// The largest staged size that no commit is refused for, when storage
+    /// limits transactions at all.
+    pub(crate) fn max_transaction_bytes(&self) -> Option<usize> {
+        let replay = self.batch_replay_limit?;
+        Some(
+            self.checkpoint_limit
+                .map_or(replay, |limit| replay.min(limit.max_bytes())),
+        )
     }
 
     /// Whether a transaction of this size can be logged as one WAL record.
@@ -440,6 +460,27 @@ fn batch_with(batch: TxnBatchSize, op: &TransactionOp) -> TxnBatchSize {
     }
 }
 
+/// Replay buffer bytes one operation needs when it is logged as its own record.
+pub(crate) fn pending_op_bytes(op: &TransactionOp) -> usize {
+    let (key_len, value_len, range_end_len) = match op {
+        TransactionOp::Put { key, value, .. } => (key.len(), value.len(), 0),
+        TransactionOp::Delete { key, .. } => (key.len(), 0, 0),
+        TransactionOp::DeleteRange {
+            start_key, end_key, ..
+        } => (start_key.len(), 0, end_key.len()),
+    };
+    streaming::pending_record_bytes(key_len, value_len, range_end_len)
+}
+
+/// Running sums over every staged operation, so that sizing a transaction
+/// never rereads it. An overwrite is logged too, so nothing is subtracted.
+#[derive(Debug, Default)]
+struct StagedTotals {
+    /// [`pending_op_bytes`] of each operation.
+    records: usize,
+    growth: MemtableGrowthBound,
+}
+
 /// Mutable transaction-local write set.
 #[derive(Debug)]
 pub(crate) struct TransactionWriteSet {
@@ -459,6 +500,7 @@ pub(crate) struct TransactionWriteSet {
     resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
+    totals: StagedTotals,
     /// Whether an insert-only operation was staged. One that was then refused
     /// may set it too, which only costs a check at commit.
     insert_only: bool,
@@ -491,6 +533,7 @@ impl TransactionWriteSet {
             resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
+            totals: StagedTotals::default(),
             insert_only: false,
             #[cfg(feature = "otel")]
             operation_bytes: 0,
@@ -521,6 +564,26 @@ impl TransactionWriteSet {
     #[must_use]
     pub(crate) fn operation_bytes(&self) -> u64 {
         u64::try_from(self.operation_bytes).unwrap_or(u64::MAX)
+    }
+
+    /// The bytes the transaction limit counts: the larger of what replay and
+    /// the recovery checkpoint charge. Until the first spill, replay may
+    /// charge the operations as one record or as separate ones, so this is
+    /// the larger of both. A spilled transaction only has separate records.
+    pub(crate) fn staged_bytes(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut replay =
+            streaming::pending_txn_overhead_bytes().saturating_add(self.totals.records);
+        if self.runs.is_empty() {
+            replay = replay.max(self.resident_batch.replay_bound());
+        }
+        let checkpoint = self
+            .pool
+            .checkpoint_limit
+            .map_or(0, |limit| limit.bytes(&self.totals.growth));
+        replay.max(checkpoint)
     }
 
     pub(crate) fn push(&mut self, op: TransactionOp) -> MidgeResult<()> {
@@ -652,7 +715,7 @@ impl TransactionWriteSet {
             self.reader_cache.get_or_insert_with(Arc::default),
         )?;
         self.runs.push(run);
-        self.record_staged_operation(bytes);
+        self.record_staged_operation(&direct[0].op, bytes);
         Ok(())
     }
 
@@ -661,11 +724,13 @@ impl TransactionWriteSet {
             index.record(&ordinal_op);
         }
         self.resident_batch = batch_with(self.resident_batch, &ordinal_op.op);
+        self.record_staged_operation(&ordinal_op.op, bytes);
         self.resident.push(ordinal_op);
-        self.record_staged_operation(bytes);
     }
 
-    fn record_staged_operation(&mut self, bytes: usize) {
+    fn record_staged_operation(&mut self, op: &TransactionOp, bytes: usize) {
+        self.totals.records = self.totals.records.saturating_add(pending_op_bytes(op));
+        self.totals.growth.add(op);
         self.next_ordinal = self.next_ordinal.saturating_add(1);
         #[cfg(feature = "otel")]
         {
@@ -774,6 +839,7 @@ impl TransactionWriteSet {
             resident: std::mem::take(&mut self.resident),
             _resident_charge: self.resident_charge.take().map(Box::new),
             assertion_charge: None,
+            family: UNKNOWN_FAMILY,
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
             insert_only: std::mem::take(&mut self.insert_only),
         };
@@ -806,6 +872,9 @@ impl Drop for TransactionWriteSet {
     }
 }
 
+/// A family ID that no column family gets.
+const UNKNOWN_FAMILY: u32 = u32::MAX;
+
 /// Reopenable source transferred to the event-loop thread for commit.
 #[derive(Debug)]
 pub(crate) struct TransactionOpSource {
@@ -814,11 +883,22 @@ pub(crate) struct TransactionOpSource {
     _resident_charge: Option<Box<ResourceReservation>>,
     /// The pool charge for the assertions submitted with this source.
     assertion_charge: Option<Box<ResourceReservation>>,
+    /// The one column family of the transaction, or [`UNKNOWN_FAMILY`] when
+    /// its owner did not say. A plain `u32` keeps `RuntimeMsg` small.
+    family: u32,
     op_count: usize,
     insert_only: bool,
 }
 
 impl TransactionOpSource {
+    pub(crate) fn set_family(&mut self, cf_id: u32) {
+        self.family = cf_id;
+    }
+
+    pub(crate) fn family(&self) -> Option<u32> {
+        (self.family != UNKNOWN_FAMILY).then_some(self.family)
+    }
+
     /// Keep the charge for the commit's assertions as long as the source, so
     /// a caller that times out does not release it under a pending check.
     pub(crate) fn own_assertion_charge(&mut self, charge: Option<ResourceReservation>) {

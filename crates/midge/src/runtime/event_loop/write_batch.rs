@@ -166,6 +166,7 @@ impl EventLoop {
         let cf_ids: Vec<cntryl_midge_core::types::ColumnFamilyId> =
             self.pipeline.write_stall_waiters.column_families();
 
+        self.wake_settle_waiters_for_terminal_fencing();
         for cf_id in cf_ids {
             if self.check_lease_health().is_ok() && self.should_stall_writes(cf_id) {
                 continue;
@@ -251,7 +252,10 @@ impl EventLoop {
             return DrainOutcome::StashedNonWrite;
         }
 
-        match msg_rx.try_recv() {
+        match msg_rx
+            .try_recv()
+            .inspect(|msg| self.note_commit_received(msg))
+        {
             Ok(RuntimeMsg::ApplyTransaction {
                 request_id,
                 ops,
@@ -469,6 +473,7 @@ impl EventLoop {
     ) -> bool {
         // Finish the current prefix before changing its grant. The next
         // dispatch reserves for this request in FIFO order.
+        self.note_commit_received(&msg);
         if self.cache_grant_needed(&msg).is_some() {
             self.routing.pending_msg = Some(msg);
             return false;

@@ -12,7 +12,7 @@ impl CloudProviderFactory {
     pub(crate) fn build_backend(
         provider: &CloudProviderConfig,
     ) -> MidgeResult<Arc<dyn CloudBackend>> {
-        Self::build_backend_with_workers(provider, crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS)
+        Self::build_backend_with_workers(provider, crate::cloud::DEFAULT_EXECUTOR_WORKERS)
     }
 
     pub(crate) fn build_backend_with_workers(

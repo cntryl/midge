@@ -48,7 +48,13 @@ process, supply a meter with a distinct, stable scope for each engine.
 | `midge.cloud.upload` | `midge.cloud.object_kind`, `midge.cloud.bytes`, `midge.cloud.commits` |
 
 Commits run under the host's current span. Background work can link to the
-request that triggered it. A successful synchronous persistent write emits
+request that triggered it. `midge.flush` has an OpenTelemetry span link to the
+latest request that could trigger a flush of its column family, such as a commit
+or an explicit flush, on local and cloud storage. Midge keeps that request's
+span context, not its span, so waiting for a flush does not delay the export of
+the span or its ancestors. As with upload links below, there is no link without
+the OpenTelemetry context of the current span, and a sampler does not see it. A
+successful synchronous persistent write emits
 `midge.wal.fsync` after the caller receives its sync acknowledgment.
 Admission delays emit `midge.write.stall.wait` with `midge.wait_ns`.
 Failed work records Error status and an
@@ -87,10 +93,6 @@ does not see them.
 The span goes to the subscriber of the segment's first commit that had an
 OpenTelemetry context. When none had, or that subscriber filters the span out,
 it goes to the process's global subscriber.
-
-Separately, the flush link holds the latest commit span of each column family
-until that family's next flush, on local and cloud storage. That one span and
-its ancestors are not exported until then.
 
 Uploads of segments recovered at startup have no links and no
 `midge.cloud.commits`, as do uploads whose commits had no enabled span. SST and

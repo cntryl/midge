@@ -202,13 +202,16 @@ impl LocalStorageBudget {
     }
 
     /// Admit flush staging for a prospective transaction before its WAL append.
+    /// `wal_bytes` is what that append will need next: a refused write waits
+    /// until both fit, or its retry would be refused again.
     pub fn admit_write_flush_headroom(
         &self,
         bytes: u64,
+        wal_bytes: u64,
         reclaimable_wal: impl FnOnce() -> u64,
     ) -> MidgeResult<()> {
         self.observe_admission(StorageAdmissionKind::FlushHeadroom, bytes, |actor| {
-            actor.admit_write_flush_headroom(bytes, reclaimable_wal)
+            actor.admit_write_flush_headroom(bytes, wal_bytes, reclaimable_wal)
         })
         .map_err(|error| write_capacity_error(error, FLUSH_HEADROOM_REFUSED))
     }

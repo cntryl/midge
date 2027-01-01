@@ -521,3 +521,37 @@ fn assert_l0_history_after_reopen(reopened: &cntryl_midge::Engine) {
         .unwrap();
     assert_eq!(index_rows.len(), 32);
 }
+
+#[test]
+fn should_settle_when_writes_are_stalled() -> MidgeResult<()> {
+    // Arrange: published L0 files leave compaction debt at the hard limit.
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .goal(cntryl_midge::Goal::Economy)
+            .background_compaction(false)
+            .write_backpressure(WriteBackpressureConfig {
+                pending_compaction_hard_limit: Some(2),
+                ..Default::default()
+            })
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").unwrap();
+    for ordinal in 0..4 {
+        write(&engine, ordinal)?;
+        engine.flush_cf(&family)?;
+    }
+    let refused = write(&engine, 4);
+
+    // Act
+    let settled = engine.settle_commits(family.id(), Duration::from_secs(30))?;
+
+    // Assert: the refused commit is settled, though the stall remains.
+    assert!(
+        matches!(refused, Err(MidgeError::WriteStall(_))),
+        "{refused:?}"
+    );
+    assert!(settled);
+    assert!(!engine.wait_for_write_stall_clear(family.id(), Duration::from_millis(10))?);
+    engine.shutdown(Duration::from_secs(10))
+}

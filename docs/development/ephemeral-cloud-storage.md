@@ -69,7 +69,10 @@ eviction under their pressure; within its share it evicts least recently used
 ranges. Smaller budgets are entirely working space and get no cache. Entries are
 keyed by the object's pinned identity and byte range and record that identity
 and a CRC32C; an entry that fails either check or is missing falls through to
-the provider. The directory is
+the provider. A read of up to 1 MiB that no single entry holds is joined from
+adjoining or overlapping entries of the same identity, each checked the same
+way; if any part is missing or fails, the whole range is downloaded in one
+request. The directory is
 disposable and cleared on open. A reader open fetches the object's tail in
 one range read so the metadata blocks behind the footer come from the cache.
 

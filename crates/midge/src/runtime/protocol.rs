@@ -325,6 +325,16 @@ pub enum RuntimeMsg {
     /// Fire-and-forget.
     CancelWaitForWriteStallClear { wait_request_id: u64 },
 
+    /// Answer once every commit of `cf_id` that is open on arrival was applied
+    /// or rejected.
+    SettleCommits {
+        request_id: u64,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+    },
+
+    /// Best-effort cancel for a previous `SettleCommits` request.
+    CancelSettleCommits { wait_request_id: u64 },
+
     /// Test-only actor entry point; see [`TestRuntimeMsg`].
     ///
     /// The variant itself is unconditional so that every production routing and
@@ -548,13 +558,15 @@ impl RuntimeMsg {
             | RuntimeMsg::CompactAll { request_id }
             | RuntimeMsg::CheckWriteStall { request_id, .. }
             | RuntimeMsg::ShutdownWithResponse { request_id }
-            | RuntimeMsg::WaitForWriteStallClear { request_id, .. } => Some(*request_id),
+            | RuntimeMsg::WaitForWriteStallClear { request_id, .. }
+            | RuntimeMsg::SettleCommits { request_id, .. } => Some(*request_id),
 
             #[cfg(test)]
             RuntimeMsg::SetRuntimeConfig { request_id, .. } => Some(*request_id),
 
             RuntimeMsg::CompactionComplete { .. }
             | RuntimeMsg::CancelWaitForWriteStallClear { .. }
+            | RuntimeMsg::CancelSettleCommits { .. }
             | RuntimeMsg::Shutdown => None,
 
             RuntimeMsg::Test(msg) => msg.request_id(),
@@ -589,6 +601,8 @@ impl RuntimeMsg {
             RuntimeMsg::CheckWriteStall { .. } => "CheckWriteStall",
             RuntimeMsg::WaitForWriteStallClear { .. } => "WaitForWriteStallClear",
             RuntimeMsg::CancelWaitForWriteStallClear { .. } => "CancelWaitForWriteStallClear",
+            RuntimeMsg::SettleCommits { .. } => "SettleCommits",
+            RuntimeMsg::CancelSettleCommits { .. } => "CancelSettleCommits",
             RuntimeMsg::Test(msg) => msg.kind_name(),
         }
     }

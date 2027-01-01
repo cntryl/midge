@@ -113,6 +113,12 @@ pub fn set_request_timeout_header(
     ));
 }
 
+/// Request workers a provider backend starts unless told otherwise. It lives here
+/// because backend construction exists with `cloud-common` alone, without the
+/// executor that only provider features compile.
+#[cfg(feature = "cloud-common")]
+pub(crate) const DEFAULT_EXECUTOR_WORKERS: usize = 4;
+
 /// Wire headers plus the provider request timeout split out of them.
 #[cfg(any(
     feature = "cloud-aws",
@@ -169,7 +175,12 @@ pub use event::object_match_precondition_headers;
 pub use event::{CloudCallback, CloudEvent, ObjectMetadata};
 
 mod backend;
-#[cfg(feature = "cloud-common")]
+#[cfg(any(
+    feature = "cloud-aws",
+    feature = "cloud-azure",
+    feature = "cloud-gcp",
+    feature = "cloud-oci"
+))]
 pub(crate) use backend::reject_exhausted_receipt;
 pub use backend::{
     CloudBackend, CloudDeleteCapability, CloudHeadCapability, CloudListCapability,

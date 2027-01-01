@@ -294,6 +294,66 @@ impl RuntimeHandle {
         self.send_and_wait_with_timeout(msg, timeout, false)
     }
 
+    /// [`Self::send_and_wait_timeout`] for a request that waits for room in a
+    /// full queue, within `timeout`, instead of reporting `WriteStall`.
+    pub(crate) fn send_queued_and_wait(
+        &self,
+        mut msg: RuntimeMsg,
+        timeout: Duration,
+    ) -> MidgeResult<Option<RuntimeResponse>> {
+        /// How long one attempt holds back a starting shutdown.
+        const SEND_SLICE: Duration = Duration::from_millis(10);
+
+        let deadline = OperationDeadline::from_budget(timeout);
+        let request_id = msg.request_id().ok_or_else(|| {
+            MidgeError::Internal("runtime request submitted without a request_id".to_string())
+        })?;
+        let response_rx = self.router.register_with_deadline(
+            request_id,
+            msg.kind_name(),
+            std::time::Instant::now(),
+            deadline,
+        );
+        loop {
+            let sent = self.lifecycle.begin_submission().and_then(|_guard| {
+                match self
+                    .msg_tx
+                    .send_timeout(msg, deadline.remaining().min(SEND_SLICE))
+                {
+                    Ok(()) => Ok(None),
+                    Err(crossbeam::channel::SendTimeoutError::Timeout(unsent)) => Ok(Some(unsent)),
+                    Err(crossbeam::channel::SendTimeoutError::Disconnected(_)) => {
+                        Err(MidgeError::Internal("Runtime channel closed".to_string()))
+                    }
+                }
+            });
+            match sent {
+                Ok(None) => break,
+                Ok(Some(unsent)) if !deadline.is_expired() => msg = unsent,
+                Ok(Some(_)) => {
+                    self.router.cancel(request_id);
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.router.cancel(request_id);
+                    return Err(error);
+                }
+            }
+        }
+        match response_rx.recv_timeout(deadline.remaining()) {
+            Ok(response) => Ok(Some(response)),
+            Err(crossbeam::channel::RecvTimeoutError::Timeout)
+                if self.router.abandon(request_id, timeout) =>
+            {
+                Ok(None)
+            }
+            Err(_) => response_rx
+                .recv()
+                .map(Some)
+                .map_err(|_| MidgeError::Internal("Response channel closed".to_string())),
+        }
+    }
+
     fn send_and_wait_with_timeout(
         &self,
         msg: RuntimeMsg,

@@ -9,7 +9,10 @@
 //! The cache is advisory. Each entry records the identity it was stored under
 //! and a CRC32C of its bytes; an entry that fails either check, is truncated
 //! or is missing is dropped and the read falls through to the provider with
-//! its identity precondition unchanged. Cache files are cleared on open.
+//! its identity precondition unchanged. A read that no single entry holds is
+//! assembled from neighbouring entries of the same identity, each checked the
+//! same way (#1589).
+//! Cache files are cleared on open.
 //! Their bytes come from a fixed share of the local storage
 //! budget carved out before WAL, spill, flush and staging are admitted, so it
 //! can never consume space those need; within its share it evicts least
@@ -26,6 +29,9 @@ pub const CACHE_DIR: &str = "sst-cache";
 /// Fixed header bytes ahead of the identity: the payload CRC32C and the
 /// identity length, both little-endian `u32`.
 const FIXED_HEADER_BYTES: usize = 8;
+/// The longest read assembled from more than one entry. It bounds the copy and
+/// covers every combined page window.
+const MAX_JOINED_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EntryKey {
@@ -50,7 +56,7 @@ struct Entry {
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<EntryKey, Entry>,
-    /// Entry keys per object, for containment lookups and object-wide drops.
+    /// Entry keys per object identity, for covering lookups.
     by_object: HashMap<String, Vec<EntryKey>>,
     /// Entries by last use, oldest first; ticks are unique, so this is a map.
     lru: BTreeMap<u64, EntryKey>,
@@ -89,12 +95,45 @@ impl CacheState {
         }
     }
 
-    fn containing(&self, object: &str, offset: u64, end: u64) -> Option<EntryKey> {
-        self.by_object.get(object).and_then(|keys| {
-            keys.iter()
-                .find(|key| key.offset <= offset && end <= key.offset.saturating_add(key.len))
-                .cloned()
-        })
+    /// The entries of `object`, in offset order, that together hold
+    /// `[offset, end)`: one containing entry if there is one, else a chain of
+    /// adjoining or overlapping ones.
+    ///
+    /// Each link is the entry reaching furthest from where the chain stands, so
+    /// no byte lies in more than two links and the bytes loaded stay near twice
+    /// the read plus its two end entries.
+    fn covering(&self, object: &str, offset: u64, end: u64) -> Option<Vec<EntryKey>> {
+        let keys = self.by_object.get(object)?;
+        let end_of = |key: &EntryKey| key.offset.saturating_add(key.len);
+        if let Some(key) = keys
+            .iter()
+            .find(|key| key.offset <= offset && end <= end_of(key))
+        {
+            return Some(vec![key.clone()]);
+        }
+        if end.saturating_sub(offset) > MAX_JOINED_BYTES {
+            return None;
+        }
+        let mut overlapping: Vec<&EntryKey> = keys
+            .iter()
+            .filter(|key| key.offset < end && offset < end_of(key))
+            .collect();
+        overlapping.sort_unstable_by_key(|key| key.offset);
+        let mut overlapping = overlapping.into_iter().peekable();
+        let mut chain = Vec::new();
+        let mut covered = offset;
+        while covered < end {
+            let mut furthest: Option<&EntryKey> = None;
+            while let Some(key) = overlapping.next_if(|key| key.offset <= covered) {
+                if furthest.is_none_or(|best| end_of(best) < end_of(key)) {
+                    furthest = Some(key);
+                }
+            }
+            let next = furthest.filter(|key| covered < end_of(key))?;
+            covered = end_of(next);
+            chain.push(next.clone());
+        }
+        Some(chain)
     }
 }
 
@@ -180,36 +219,61 @@ impl RemoteBlockCache {
         )
     }
 
-    /// Check for a warmed containing entry without loading its buffer.
+    /// Check for warmed entries covering `range` without loading them.
     pub(crate) fn contains_range(&self, object: &str, range: &std::ops::Range<u64>) -> bool {
         self.lock()
-            .containing(object, range.start, range.end)
+            .covering(object, range.start, range.end)
             .is_some()
     }
 
-    /// The bytes `[offset, offset + len)` of `object` if a cached range
-    /// contains them and verifies; a failed entry is dropped so the next read
-    /// repopulates it.
+    /// The bytes `[offset, offset + len)` of `object` if cached ranges cover
+    /// them and verify; a failed entry is dropped so the next read repopulates
+    /// it, and this one returns nothing.
     pub(crate) fn get(&self, object: &str, offset: u64, len: u64) -> Option<Bytes> {
         let end = offset.checked_add(len)?;
-        let key = {
+        let keys = {
             let mut state = self.lock();
-            let Some(key) = state.containing(object, offset, end) else {
-                self.misses.fetch_add(1, Ordering::Relaxed);
+            let keys = state.covering(object, offset, end);
+            for key in keys.iter().flatten() {
+                state.touch(key, self.tick());
+            }
+            keys
+        };
+        let bytes = keys.and_then(|keys| self.assemble(&keys, offset, end));
+        let lookups = if bytes.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
+        lookups.fetch_add(1, Ordering::Relaxed);
+        bytes
+    }
+
+    /// Copy `[offset, end)` out of `keys`, verifying each entry as it loads.
+    /// Entries are read outside the lock, so one evicted meanwhile fails here
+    /// like a damaged one. One entry is held at a time, and a single entry is
+    /// sliced without a copy.
+    fn assemble(&self, keys: &[EntryKey], offset: u64, end: u64) -> Option<Bytes> {
+        let mut joined = Vec::new();
+        let mut covered = offset;
+        for key in keys {
+            let Ok(payload) = self.read_entry(key) else {
+                self.drop_entry(key);
                 return None;
             };
-            state.touch(&key, self.tick());
-            key
-        };
-        let Ok(payload) = self.read_entry(&key) else {
-            self.drop_entry(&key);
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        let start = usize::try_from(offset - key.offset).ok()?;
-        let stop = usize::try_from(end - key.offset).ok()?;
-        Some(payload.slice(start..stop))
+            let until = key.offset.saturating_add(key.len).min(end);
+            let start = usize::try_from(covered - key.offset).ok()?;
+            let stop = usize::try_from(until - key.offset).ok()?;
+            if keys.len() == 1 {
+                return Some(payload.slice(start..stop));
+            }
+            if joined.is_empty() {
+                joined.reserve_exact(usize::try_from(end - offset).ok()?);
+            }
+            joined.extend_from_slice(&payload[start..stop]);
+            covered = until;
+        }
+        Some(Bytes::from(joined))
     }
 
     /// Store `bytes` as the range `[offset, offset + bytes.len())` of `object`,
@@ -415,6 +479,62 @@ mod tests {
         assert_eq!(inner.as_deref(), Some(b"3456".as_slice()));
         assert_eq!(outside, None);
         assert_eq!(cache.lookups(), (1, 1));
+    }
+
+    #[test]
+    fn should_join_entries_when_adjoining_or_overlapping_ranges_cover_a_read() {
+        // Arrange
+        let (_fs, cache) = cache(1024);
+        cache.insert("obj", 100, &Bytes::from_static(b"0123"));
+        cache.insert("obj", 104, &Bytes::from_static(b"4567"));
+        cache.insert("obj", 106, &Bytes::from_static(b"6789ab"));
+
+        // Act
+        let joined = cache.get("obj", 102, 9);
+        let past_the_end = cache.get("obj", 102, 11);
+
+        // Assert
+        assert_eq!(joined.as_deref(), Some(b"23456789a".as_slice()));
+        assert_eq!(past_the_end, None);
+        assert_eq!(cache.lookups(), (1, 1));
+    }
+
+    #[test]
+    fn should_not_join_entries_when_they_belong_to_different_objects() {
+        // Arrange
+        let (_fs, cache) = cache(1024);
+        cache.insert("first", 0, &Bytes::from_static(b"0123"));
+        cache.insert("second", 4, &Bytes::from_static(b"4567"));
+
+        // Act
+        let first = cache.get("first", 0, 8);
+        let second = cache.get("second", 0, 8);
+
+        // Assert
+        assert_eq!((first, second), (None, None));
+        assert!(!cache.contains_range("first", &(0..8)));
+    }
+
+    #[test]
+    fn should_miss_when_a_joined_entry_is_evicted_before_its_bytes_are_read() {
+        // Arrange: remove the second entry file behind the cache, which is what
+        // an eviction between finding and reading the entries looks like.
+        let (fs, cache) = cache(1024);
+        cache.insert("obj", 0, &Bytes::from_static(b"0123"));
+        cache.insert("obj", 4, &Bytes::from_static(b"4567"));
+        let second = entry_files(fs.as_ref())
+            .into_iter()
+            .find(|name| name.ends_with("-0000000000000004-4.blk"))
+            .expect("second entry");
+        fs.remove_file(&FsPath::new(format!("{CACHE_DIR}/{second}")))
+            .expect("remove entry");
+
+        // Act
+        let joined = cache.get("obj", 0, 8);
+
+        // Assert
+        assert_eq!(joined, None);
+        assert_eq!(cache.get("obj", 0, 4).as_deref(), Some(b"0123".as_slice()));
     }
 
     #[test]

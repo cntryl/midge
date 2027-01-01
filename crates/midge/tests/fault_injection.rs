@@ -56,6 +56,9 @@ mod lease_loss_release;
 #[path = "fault_injection/overlapped_sync.rs"]
 mod overlapped_sync;
 
+#[path = "fault_injection/validation_during_publication.rs"]
+mod validation_during_publication;
+
 mod failure_injection {
     use bytes::Bytes;
     use cntryl_midge::{
@@ -10823,3 +10826,6 @@ mod transaction_spill_hardening {
         crash::clear_crashed_process_acquisition_lock(db_path);
     }
 }
+
+#[path = "fault_injection/settle_commits.rs"]
+mod settle_commits;
