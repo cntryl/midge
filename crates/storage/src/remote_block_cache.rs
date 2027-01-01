@@ -418,6 +418,62 @@ mod tests {
     }
 
     #[test]
+    fn should_join_entries_when_adjoining_or_overlapping_ranges_cover_a_read() {
+        // Arrange
+        let (_fs, cache) = cache(1024);
+        cache.insert("obj", 100, &Bytes::from_static(b"0123"));
+        cache.insert("obj", 104, &Bytes::from_static(b"4567"));
+        cache.insert("obj", 106, &Bytes::from_static(b"6789ab"));
+
+        // Act
+        let joined = cache.get("obj", 102, 9);
+        let past_the_end = cache.get("obj", 102, 11);
+
+        // Assert
+        assert_eq!(joined.as_deref(), Some(b"23456789a".as_slice()));
+        assert_eq!(past_the_end, None);
+        assert_eq!(cache.lookups(), (1, 1));
+    }
+
+    #[test]
+    fn should_not_join_entries_when_they_belong_to_different_objects() {
+        // Arrange
+        let (_fs, cache) = cache(1024);
+        cache.insert("first", 0, &Bytes::from_static(b"0123"));
+        cache.insert("second", 4, &Bytes::from_static(b"4567"));
+
+        // Act
+        let first = cache.get("first", 0, 8);
+        let second = cache.get("second", 0, 8);
+
+        // Assert
+        assert_eq!((first, second), (None, None));
+        assert!(!cache.contains_range("first", &(0..8)));
+    }
+
+    #[test]
+    fn should_miss_when_a_joined_entry_is_evicted_before_its_bytes_are_read() {
+        // Arrange: remove the second entry file behind the cache, which is what
+        // an eviction between finding and reading the entries looks like.
+        let (fs, cache) = cache(1024);
+        cache.insert("obj", 0, &Bytes::from_static(b"0123"));
+        cache.insert("obj", 4, &Bytes::from_static(b"4567"));
+        let second = entry_files(fs.as_ref())
+            .into_iter()
+            .find(|name| name.ends_with("-0000000000000004-4.blk"))
+            .expect("second entry");
+        fs.remove_file(&FsPath::new(format!("{CACHE_DIR}/{second}")))
+            .expect("remove entry");
+
+        // Act
+        let joined = cache.get("obj", 0, 8);
+
+        // Assert
+        assert_eq!(joined, None);
+        assert_eq!(cache.get("obj", 0, 4).as_deref(), Some(b"0123".as_slice()));
+    }
+
+    #[test]
     fn should_miss_given_corrupted_entry_when_read() {
         // Arrange
         let (fs, cache) = cache(1024);
