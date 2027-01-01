@@ -133,6 +133,72 @@ impl OverlappedSync {
     }
 }
 
+/// A seal's disk work, which runs beside appends to the next segment.
+pub(super) struct OverlappedSeal {
+    /// The sealed segment, when ROOT does not yet cover all of it.
+    unsynced: Option<FileWriter>,
+    next: FileWriter,
+    counters: CounterSink,
+    root: super::PendingRoot,
+    link: crate::selection::wal::Link,
+    end: u64,
+    pages: u8,
+    through: u64,
+}
+
+impl OverlappedSeal {
+    /// Everything that the successor names is durable before ROOT names it.
+    pub(super) fn run(&mut self) -> MidgeResult<()> {
+        if let Some(sealed) = &mut self.unsynced {
+            counted_barrier(sealed, &self.counters, durable)?;
+        }
+        counted_barrier(&mut self.next, &self.counters, durable)?;
+        cntryl_midge_core::failpoints::fail_point!(
+            "midge::wal::after_replacement_writer",
+            |_| Err(MidgeError::RecoveryFailed(
+                "replacement WAL not published".into()
+            ))
+        );
+        self.pages = self.root.extend_history(self.end, self.link)?;
+        self.root.replace(Admission::Anchor)
+    }
+}
+
+/// Create segment `next` with its header flushed to the operating system. The
+/// caller fences on failure, because the file may exist and use up its ID.
+fn start_segment(
+    selector: &Selector,
+    next: u64,
+    previous: crate::selection::wal::Link,
+) -> MidgeResult<Segment> {
+    let current = &selector.selected;
+    let mut result = Err(invalid("WAL segment creation did not run"));
+    selector
+        .lease
+        .with_writer_epoch(
+            &selector.lease.journal_holder(current.owner),
+            current.epoch,
+            DEFAULT_STORAGE_IO_TIMEOUT,
+            &mut || {
+                result = (|| {
+                    cntryl_midge_core::failpoints::fail_point!(
+                        "midge::wal::before_replacement_writer",
+                        |_| Err(MidgeError::RecoveryFailed(
+                            "replacement WAL unavailable".into()
+                        ))
+                    );
+                    let (file, sync) = new_segment(selector.fs.as_ref(), next)?;
+                    let mut log =
+                        SegmentWriter::start(FileWriter::new(file), current, next, Some(previous))?;
+                    log.append_and_flush(|_| Ok(()))?;
+                    Ok((log, sync))
+                })();
+            },
+        )
+        .map_err(|e| e.into_writer_effect_error("WAL rotation"))?;
+    result
+}
+
 pub(in crate::selection) fn new_file(fs: &dyn Fs, path: &FsPath) -> MidgeResult<Box<dyn File>> {
     open_persistent_handle(
         fs,
@@ -520,6 +586,32 @@ impl Journal {
     /// and all potentially referenced objects are retained.
     pub fn rotate(&mut self, publication: Identity) -> MidgeResult<&Root> {
         let mut candidate = self.proposal(publication)?;
+        let (next, prefix) = self.admit_rotation(&mut candidate)?;
+        let current = &self.selector.selected;
+        // The local ROOT already proves the exact bytes of a selected prefix.
+        // Rotation still syncs any new suffix before publishing its successor.
+        let requires_sync = current.remote_ancestor.is_some() || current.active != Some(prefix);
+        self.selector.fenced = true;
+        if requires_sync {
+            sync_wal(&mut self.log, &self.counters)?;
+        }
+        let (log, sync_file) = install(
+            &mut self.selector,
+            &self.counters,
+            candidate,
+            next,
+            prefix.end,
+            self.log.summary()?,
+        )?;
+        self.log = log;
+        self.sync_file = Some(sync_file);
+        self.selected_through = self.log.last_sequence().max(self.sequence_floor);
+        Ok(&self.selector.selected)
+    }
+
+    /// The next segment's ID and the exact extent that a seal now would cover.
+    /// A refusal leaves the open segment writable.
+    fn admit_rotation(&self, candidate: &mut Root) -> MidgeResult<(u64, crate::selection::Prefix)> {
         self.selector.history.admit_seal()?;
         let current = &self.selector.selected;
         let next = self
@@ -540,25 +632,60 @@ impl Journal {
         let prefix = candidate
             .active
             .ok_or_else(|| invalid("missing WAL prefix before rotation"))?;
-        // The local ROOT already proves the exact bytes of a selected prefix.
-        // Rotation still syncs any new suffix before publishing its successor.
-        let requires_sync = current.remote_ancestor.is_some() || current.active != Some(prefix);
-        self.selector.fenced = true;
-        if requires_sync {
-            sync_wal(&mut self.log, &self.counters)?;
+        Ok((next, prefix))
+    }
+
+    /// Move appends to the next segment now and leave the rest of `rotate` to
+    /// another thread. Every effect except an append must wait for
+    /// `finish_seal`. Until ROOT names the next segment, recovery selects the
+    /// old prefix and ignores the new file, so its rows are only buffered.
+    ///
+    /// # Errors
+    /// `Busy` leaves the open segment writable. Any failure once the next
+    /// file may exist fences the journal.
+    pub(super) fn begin_seal(&mut self, publication: Identity) -> MidgeResult<OverlappedSeal> {
+        if self.selector.selected.remote_ancestor.is_some()
+            || self.selector.private_history.is_some()
+        {
+            return Err(invalid("a cloud cache cannot seal beside appends"));
         }
-        let (log, sync_file) = install(
-            &mut self.selector,
-            &self.counters,
-            candidate,
-            next,
-            prefix.end,
-            self.log.summary()?,
-        )?;
+        let mut candidate = self.proposal(publication)?;
+        let (next, prefix) = self.admit_rotation(&mut candidate)?;
+        let link = self.log.summary()?.link;
+        let through = self.log.last_sequence().max(self.sequence_floor);
+        let unsynced = self.selector.selected.active != Some(prefix);
+        let sealed = self
+            .sync_file
+            .take()
+            .ok_or_else(|| invalid("a WAL sync is already in flight"))?;
+        self.selector.fenced = true;
+        let (log, sync) = start_segment(&self.selector, next, link)?;
+        candidate.active = Some(log.prefix()?);
         self.log = log;
-        self.sync_file = Some(sync_file);
-        self.selected_through = self.log.last_sequence().max(self.sequence_floor);
-        Ok(&self.selector.selected)
+        self.selector.fenced = false;
+        Ok(OverlappedSeal {
+            unsynced: unsynced.then_some(sealed),
+            next: sync,
+            counters: self.counters.clone(),
+            root: self.selector.prepare_seal(candidate)?,
+            link,
+            end: prefix.end,
+            pages: 0,
+            through,
+        })
+    }
+
+    /// Select the next segment after a returned seal, or fence on its failure.
+    pub(super) fn finish_seal(
+        &mut self,
+        seal: OverlappedSeal,
+        outcome: MidgeResult<()>,
+    ) -> MidgeResult<()> {
+        self.selector.complete(seal.root, outcome)?;
+        self.selector.history.resize(seal.pages);
+        self.selected_through = seal.through;
+        self.sync_file = Some(seal.next);
+        Ok(())
     }
 
     pub(in crate::selection) fn edit_catalog<T>(

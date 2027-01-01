@@ -309,7 +309,26 @@ pub trait WalWriter: Send + Sync {
         ))
     }
 
-    /// Take over the selection of an overlapped sync that completed.
+    /// Like `rotate_selected`, but appends move to the next segment at once and
+    /// proceed while the old one is sealed. The seal covers every append so
+    /// far, synced or not. The writer reports the old selection until
+    /// `claim_overlapped_sync`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a writer that cannot overlap. The receipt carries `Busy` when
+    /// the open segment stays writable; any other failure fences the writer.
+    fn submit_overlapped_seal(
+        &self,
+        _expected: SelectedWalPrefix,
+        _timeout: Duration,
+    ) -> MidgeResult<crossbeam::channel::Receiver<MidgeResult<SelectedWalPrefix>>> {
+        Err(MidgeError::Internal(
+            "this WAL writer cannot overlap a seal".into(),
+        ))
+    }
+
+    /// Take over the selection of an overlapped sync or seal that completed.
     fn claim_overlapped_sync(&self) {}
 
     /// Install the authority fence held around each background storage effect.

@@ -189,6 +189,11 @@ enum Request {
         effect: PendingWriterEffect,
         response: Sender<MidgeResult<WalSyncCompletion>>,
     },
+    OverlappedSeal {
+        expected: SelectedWalPrefix,
+        effect: PendingWriterEffect,
+        response: Sender<MidgeResult<SelectedWalPrefix>>,
+    },
 }
 
 struct BufferedAppends {
@@ -509,6 +514,11 @@ impl Worker {
                 effect,
                 response,
             } => self.sync_overlapped(effect, prefix, response),
+            Request::OverlappedSeal {
+                expected,
+                effect,
+                response,
+            } => self.seal_overlapped(effect, expected, response),
         }
     }
 }
@@ -785,6 +795,14 @@ impl WalWriter for JournalWriter {
         timeout: Duration,
     ) -> MidgeResult<WalPendingSync> {
         self.overlapped_sync(prefix, timeout)
+    }
+
+    fn submit_overlapped_seal(
+        &self,
+        expected: SelectedWalPrefix,
+        timeout: Duration,
+    ) -> MidgeResult<Receiver<MidgeResult<SelectedWalPrefix>>> {
+        self.overlapped_seal(expected, timeout)
     }
 
     fn claim_overlapped_sync(&self) {
