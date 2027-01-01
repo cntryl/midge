@@ -240,7 +240,7 @@ pub enum ConflictPolicy {
 /// Durability level for read-path frontier checks.
 ///
 /// This enum is for internal runtime durability tracking. Write-time
-/// durability decisions use `WriteOptions::DurabilityPolicy` instead.
+/// durability decisions use `WriteOptions` instead.
 #[cfg(any(test, feature = "internal-testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadDurability {

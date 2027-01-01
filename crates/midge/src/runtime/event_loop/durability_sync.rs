@@ -5,8 +5,8 @@
 //! pattern used by cloud ack, WAL sync, and forced sync code paths.
 
 use super::super::durability::{DurabilityWaiter, FlushDurabilityWait, TestDurabilityWaiter};
-use super::super::RuntimeMsg;
 use super::super::RuntimeResponse;
+use super::super::{CloudWaitScope, RuntimeMsg};
 use super::EventLoop;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use cntryl_midge_core::common::{ResourceLimitReason, WriteStallReason};
@@ -152,10 +152,15 @@ impl EventLoop {
             let message = RuntimeMsg::WaitCloudDurable {
                 request_id,
                 sequence,
-                asserted_family: None,
+                scope: CloudWaitScope::Every,
             };
             if self.gate_message_for_wal_pipeline(message).is_some() {
-                super::wal::WalCoordinator::wait_cloud_durable(self, request_id, sequence, None);
+                super::wal::WalCoordinator::wait_cloud_durable(
+                    self,
+                    request_id,
+                    sequence,
+                    CloudWaitScope::Every,
+                );
             }
         }
     }

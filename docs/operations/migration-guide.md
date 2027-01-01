@@ -34,6 +34,10 @@ where that is not acceptable; it also waits for the upload. To confirm a
 No option is refused for its storage any more, so code that expected
 `InvalidArgument` for a mismatch no longer gets it.
 
+An empty read-write commit with `strict()` now waits on cloud storage until
+every earlier logged commit is uploaded, as it already synced them on local
+storage. With `cloud_strict()` it waited for nothing.
+
 Dashboards change too. The `midge.durability` attribute is `strict`,
 `buffered` or `best_effort`: `sync` and `cloud_strict` became `strict`, and
 `cloud_async` is gone. In `RuntimeMetricsSnapshot::latency`, `commit_sync` and
@@ -55,9 +59,19 @@ settings that only tuned Midge itself are gone:
 | `with_memtable_flush_threshold` | `with_memtable_size_limit`; a memtable is flushed when it reaches its size |
 | `lease_clock_skew_tolerance` | always half of `lease_ttl`, which was the default |
 | `cloud_write_policy` | removed; commit with `strict()`, or wait for a `buffered()` commit with `Engine::wait_cloud_durable` |
-| `workload`, `WorkloadProfile` | removed; use `Goal::Throughput` for heavy writes. Set `with_memtable_size_limit` to keep the larger memtable that `WriteHeavy` gave |
+| `workload`, `WorkloadProfile` | removed; use `Goal::Throughput` for heavy writes, see below |
 | `background_compaction`, `compaction_concurrency`, `flush_concurrency`, `compaction_levels`, `write_backpressure` | removed |
 | `transaction_memory_pool_size`, `drop_transaction_wait_timeout` | removed |
+
+`WriteHeavy` doubled the memtable of the `Goal` and let 8 files collect in L0
+before a compaction, except with `Goal::Latency`. `ReadMostly` halved the
+memtable, which left more memory for the block cache. Now only the `Goal`
+decides: 256 MiB and 6 files for `Throughput`, 64 MiB and 3 files for
+`Latency`, 32 MiB and 4 files for `Economy`, within the memory budget. Cloud
+writes were as fast without `WriteHeavy` in our measurements, and local writes
+within a few percent. To get the old memtable size, set
+`with_memtable_size_limit`. `build()` refuses a size that does not fit the
+memory budget, while the automatic one is reduced to fit.
 
 The defaults of 60 seconds for an operation and 30 seconds for a storage request
 are unchanged. A database whose `compaction_levels` were changed opens with the
@@ -66,11 +80,17 @@ default levels.
 Removed from `OpenOptions`: `memtable_flush_threshold()`, which equals
 `memtable_size_limit()`, `runtime_response_timeout()`, now
 `operation_timeout()`, and `storage_io_timeout()`, `block_size()`,
-`wal_buffer_size()`, `target_sst_size()` and `cloud_write_policy_value()`.
+`wal_buffer_size()`, `target_sst_size()`, `cloud_write_policy_value()`,
+`workload()`, `write_backpressure()`, `compaction_levels()`,
+`drop_transaction_wait_timeout()`, `otel_meter()` and
+`l0_compaction_trigger()`. `Query::effective_start`, `effective_end` and
+`effective_cache_fill` are gone too.
 
 A test that needs a removed setting, for example to turn compaction off, can
 enable the `internal-testing` feature in its dev-dependencies and use the same
-name with the suffix `_for_testing`. Those names can change in any release.
+name with the suffix `_for_testing`, without a leading `with_`. `workload` and
+`with_simulated_cloud_local_storage_budget` have no replacement. Those names can
+change in any release.
 
 ### Traits
 

@@ -499,7 +499,7 @@ impl Engine {
     /// commit at local latency with `WriteOptions::buffered()`, then wait
     /// here only where the stronger guarantee is needed. Waiting may seal the
     /// open WAL segment early so the covering upload starts, as
-    /// `cloud_strict()` does.
+    /// `WriteOptions::strict()` does.
     ///
     /// Returns `Ok(true)` once the cloud holds the commit, and `Ok(false)`
     /// when it does not yet: the caller's deadline passed, the runtime
@@ -536,7 +536,7 @@ impl Engine {
         let msg = RuntimeMsg::WaitCloudDurable {
             request_id,
             sequence,
-            asserted_family: None,
+            scope: crate::runtime::CloudWaitScope::Every,
         };
         match self.runtime_handle.send_and_wait_timeout(msg, timeout)? {
             Some(RuntimeResponse::Ok { .. }) => Ok(true),

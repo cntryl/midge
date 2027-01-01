@@ -65,6 +65,31 @@ fn budgeted(builder: OpenOptionsBuilder) -> MidgeResult<OpenOptions> {
 }
 
 #[test]
+fn should_read_back_every_commit_when_an_in_memory_database_only_has_a_budget() -> MidgeResult<()> {
+    // Arrange
+    let mut engine = Engine::open(budgeted(OpenOptions::in_memory())?)?;
+
+    // Act
+    for (row, options) in (0..).zip([
+        WriteOptions::strict(),
+        WriteOptions::buffered(),
+        WriteOptions::best_effort(),
+    ]) {
+        let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+        tx.put(key(row), value(row), None)?;
+        tx.commit(options)?;
+    }
+
+    // Assert
+    let tx = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+    for row in 0..3 {
+        assert_eq!(tx.get(&key(row))?.as_deref(), Some(value(row).as_slice()));
+    }
+    drop(tx);
+    engine.shutdown(Duration::from_secs(60))
+}
+
+#[test]
 fn should_keep_more_data_than_memory_when_only_a_location_and_budget_are_set() -> MidgeResult<()> {
     for cloud in [false, true] {
         // Arrange
