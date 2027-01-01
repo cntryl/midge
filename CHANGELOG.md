@@ -56,6 +56,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - `Transaction::batch_get_bounded` needs about as many cloud requests as
   `batch_get` in well-chosen groups, and reads a smaller group instead of
   failing when large values follow small ones on a small memory budget (#1603).
+  When values suddenly get larger it can read some rows past the limit, which
+  it does not return.
 - The latest commit span of each column family, and its ancestors, are exported
   when they end instead of after that family's next flush (#1586). The flush
   still links to it, but no longer through a subscriber without OpenTelemetry
