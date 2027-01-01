@@ -5,6 +5,7 @@
 //! alternate entry points, helpers, or convenience APIs.
 
 // Canonical modules
+mod commit_handle;
 mod kv;
 mod options;
 mod transaction;
@@ -15,6 +16,7 @@ pub mod iterator;
 pub mod query;
 
 pub use cntryl_midge_core::types::ConflictPolicy;
+pub use commit_handle::CommitHandle;
 pub use iterator::{Direction, Iterator as ScanIterator, IteratorState};
 pub use kv::{Key, Value};
 pub use options::{

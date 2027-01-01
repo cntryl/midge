@@ -760,6 +760,20 @@ impl Transaction {
         self.commit_inner(opts)
     }
 
+    /// Hand the commit to the engine and return without waiting for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the commit is refused before the engine takes it.
+    pub fn submit(
+        self,
+        opts: crate::engine::api::WriteOptions,
+    ) -> MidgeResult<crate::engine::api::CommitHandle> {
+        Ok(crate::engine::api::CommitHandle::ready(
+            self.commit_with_sequence(opts),
+        ))
+    }
+
     fn commit_inner(mut self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         self.runtime_transaction_guard.release_application_hold();
         let mut timing = CommitTiming::maybe_start();

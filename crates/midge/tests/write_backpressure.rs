@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 mod spill_fixture;
 
+#[path = "common/memory_pressure.rs"]
+mod memory_pressure;
+
 #[path = "write_backpressure/admission_wait.rs"]
 mod admission_wait;
 

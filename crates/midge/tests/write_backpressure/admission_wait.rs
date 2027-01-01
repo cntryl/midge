@@ -365,3 +365,34 @@ fn should_commit_after_waiting_when_the_database_is_cloud_backed() -> MidgeResul
     assert!(read(&engine, &family, LATE).is_some());
     engine.shutdown(HANG_LIMIT)
 }
+
+#[test]
+fn should_apply_a_checked_commit_when_a_rebuild_makes_room_in_memory_mode() {
+    // Arrange
+    let crate::memory_pressure::FullMemory {
+        engine,
+        holder,
+        waiting,
+    } = crate::memory_pressure::fill_memory();
+    let family = engine.get_column_family("default").expect("family");
+
+    // Act
+    let committed = std::thread::scope(|scope| {
+        let commit = scope.spawn(|| {
+            waiting.commit(WriteOptions::best_effort().with_admission_timeout(HANG_LIMIT))
+        });
+        wait_until_waiting(&engine, &family, &commit);
+        drop(holder);
+        commit.join().expect("commit thread")
+    });
+
+    // Assert
+    committed.expect("commit");
+    let read = engine
+        .begin_tx(family.id(), TransactionMode::ReadOnly)
+        .expect("read");
+    assert!(read
+        .get(crate::memory_pressure::LATE)
+        .expect("get")
+        .is_some());
+}
