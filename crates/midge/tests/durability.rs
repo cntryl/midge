@@ -2727,12 +2727,14 @@ mod strict_recovery {
         let db_path = temp_dir.path();
         let mut engine = Engine::open(OpenOptions::local(db_path).build().unwrap()).unwrap();
         let initial = selected_root(db_path);
+        let previous = db_path.join(metadata_path(&initial.manifest).unwrap().0);
+        let bytes = fs::read(&previous).unwrap();
         engine.create_column_family("later").unwrap();
         engine.shutdown(Duration::from_secs(5)).unwrap();
         let current = selected_root(db_path);
         assert_ne!(current.manifest, initial.manifest);
-        let previous = db_path.join(metadata_path(&initial.manifest).unwrap().0);
-        let bytes = fs::read(&previous).unwrap();
+        // The writer deletes the manifest it replaced. A crash can leave it.
+        fs::write(&previous, &bytes).unwrap();
         let path = db_path.join(metadata_path(&current.manifest).unwrap().0);
         fs::remove_file(&path).unwrap();
 
