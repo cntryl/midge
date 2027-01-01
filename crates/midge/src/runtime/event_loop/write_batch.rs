@@ -75,9 +75,12 @@ impl EventLoop {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         mut visit: impl FnMut(u8) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY;
+        use crate::runtime::write_admission::{PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_WAL};
         self.state.visit_write_pressure(cf_id, &mut visit)?;
-        if self.cloud_capacity_stalled() || self.cloud_wal_backlogged() {
+        if self.cloud_wal_backlogged() {
+            visit(PRESSURE_CLOUD_WAL)?;
+        }
+        if self.cloud_capacity_stalled() {
             visit(PRESSURE_CLOUD_CAPACITY)?;
         }
         ControlFlow::Continue(())
