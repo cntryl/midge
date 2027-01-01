@@ -340,6 +340,8 @@ impl Engine {
         );
 
         let pinned_sst_names = read_snapshot.pinned_sst_names();
+        #[cfg(test)]
+        tests::snapshot_publication::pause_before_registration();
 
         let txn_id = self
             .next_snapshot_id

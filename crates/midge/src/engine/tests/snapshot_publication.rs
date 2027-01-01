@@ -9,10 +9,24 @@ thread_local! {
     static PAUSE: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static PAUSE_REGISTRATION: std::cell::RefCell<Option<Pause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The armed caller stops between capturing a snapshot and registering it.
+pub(in crate::engine) fn pause_before_registration() {
+    stop_at(PAUSE_REGISTRATION.take());
+}
+
 /// Only the armed caller stops. Other writers, readers and the event loop
 /// continue through their normal paths.
 pub(in crate::engine) fn pause_caller() {
-    if let Some((entered, resume)) = PAUSE.take() {
+    stop_at(PAUSE.take());
+}
+
+fn stop_at(pause: Option<Pause>) {
+    if let Some((entered, resume)) = pause {
         entered.send(()).expect("signal paused caller");
         resume
             .recv_timeout(Duration::from_secs(10))
@@ -21,11 +35,19 @@ pub(in crate::engine) fn pause_caller() {
 }
 
 fn while_paused<T: Send>(action: impl FnOnce() -> T + Send, during: impl FnOnce()) -> T {
+    while_paused_at(&PAUSE, action, during)
+}
+
+fn while_paused_at<T: Send>(
+    point: &'static std::thread::LocalKey<std::cell::RefCell<Option<Pause>>>,
+    action: impl FnOnce() -> T + Send,
+    during: impl FnOnce(),
+) -> T {
     let (entered, reached) = crossbeam::channel::bounded(1);
     let (resume, released) = crossbeam::channel::bounded(1);
     std::thread::scope(|scope| {
         let caller = scope.spawn(move || {
-            PAUSE.replace(Some((entered, released)));
+            point.replace(Some((entered, released)));
             action()
         });
         reached
@@ -507,4 +529,33 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
     drop(new_snapshot);
     drop(old_snapshot);
     engine.shutdown(Duration::from_secs(5))
+}
+
+#[test]
+fn should_release_the_memtable_when_a_reader_registers_after_its_flush_publishes() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").expect("default family");
+    let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    tx.put(b"k".to_vec(), b"value".to_vec(), None)?;
+    tx.commit(WriteOptions::buffered())?;
+
+    // Act: the flush publishes after the capture and before the registration.
+    let reader = while_paused_at(
+        &PAUSE_REGISTRATION,
+        || engine.begin_tx(family.id(), TransactionMode::ReadOnly),
+        || engine.flush_cf(&family).expect("flush"),
+    )?;
+
+    // Assert
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    assert_eq!(metrics.retired_memtable_bytes, 0);
+    assert_eq!(reader.get(b"k")?.as_deref(), Some(b"value".as_slice()));
+    Ok(())
 }
