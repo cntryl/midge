@@ -104,6 +104,7 @@ proptest.workspace = true
 reqwest.workspace = true
 rmp-serde.workspace = true
 sha1.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 xxhash-rust.workspace = true
