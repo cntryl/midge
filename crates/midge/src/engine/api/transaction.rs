@@ -827,6 +827,7 @@ impl Transaction {
         if self.write_set.has_spills() {
             let mut source = self.write_set.take_source();
             source.own_assertion_charge(self.assertion_charge.take());
+            source.set_family(self.cf_id);
             self.coordinator.submit_spilled_ops(
                 &self.runtime_handle,
                 crate::runtime::SpilledTransactionSubmission {

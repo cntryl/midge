@@ -23,6 +23,7 @@ impl RuntimeDispatcher {
         msg: RuntimeMsg,
         msg_rx: &Receiver<RuntimeMsg>,
     ) -> HandleOutcome {
+        event_loop.note_commit_received(&msg);
         let Some(msg) = event_loop.gate_message_for_wal_pipeline(msg) else {
             return HandleOutcome::Continue;
         };
@@ -40,26 +41,11 @@ impl RuntimeDispatcher {
         };
 
         match msg {
-            RuntimeMsg::CheckWriteStall { request_id, cf_id } => {
-                event_loop.handle_check_write_stall(request_id, cf_id);
-                HandleOutcome::Continue
-            }
-            RuntimeMsg::WaitForWriteStallClear { request_id, cf_id } => {
-                event_loop.handle_wait_for_write_stall_clear(request_id, cf_id);
-                HandleOutcome::Continue
-            }
-            RuntimeMsg::CancelWaitForWriteStallClear { wait_request_id } => {
-                event_loop.handle_cancel_wait_for_write_stall_clear(wait_request_id);
-                HandleOutcome::Continue
-            }
-            RuntimeMsg::SettleCommits { request_id, .. } => {
-                event_loop.respond(
-                    request_id,
-                    crate::runtime::RuntimeResponse::Ok { request_id },
-                );
-                HandleOutcome::Continue
-            }
-            RuntimeMsg::CancelSettleCommits { .. } => HandleOutcome::Continue,
+            msg @ (RuntimeMsg::CheckWriteStall { .. }
+            | RuntimeMsg::WaitForWriteStallClear { .. }
+            | RuntimeMsg::CancelWaitForWriteStallClear { .. }
+            | RuntimeMsg::SettleCommits { .. }
+            | RuntimeMsg::CancelSettleCommits { .. }) => Self::handle_wait(event_loop, &msg),
             RuntimeMsg::GetReadAmpMetrics { request_id } => {
                 event_loop.handle_get_read_amp_metrics(request_id);
                 HandleOutcome::Continue
@@ -124,6 +110,29 @@ impl RuntimeDispatcher {
             RuntimeMsg::Test(msg) => Self::handle_test_message(event_loop, msg, msg_rx),
             _ => unreachable!("message handled before dispatch routing"),
         }
+    }
+
+    /// Requests that ask about writes, or wait for them.
+    fn handle_wait(event_loop: &mut EventLoop, msg: &RuntimeMsg) -> HandleOutcome {
+        match *msg {
+            RuntimeMsg::CheckWriteStall { request_id, cf_id } => {
+                event_loop.handle_check_write_stall(request_id, cf_id);
+            }
+            RuntimeMsg::WaitForWriteStallClear { request_id, cf_id } => {
+                event_loop.handle_wait_for_write_stall_clear(request_id, cf_id);
+            }
+            RuntimeMsg::CancelWaitForWriteStallClear { wait_request_id } => {
+                event_loop.handle_cancel_wait_for_write_stall_clear(wait_request_id);
+            }
+            RuntimeMsg::SettleCommits { request_id, cf_id } => {
+                event_loop.handle_settle_commits(request_id, cf_id);
+            }
+            RuntimeMsg::CancelSettleCommits { wait_request_id } => {
+                event_loop.handle_cancel_settle_commits(wait_request_id);
+            }
+            _ => unreachable!("other message routed to handle_wait"),
+        }
+        HandleOutcome::Continue
     }
 
     fn handle_early_control(event_loop: &mut EventLoop, msg: &RuntimeMsg) -> Option<HandleOutcome> {

@@ -9,6 +9,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Added
+
+- `Engine::settle_commits(cf_id, timeout)` waits until every commit of a column
+  family that the engine accepted before the call was applied or refused. It
+  writes nothing and also works while writes are stalled (#1584).
+
 ### Changed
 
 - Buffered local commits continue while a batched WAL sync runs (#1554). Until

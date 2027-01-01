@@ -111,7 +111,7 @@ deadline; an explicit runtime timeout must be greater than
 `storage_io_timeout`.
 
 APIs that already accept a timeout, including `shutdown`, `verify_storage`,
-`wait_for_write_stall_clear`, `wait_cloud_durable`, and
+`wait_for_write_stall_clear`, `settle_commits`, `wait_cloud_durable`, and
 `get_runtime_metrics_with_timeout`, honor the caller's operation-specific
 budget. Fire-and-forget messages do not wait for a
 response. Engine drop hands teardown to a reaper which may continue waiting for

@@ -14,17 +14,29 @@ enum Payload {
     Spilled,
 }
 
-/// Holds one commit in its check, lets its caller give up, and checks that
-/// settle reports it open until it is released.
-fn settle_a_held_commit(payload: Payload) -> MidgeResult<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Caller {
+    /// Still waits when the check is released, so the commit applies.
+    Waits,
+    /// Gave up while the commit was held, which also expires its check.
+    GivesUp,
+}
+
+/// Holds one commit in its check and checks that settle reports it open until
+/// it is released.
+fn settle_a_held_commit(payload: Payload, caller: Caller) -> MidgeResult<()> {
     // Arrange: a published SST makes the assertion check leave the event loop.
     let scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;
+    let response_timeout = match caller {
+        Caller::Waits => HANG_LIMIT,
+        Caller::GivesUp => Duration::from_secs(1),
+    };
     let options = OpenOptions::local(directory.path())
         .transaction_memory_pool_size(8 * 1024)
         .background_compaction(false)
         .storage_io_timeout(Duration::from_millis(900))
-        .runtime_response_timeout(Duration::from_secs(1))
+        .runtime_response_timeout(response_timeout)
         .build()?;
     let mut engine = Engine::open(options)?;
     let family = default_cf(&engine);
@@ -44,7 +56,7 @@ fn settle_a_held_commit(payload: Payload) -> MidgeResult<()> {
     })
     .unwrap();
 
-    // Act: the caller of the held commit stops waiting for it.
+    // Act
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.assert_value(b"seed".to_vec(), Some(b"value".to_vec()))?;
     tx.put(b"late".to_vec(), b"value".to_vec(), None)?;
@@ -52,38 +64,55 @@ fn settle_a_held_commit(payload: Payload) -> MidgeResult<()> {
         fill_transaction(&mut tx, "payload", 4, 8 * 1024);
         assert!(!spill_files(directory.path()).is_empty());
     }
-    let committed = std::thread::scope(|scope| {
+    let (committed, open, still_open, settled) = std::thread::scope(|scope| {
         let commit = scope.spawn(|| tx.commit(WriteOptions::sync()));
         held.recv_timeout(HANG_LIMIT).expect("commit held");
-        commit.join().unwrap()
+        let mut commit = Some(commit);
+        let gave_up = (caller == Caller::GivesUp).then(|| commit.take().unwrap().join().unwrap());
+        let open = engine.settle_commits(family.id(), SHORT_WAIT);
+        let still_open = engine.settle_commits(family.id(), SHORT_WAIT);
+        release.send(()).unwrap();
+        let settled = engine.settle_commits(family.id(), HANG_LIMIT);
+        let committed = gave_up.unwrap_or_else(|| commit.take().unwrap().join().unwrap());
+        (committed, open, still_open, settled)
     });
-    let open = engine.settle_commits(family.id(), SHORT_WAIT)?;
-    let still_open = engine.settle_commits(family.id(), SHORT_WAIT)?;
-    release.send(()).unwrap();
-    let settled = engine.settle_commits(family.id(), HANG_LIMIT)?;
 
     // Assert
-    assert!(
-        matches!(committed, Err(MidgeError::OutcomeUnknown(_))),
-        "{committed:?}"
-    );
-    assert!(!open, "settle answered while a commit was held");
-    assert!(!still_open, "a timed out settle must be repeatable");
-    assert!(settled);
+    assert!(!open?, "settle answered while a commit was held");
+    assert!(!still_open?, "a timed out settle must be repeatable");
+    assert!(settled?);
     fail::remove(hook);
     drop(scenario);
+    let expected = match caller {
+        Caller::Waits => {
+            assert!(committed.is_ok(), "{committed:?}");
+            Some(b"value".as_slice())
+        }
+        Caller::GivesUp => {
+            assert!(
+                matches!(committed, Err(MidgeError::OutcomeUnknown(_))),
+                "{committed:?}"
+            );
+            None
+        }
+    };
     let read = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
-    assert_eq!(read.get(b"late")?.as_deref(), Some(b"value".as_slice()));
+    assert_eq!(read.get(b"late")?.as_deref(), expected);
     drop(read);
     engine.shutdown(Duration::from_secs(30))
 }
 
 #[test]
 fn should_show_every_earlier_commit_when_settle_returns() -> MidgeResult<()> {
-    settle_a_held_commit(Payload::Resident)
+    settle_a_held_commit(Payload::Resident, Caller::Waits)
 }
 
 #[test]
-fn should_report_open_commits_and_settle_later_when_the_timeout_expires() -> MidgeResult<()> {
-    settle_a_held_commit(Payload::Spilled)
+fn should_show_a_spilled_commit_when_settle_returns() -> MidgeResult<()> {
+    settle_a_held_commit(Payload::Spilled, Caller::Waits)
+}
+
+#[test]
+fn should_report_open_commits_until_they_settle_when_the_timeout_expires() -> MidgeResult<()> {
+    settle_a_held_commit(Payload::Resident, Caller::GivesUp)
 }

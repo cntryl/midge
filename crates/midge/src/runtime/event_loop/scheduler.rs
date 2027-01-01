@@ -124,6 +124,7 @@ impl EventLoop {
         // change. Keep pending admission and flush barrier waiters observing
         // terminal authority even when no worker completion can arrive.
         let authority_poll = (!self.pipeline.write_stall_waiters.is_empty()
+            || self.settle.has_waiters()
             || !self.publication.flush_barrier_waiters.is_empty()
             || !self.pipeline.durability.flush_waits().is_empty())
         .then_some(Duration::from_millis(100));

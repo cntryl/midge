@@ -2792,3 +2792,35 @@ fn should_keep_the_panic_result_when_a_shutdown_caller_is_waiting() {
         drop(runtime);
     }
 }
+
+#[test]
+fn should_wait_for_queue_room_when_a_settle_request_finds_the_queue_full() {
+    // Arrange: another request fills the only slot.
+    let (_runtime, mut handle) = Runtime::new();
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    handle.msg_tx = tx;
+    handle
+        .send(RuntimeMsg::CancelSettleCommits { wait_request_id: 0 })
+        .unwrap();
+    let settle = || RuntimeMsg::SettleCommits {
+        request_id: crate::runtime::next_request_id().unwrap(),
+        cf_id: 0,
+    };
+
+    // Act
+    let refused = handle.send_queued_and_wait(settle(), Duration::from_millis(30));
+    let answered = thread::scope(|scope| {
+        let waiting = scope.spawn(|| handle.send_queued_and_wait(settle(), Duration::from_mins(1)));
+        rx.recv().unwrap();
+        let request_id = rx.recv().unwrap().request_id().unwrap();
+        handle.router.complete(RuntimeResponse::Ok { request_id });
+        waiting.join().unwrap()
+    });
+
+    // Assert: a full queue is a timeout, never a write stall.
+    assert!(matches!(refused, Ok(None)), "{refused:?}");
+    assert!(
+        matches!(answered, Ok(Some(RuntimeResponse::Ok { .. }))),
+        "{answered:?}"
+    );
+}

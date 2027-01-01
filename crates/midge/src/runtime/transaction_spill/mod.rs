@@ -774,6 +774,7 @@ impl TransactionWriteSet {
             resident: std::mem::take(&mut self.resident),
             _resident_charge: self.resident_charge.take().map(Box::new),
             assertion_charge: None,
+            family: UNKNOWN_FAMILY,
             op_count: usize::try_from(self.next_ordinal).unwrap_or(usize::MAX),
             insert_only: std::mem::take(&mut self.insert_only),
         };
@@ -806,6 +807,9 @@ impl Drop for TransactionWriteSet {
     }
 }
 
+/// A family ID that no column family gets.
+const UNKNOWN_FAMILY: u32 = u32::MAX;
+
 /// Reopenable source transferred to the event-loop thread for commit.
 #[derive(Debug)]
 pub(crate) struct TransactionOpSource {
@@ -814,11 +818,22 @@ pub(crate) struct TransactionOpSource {
     _resident_charge: Option<Box<ResourceReservation>>,
     /// The pool charge for the assertions submitted with this source.
     assertion_charge: Option<Box<ResourceReservation>>,
+    /// The one column family of the transaction, or [`UNKNOWN_FAMILY`] when
+    /// its owner did not say. A plain `u32` keeps `RuntimeMsg` small.
+    family: u32,
     op_count: usize,
     insert_only: bool,
 }
 
 impl TransactionOpSource {
+    pub(crate) fn set_family(&mut self, cf_id: u32) {
+        self.family = cf_id;
+    }
+
+    pub(crate) fn family(&self) -> Option<u32> {
+        (self.family != UNKNOWN_FAMILY).then_some(self.family)
+    }
+
     /// Keep the charge for the commit's assertions as long as the source, so
     /// a caller that times out does not release it under a pending check.
     pub(crate) fn own_assertion_charge(&mut self, charge: Option<ResourceReservation>) {

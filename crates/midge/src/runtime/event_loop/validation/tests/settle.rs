@@ -265,7 +265,9 @@ fn should_fail_a_settle_waiter_when_its_family_is_dropped() -> MidgeResult<()> {
     };
     apply_and_flush_family(&mut event_loop, family_request(200, cf_id, false), cf_id);
     let held = HeldCallback::first("midge::validation::before_snapshot_reads");
-    let commit = start_family_validation(&mut event_loop, 1, cf_id);
+    let mut checked = family_request(1, cf_id, true);
+    checked.start_sequence = Some(event_loop.state.applied_sequence);
+    let commit = submit(&mut event_loop, self::commit(checked));
     held.reached.recv_timeout(HANG_LIMIT).expect("commit held");
     let waiting = settle(&mut event_loop, 2, cf_id);
     assert!(waiting.try_recv().is_err());

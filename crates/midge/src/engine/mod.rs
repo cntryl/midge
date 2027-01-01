@@ -585,29 +585,35 @@ impl Engine {
     }
 
     /// Wait until every commit of `cf_id` that the engine accepted before this
-    /// call was applied or rejected.
+    /// call was applied or refused.
     ///
-    /// Returns `Ok(true)` when they settled, `Ok(false)` on timeout.
+    /// Use it after a commit returned an error that does not say whether it
+    /// will still apply. Once this returns `Ok(true)`, a new transaction sees
+    /// every earlier commit that applied, and none of the others will apply
+    /// later. Commits accepted after this call do not delay it. It writes
+    /// nothing, and it also works while writes are stalled.
+    ///
+    /// Returns `Ok(false)` on timeout; the call can be repeated.
     ///
     /// # Errors
     ///
-    /// Returns an error when the request cannot be sent or the runtime reports a failure.
+    /// Returns an error when the column family does not exist or is dropped
+    /// while waiting, when the writer is fenced, or when the engine shuts down.
     pub fn settle_commits(&self, cf_id: ColumnFamilyId, timeout: Duration) -> MidgeResult<bool> {
         let request_id = next_request_id()?;
 
         let msg = RuntimeMsg::SettleCommits { request_id, cf_id };
-        match self.runtime_handle.send_and_wait_timeout(msg, timeout)? {
+        match self.runtime_handle.send_queued_and_wait(msg, timeout)? {
             Some(RuntimeResponse::Ok { .. }) => Ok(true),
             Some(RuntimeResponse::Error { error, .. }) => Err(error),
             Some(other) => Err(MidgeError::Internal(format!(
                 "Unexpected response to SettleCommits: {other:?}"
             ))),
             None => {
-                let _ = self
-                    .runtime_handle
-                    .send(RuntimeMsg::CancelSettleCommits {
-                        wait_request_id: request_id,
-                    });
+                // Best effort: the next settle also drops abandoned waiters.
+                let _ = self.runtime_handle.send(RuntimeMsg::CancelSettleCommits {
+                    wait_request_id: request_id,
+                });
                 Ok(false)
             }
         }
