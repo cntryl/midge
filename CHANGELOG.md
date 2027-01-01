@@ -27,6 +27,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- The latest commit span of each column family, and its ancestors, are exported
+  when they end instead of after that family's next flush (#1586). The flush
+  still links to it, but no longer through a subscriber without OpenTelemetry
+  context.
 - Local databases delete the SSTs, WAL and metadata of earlier writers once
   they are replaced. Before, every restart left files behind for good. On the
   next open they also delete SSTs that earlier versions left, if the catalog

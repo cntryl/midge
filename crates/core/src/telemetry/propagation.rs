@@ -23,7 +23,7 @@ pub struct CallerSpan {
     context: Option<Box<SpanContext>>,
 }
 
-/// A live caller holds its span; an upload origin holds only the subscriber.
+/// A live caller holds its span; a retained origin holds only the subscriber.
 #[cfg(feature = "otel")]
 #[derive(Debug, Clone, Default)]
 enum Held {
@@ -110,9 +110,10 @@ impl CallerSpan {
         }
     }
 
-    /// What a WAL upload keeps of this caller: its subscriber and span
-    /// context. It holds no span, so the caller's span closes and reaches the
-    /// host's exporter without waiting for the upload.
+    /// What a WAL upload or a later flush keeps of this caller: its
+    /// subscriber and span context. It holds no span, so the caller's span
+    /// closes and reaches the host's exporter without waiting for either. The
+    /// family is not kept.
     #[must_use]
     pub fn upload_origin(&self) -> Self {
         #[cfg(feature = "otel")]
@@ -139,18 +140,24 @@ impl CallerSpan {
     }
 
     /// Create a background span on the caller's subscriber and link it to
-    /// the captured span. Scoped subscribers can export spans from workers
-    /// that do not have a thread-local subscriber of their own.
+    /// the captured span, or to its context when only that was kept. Scoped
+    /// subscribers can export spans from workers that do not have a
+    /// thread-local subscriber of their own.
     ///
     /// The caller's span is not entered, because entering it again would
     /// move its exported end time.
     pub fn linked_span(&self, create_span: impl FnOnce() -> tracing::Span) -> tracing::Span {
         #[cfg(feature = "otel")]
-        if let Some(caller) = self.span() {
+        if self.is_captured() {
             let subscriber = self.subscriber();
             return on_subscriber(subscriber.as_ref(), || {
                 let span = create_span();
-                span.follows_from(caller);
+                match self.span() {
+                    Some(caller) => {
+                        span.follows_from(caller);
+                    }
+                    None => add_links(&span, self.context.as_deref()),
+                }
                 span
             });
         }
@@ -168,12 +175,13 @@ impl CallerSpan {
         work()
     }
 
-    /// Whether a caller span was captured.
+    /// Whether a caller span was captured, and is still held or was kept as a
+    /// retained origin.
     #[must_use]
     pub fn is_captured(&self) -> bool {
         #[cfg(feature = "otel")]
         {
-            self.span().is_some()
+            !matches!(self.held, Held::Nothing)
         }
         #[cfg(not(feature = "otel"))]
         {
@@ -202,6 +210,22 @@ fn on_subscriber<T>(subscriber: Option<&tracing::Dispatch>, work: impl FnOnce() 
         Some(dispatch) => tracing::dispatcher::with_default(dispatch, work),
         None => work(),
     }
+}
+
+/// Link `span` to each of `contexts`, through the context a subscriber's
+/// bridge attaches on entry. Without that context there are no links.
+#[cfg(feature = "otel")]
+fn add_links<'a>(span: &tracing::Span, contexts: impl IntoIterator<Item = &'a SpanContext>) {
+    if span.is_disabled() {
+        return;
+    }
+    span.in_scope(|| {
+        opentelemetry::Context::map_current(|current| {
+            for context in contexts {
+                current.span().add_link(context.clone(), Vec::new());
+            }
+        });
+    });
 }
 
 /// Most commits one WAL segment links its upload to. It matches the default
@@ -296,15 +320,7 @@ impl CommitLinks {
             let create_linked = || {
                 let span = create_span();
                 span.record("midge.cloud.commits", super::spans::number(self.commits));
-                if !span.is_disabled() {
-                    span.in_scope(|| {
-                        opentelemetry::Context::map_current(|current| {
-                            for context in &self.contexts {
-                                current.span().add_link(context.clone(), Vec::new());
-                            }
-                        });
-                    });
-                }
+                add_links(&span, &self.contexts);
                 span
             };
             let span = on_subscriber(self.subscriber.as_ref(), create_linked);
