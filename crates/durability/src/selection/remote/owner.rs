@@ -437,12 +437,11 @@ impl Writer {
     /// # Errors
     /// Refuses a missing worker, an expired claim or failure to start the owner.
     pub fn into_cache_owner(
-        mut self,
+        self,
         memory: ResourceBudget,
         timeout: Duration,
     ) -> MidgeResult<CacheOwner> {
         self.cache_worker(&OperationDeadline::from_budget(timeout))?;
-        self.reads_edits = true;
         let epoch = self.current.epoch;
         let authority = Arc::downgrade(
             self.cache
@@ -670,7 +669,11 @@ impl Coordinator {
                 }
             }
         };
-        // A deliberate release or handoff returned above. A disconnected
+        self.report_loss(&ended);
+    }
+
+    fn report_loss(&mut self, ended: &MidgeError) {
+        // A deliberate release or handoff never gets here. A disconnected
         // owner with a healthy lease needs no notification. Fence all cache
         // users before invoking the single notification for a lost grant.
         if self.writer.check().is_err() {

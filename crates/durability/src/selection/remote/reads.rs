@@ -5,7 +5,10 @@ use super::{
 };
 use crate::selection::table::{PinnedTable, TableId};
 use cntryl_midge_core::io::traits::ReadObserver;
-use cntryl_midge_core::{common::resource_budget::ResourceReservation, io::Fs};
+use cntryl_midge_core::{
+    common::resource_budget::{ResourceBudget, ResourceReservation},
+    io::Fs,
+};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_table::sst::read_memory::ReadMemory;
 
@@ -51,78 +54,44 @@ impl Writer {
         self.capture_selection(true)
     }
 
-    /// The selection that the last catalog edit of this writer published.
-    /// Its memory was reserved before the edit, so it cannot be refused now.
-    pub(super) fn read_edit(&mut self) -> MidgeResult<Arc<CloudSelection>> {
-        self.check()?;
-        match self.edit_receipt.take() {
-            Some(receipt) if receipt.publication == self.selected.publication => {
-                self.view(receipt.charge, receipt.cut)
-            }
-            _ => self.read_selection(),
-        }
-    }
-
-    pub(super) fn reserve_receipt(
-        &self,
-        root: &Root,
-        catalog: &Catalog,
-    ) -> MidgeResult<EditReceipt> {
-        Ok(EditReceipt {
-            publication: root.publication,
-            charge: self.reserve_view(root, catalog)?,
-            cut: self.retirement.pin(root.generation, false)?,
-        })
+    /// The selection that a catalog edit of this writer just published.
+    /// A shortage of memory must not leave the edit unresolved.
+    pub(super) fn read_edit(&self) -> MidgeResult<Arc<CloudSelection>> {
+        self.capture(false, &self.store.edit_memory.committed())
     }
 
     fn capture_selection(&self, history: bool) -> MidgeResult<Arc<CloudSelection>> {
-        self.check()?;
-        let charge = self.reserve_view(&self.selected, &self.catalog)?;
-        let cut = self.retirement.pin(self.selected.generation, history)?;
-        self.view(charge, cut)
+        self.capture(history, &self.store.edit_memory)
     }
 
-    fn reserve_view(&self, root: &Root, catalog: &Catalog) -> MidgeResult<ResourceReservation> {
+    fn capture(&self, history: bool, memory: &ResourceBudget) -> MidgeResult<Arc<CloudSelection>> {
+        self.check()?;
+        let root = &self.selected;
         let payload = usize::try_from(root.manifest.length.saturating_add(root.intents.length))
             .map_err(|_| super::invalid("cloud catalog extent"))?;
-        let retained = catalog
+        let retained = self
+            .catalog
             .edit_slots()
             .saturating_add(payload)
             .saturating_add(size_of::<CloudSelection>() + MAX_ROOT_BYTES);
-        self.store
-            .edit_memory
-            .reserve(retained, "selected cloud catalog")
-    }
-
-    fn view(
-        &self,
-        charge: ResourceReservation,
-        cut: Arc<super::retirement::Cut>,
-    ) -> MidgeResult<Arc<CloudSelection>> {
+        let charge = memory.reserve(retained, "selected cloud catalog")?;
         let selected = Arc::new(CloudSelection {
             stores: self.store.stores.clone(),
             namespace: self.current.namespace,
-            root: self.selected.clone(),
+            root: root.clone(),
             catalog: Catalog::clone(&self.catalog),
             writer_epoch: self.current.epoch,
             read_cache: self.read_cache.clone(),
             read_observer: self.read_observer.clone(),
-            _cut: cut,
+            _cut: self.retirement.pin_in(memory, root.generation, history)?,
             wal_through: self
                 .wal_tip()
-                .map_or(self.selected.anchor_sequence, |tip| tip.last_sequence),
+                .map_or(root.anchor_sequence, |tip| tip.last_sequence),
             _charge: charge,
         });
         self.check()?;
         Ok(selected)
     }
-}
-
-/// What the view of an edit needs, held from before its publication.
-pub(super) struct EditReceipt {
-    publication: Identity,
-    charge: ResourceReservation,
-    cut: Arc<super::retirement::Cut>,
 }
 
 impl CloudSelection {

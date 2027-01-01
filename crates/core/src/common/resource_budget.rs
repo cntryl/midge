@@ -59,6 +59,7 @@ impl std::io::Write for ByteCounter {
 pub struct ResourceBudget {
     inner: Arc<ResourceBudgetInner>,
     report_contention: bool,
+    committed: bool,
     read_ahead_scope: speculative::Scope,
     owner: Option<u8>,
 }
@@ -78,6 +79,7 @@ impl ResourceBudget {
                 read_ahead: OnceLock::new(),
             }),
             report_contention: false,
+            committed: false,
             read_ahead_scope: speculative::Scope::Own,
             owner: None,
         }
@@ -108,12 +110,16 @@ impl ResourceBudget {
                 limit,
                 current: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
-                parent: Some(self.clone()),
+                parent: Some(Self {
+                    committed: false,
+                    ..self.clone()
+                }),
                 parent_headroom: headroom,
                 owners: self.inner.owners.clone(),
                 read_ahead: OnceLock::new(),
             }),
             report_contention: false,
+            committed: false,
             read_ahead_scope: speculative::Scope::Own,
             owner: self.owner,
         }
@@ -138,6 +144,24 @@ impl ResourceBudget {
     pub fn with_contention_errors(mut self) -> Self {
         self.report_contention = true;
         self
+    }
+
+    /// A handle that counts every charge but refuses none, for the few
+    /// kilobytes that describe work which is already durable. Refusing those
+    /// could not undo the work: it would only leave the engine unable to
+    /// show it. Never use it for data whose size a caller chooses.
+    #[must_use]
+    pub fn committed(&self) -> Self {
+        Self {
+            committed: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether this is a [`Self::committed`] handle.
+    #[must_use]
+    pub fn is_committed(&self) -> bool {
+        self.committed
     }
 
     pub fn reserve(
@@ -220,6 +244,10 @@ impl ResourceBudget {
         if bytes == 0 {
             return Ok(());
         }
+        if self.committed {
+            self.charge_committed(bytes);
+            return Ok(());
+        }
         let limit = self.inner.limit.saturating_sub(headroom);
         let mut current = self.inner.current.load(Ordering::Acquire);
         loop {
@@ -281,6 +309,16 @@ impl ResourceBudget {
                 }
                 Err(observed) => current = observed,
             }
+        }
+    }
+
+    fn charge_committed(&self, bytes: usize) {
+        let before = self.inner.current.fetch_add(bytes, Ordering::AcqRel);
+        self.inner
+            .peak
+            .fetch_max(before.saturating_add(bytes), Ordering::AcqRel);
+        if let Some(parent) = &self.inner.parent {
+            parent.charge_committed(bytes);
         }
     }
 
@@ -972,6 +1010,30 @@ mod shared_credit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_count_a_committed_charge_when_every_pool_is_full() {
+        // Arrange
+        let root = ResourceBudget::new(10);
+        let child = root.child(10);
+        let held = child.reserve(10, "everything").unwrap();
+
+        // Act
+        let mut charge = child.committed().reserve(3, "committed view").unwrap();
+        charge.resize(5, "committed view").unwrap();
+        let counted = (child.used(), root.used(), root.peak());
+        let ordinary = child.reserve(1, "ordinary work");
+        let nested = child.committed().child(10).reserve(1, "ordinary work");
+        drop(charge);
+
+        // Assert
+        assert_eq!(counted, (15, 15, 15));
+        assert!(matches!(ordinary, Err(MidgeError::ResourceLimit(_))));
+        assert!(matches!(nested, Err(MidgeError::ResourceLimit(_))));
+        assert_eq!((child.used(), root.used()), (10, 10));
+        drop(held);
+        assert_eq!((child.used(), root.used()), (0, 0));
+    }
 
     #[test]
     fn should_keep_contention_when_sibling_reservation_succeeds_after_failure() {

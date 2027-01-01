@@ -116,7 +116,16 @@ impl Retirement {
     }
 
     pub(super) fn pin(&self, generation: u64, history: bool) -> MidgeResult<Arc<Cut>> {
-        let charge = self.memory.reserve(
+        self.pin_in(&self.memory, generation, history)
+    }
+
+    pub(super) fn pin_in(
+        &self,
+        memory: &ResourceBudget,
+        generation: u64,
+        history: bool,
+    ) -> MidgeResult<Arc<Cut>> {
+        let charge = memory.reserve(
             size_of::<Cut>() + 4 * size_of::<usize>(),
             "cloud catalog pin",
         )?;

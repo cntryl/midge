@@ -1,11 +1,11 @@
 //! A WAL upload shares its memory with transactions and memtables. A passing
 //! shortage must delay writes, not stop the WAL until a reopen (#1601).
 use cntryl_midge::__internal::simulation::{
-    Operation, Schedule, SimulatedClock, SimulatedObjectStore,
+    Failure, Fate, Operation, Schedule, SimulatedClock, SimulatedObjectStore,
 };
 use cntryl_midge::{
     CloudProviderConfig, CloudStorageLocation, Engine, MemoryBudget, MidgeError, MidgeResult,
-    OpenOptions, TransactionMode, WriteOptions,
+    OpenOptions, TransactionMode, WriteOptions, WriteStallReason,
 };
 use std::path::Path;
 use std::sync::{
@@ -226,6 +226,105 @@ fn should_keep_every_row_when_the_process_crashes_with_waiting_segments() -> Mid
     Ok(())
 }
 
+/// One transaction can be larger than the memory that is kept free for
+/// uploads. New rows must not take what its own upload still needs.
+#[test]
+fn should_pause_writes_when_a_transaction_outgrows_the_memory_kept_for_uploads() -> MidgeResult<()>
+{
+    const VALUE: usize = 256 * 1024;
+    // Arrange: 31 MiB are kept for an upload, and a transaction can have 32.
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let mut engine = Engine::open(
+        OpenOptions::cloud_simulated(cache.path(), "bucket", "large-transaction")
+            .memory_budget(MemoryBudget::Bytes(512 * 1024 * 1024))
+            .lease_ttl(Duration::from_secs(17))
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").unwrap().id();
+    let (upload, release) = hold_first_upload();
+    commit_row(&engine, family, 0)?;
+    upload.recv_timeout(WAIT).expect("the first upload starts");
+    let values = u32::try_from((31 * 1024 * 1024 + VALUE) / VALUE).unwrap();
+    let mut large = engine.begin_tx(family, TransactionMode::ReadWrite)?;
+    for value in 0..values {
+        let key = [b"large".as_slice(), &value.to_be_bytes()].concat();
+        large.put(key, vec![7; VALUE], None)?;
+    }
+    large.commit(WriteOptions::cloud_async())?;
+
+    // Act
+    let give_up = Instant::now() + WAIT;
+    let refused = loop {
+        match commit_row(&engine, family, 1) {
+            Ok(()) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(5)),
+            result => break result,
+        }
+    };
+    release.send(()).unwrap();
+    commit_when_room(&engine, family, 2)?;
+
+    // Assert
+    assert!(
+        matches!(&refused, Err(MidgeError::WriteStall(stall))
+            if stall.reason() == WriteStallReason::CloudWal),
+        "{refused:?}"
+    );
+    let read = engine.begin_tx(family, TransactionMode::ReadOnly)?;
+    for value in 0..values {
+        let key = [b"large".as_slice(), &value.to_be_bytes()].concat();
+        assert_eq!(read.get(&key)?.map(|found| found.len()), Some(VALUE));
+    }
+    drop(read);
+    fail::remove(UPLOAD);
+    engine.shutdown(WAIT)
+}
+
+/// A flush gives memory back, so it must not need any that open
+/// transactions and unflushed rows can take.
+#[test]
+fn should_flush_and_accept_writes_when_open_transactions_hold_the_remaining_memory(
+) -> MidgeResult<()> {
+    // Arrange: nothing can flush before the first upload ends.
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let mut engine = open(cache.path())?;
+    let family = engine.get_column_family("default").unwrap().id();
+    let (upload, release) = hold_first_upload();
+    commit_row(&engine, family, 0)?;
+    upload.recv_timeout(WAIT).expect("the first upload starts");
+    let mut rows = 1;
+    while commit_row(&engine, family, rows).is_ok() {
+        rows += 1;
+    }
+    let mut holder = engine.begin_tx(family, TransactionMode::ReadWrite)?;
+    let mut staged = 0_u32;
+    while holder
+        .put(
+            [b"held".as_slice(), &staged.to_be_bytes()].concat(),
+            vec![7; 16 * 1024],
+            None,
+        )
+        .is_ok()
+    {
+        staged += 1;
+    }
+
+    // Act
+    release.send(()).unwrap();
+    for _ in 0..4 {
+        commit_when_room(&engine, family, rows)?;
+        rows += 1;
+    }
+
+    // Assert
+    assert!(staged > 0);
+    drop(holder);
+    assert_rows(&engine, family, rows)?;
+    fail::remove(UPLOAD);
+    engine.shutdown(WAIT)
+}
+
 /// Every segment must fit the memory that is kept free for uploads,
 /// also when many callers commit large transactions at once.
 #[test]
@@ -241,6 +340,13 @@ fn should_keep_segments_uploadable_when_many_callers_commit_behind_a_slow_upload
     let cloud = Cloud::new();
     let mut engine = cloud.open(cache.path(), &cloud.store)?;
     let family = engine.get_column_family("default").unwrap().id();
+    // Keep every uploaded segment for the assertion.
+    cloud.store.set_schedule(Schedule::Seeded {
+        seed: 7,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec!["upload/wal/".into()],
+        operations: vec![Operation::Delete],
+    });
     let (upload, release) = hold_first_upload();
     commit_row(&engine, family, 0)?;
     upload.recv_timeout(WAIT).expect("the first upload starts");

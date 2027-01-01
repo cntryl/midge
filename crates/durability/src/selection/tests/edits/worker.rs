@@ -307,6 +307,41 @@ fn should_require_the_exact_durable_cut_when_publishing_family_edits() {
 }
 
 #[test]
+fn should_confirm_a_published_edit_when_memory_is_full() {
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(1024 * 1024);
+    let (_writer, handle) = journal(&device)
+        .into_writer_with_catalog(memory.clone())
+        .unwrap();
+    let old = handle.selected(TIMEOUT).unwrap();
+    let created = handle
+        .publish(
+            old.root(),
+            [10; 16],
+            CatalogEdit::CreateFamily("events".into()),
+            TIMEOUT,
+        )
+        .unwrap();
+    let pressure = memory
+        .reserve(memory.limit() - memory.used(), "test")
+        .unwrap();
+
+    // Act
+    let ordinary = handle.selected(TIMEOUT);
+    let published = handle.published(TIMEOUT).unwrap();
+
+    // Assert
+    assert_eq!(created, CatalogOutcome::Created(1));
+    assert!(matches!(ordinary, Err(MidgeError::ResourceLimit(_))));
+    assert_eq!(published.catalog().family_id("events"), Some(1));
+    assert!(memory.used() > memory.limit());
+    drop(published);
+    assert_eq!(memory.used(), memory.limit());
+    drop((pressure, old));
+}
+
+#[test]
 fn should_preserve_the_selection_when_admission_fails() {
     // Arrange
     let device = CrashDevice::new();

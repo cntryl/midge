@@ -94,13 +94,13 @@ fn reflect(
             "failpoint: DDL local visibility failed".into()
         ))
     );
-    let selection = Arc::new(state.wal.local_catalog()?.selected(deadline.remaining())?);
+    let selection = Arc::new(state.wal.local_catalog()?.published(deadline.remaining())?);
     if selection.root().manifest.id != publication || selection.root().intents.id != publication {
         return Err(MidgeError::Fenced(
             "local DDL receipt no longer selected".into(),
         ));
     }
-    let memory = state.local_view_budget()?;
+    let memory = state.published_view_budget()?;
     state.install_local_change(selection, &memory, Some(edit))?;
     apply_family_visibility(state, edit);
     Ok(())
