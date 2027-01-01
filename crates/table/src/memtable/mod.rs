@@ -4,6 +4,7 @@
 //! bounds.
 
 pub(crate) mod range_tombstone_index;
+mod rebuild;
 #[doc(hidden)]
 pub mod size_bound;
 pub(crate) mod skiplist;
@@ -38,6 +39,8 @@ pub mod bench {
         ))
     }
 }
+
+pub use rebuild::RebuildPlan;
 
 use crate::memtable::range_tombstone_index::FragmentedRangeTombstones;
 use crate::memtable::skiplist::{OpType, SkipList};
@@ -85,6 +88,8 @@ pub struct SkipListMemtable {
     /// Outlives publication when a snapshot still owns the retired table.
     retired_charge: OnceLock<ResourceReservation>,
     memory_charge: Mutex<Option<ResourceReservation>>,
+    /// Only the engine's single writer asks whether a rebuild pays.
+    last_walk: Mutex<Option<rebuild::LastWalk>>,
 }
 
 /// The fragmented index for a tombstone count; `index` is `None` when the
@@ -194,6 +199,7 @@ impl SkipListMemtable {
             tombstones_examined: std::sync::atomic::AtomicUsize::new(0),
             retired_charge: OnceLock::new(),
             memory_charge: Mutex::new(None),
+            last_walk: Mutex::new(None),
         }
     }
 
