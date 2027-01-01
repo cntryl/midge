@@ -751,6 +751,75 @@ fn should_recover_a_spilled_transaction_through_the_journal_worker() -> MidgeRes
 }
 
 #[test]
+fn should_keep_the_wal_open_when_a_later_spilled_row_finds_no_memory() -> MidgeResult<()> {
+    use cntryl_midge_core::common::resource_budget::ResourceBudget;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let device = CrashDevice::new();
+    let database = [1; 16];
+    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
+    state.fs = Arc::new(device.fs());
+    let (journal, epoch) = selected_journal(state.fs.clone(), database, 32)?;
+    let budget = ResourceBudget::new(512 * 1024);
+    state.wal = (journal, budget.clone()).try_into()?;
+    state.begin_wal_epoch(epoch)?;
+    let mut actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Strict,
+        BatchConfig::default(),
+        epoch,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    let pool = Arc::new(crate::runtime::transaction_spill::TransactionMemoryPool::new(16));
+    let mut writes = crate::runtime::transaction_spill::TransactionWriteSet::new(
+        pool,
+        &cntryl_midge_core::io::real::test_root(temp.path()),
+        false,
+        1,
+    );
+    // The WAL's memory holds the first row but not the second one.
+    for (key, bytes) in [
+        (b"first".as_slice(), 16),
+        (b"second".as_slice(), 200 * 1024),
+    ] {
+        writes.push(crate::runtime::TransactionOp::Put {
+            cf_id: 0,
+            key: Bytes::copy_from_slice(key),
+            value: Bytes::from(vec![7; bytes]),
+            ttl_seconds: None,
+            insert_only: false,
+        })?;
+    }
+    let source = writes.take_source();
+
+    let append = |actor: &mut WalActor, state: &mut RuntimeState| {
+        actor.append_spilled_transaction(
+            state,
+            &source,
+            &SpilledTransactionAppendParams {
+                request_id: 1,
+                assertions: vec![],
+                durability_policy: Some(DurabilityPolicy::Batched),
+                start_sequence: 0,
+                conflict_policy: crate::runtime::ConflictPolicy::LastWriteWins,
+            },
+        )
+    };
+
+    // Act
+    let appended = append(&mut actor, &mut state);
+
+    // Assert
+    let (_, count, deferred) = appended?;
+    assert_eq!((count, deferred), (2, true));
+    assert!(!actor.is_fenced());
+    append(&mut actor, &mut state)?;
+    Ok(())
+}
+
+#[test]
 fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResult<()> {
     use cntryl_midge_core::common::resource_budget::ResourceBudget;
     use cntryl_midge_core::simulation::crash_fs::CrashDevice;

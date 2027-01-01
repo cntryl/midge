@@ -5,7 +5,7 @@ use super::{TxnSequencePlan, WalActor};
 use crate::runtime::state::RuntimeState;
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use bytes::Bytes;
-use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::wal::DurabilityPolicy;
 use cntryl_midge_durability::wal::{WalOpKind, WalRecord};
@@ -16,7 +16,7 @@ struct SpilledTransactionContext<'a> {
     sequence_plan: &'a TxnSequencePlan,
     effective_durability: DurabilityPolicy,
     commit_time_millis: u64,
-    memory: Option<&'a cntryl_midge_core::common::resource_budget::ResourceBudget>,
+    memory: Option<&'a ResourceBudget>,
 }
 
 impl WalActor {
@@ -24,7 +24,7 @@ impl WalActor {
         state: &mut RuntimeState,
         source: &crate::runtime::transaction_spill::TransactionOpSource,
         family: u32,
-        memory: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        memory: Option<&ResourceBudget>,
     ) -> MidgeResult<Option<crate::runtime::memory::MemtableGrowth>> {
         if state.memory.is_none() {
             return Ok(None);
@@ -41,7 +41,7 @@ impl WalActor {
     /// same accounting streaming replay uses.
     pub(super) fn spilled_replay_bytes(
         source: &crate::runtime::transaction_spill::TransactionOpSource,
-        memory: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        memory: Option<&ResourceBudget>,
     ) -> MidgeResult<usize> {
         let mut replay_bytes =
             cntryl_midge_durability::wal::recovery::streaming::pending_txn_overhead_bytes();
@@ -93,6 +93,8 @@ impl WalActor {
         if effective_durability != DurabilityPolicy::BestEffort {
             self.validate_writer_admission(state)?;
         }
+        let (append_reservation, append_memory) =
+            Self::reserve_spilled_append(state, source, effective_durability)?;
         let sequence_plan = self.allocate_transaction_sequences(state, source.len(), cf_id)?;
         let commit_time_millis = state.observed_time_millis();
         let op_bytes = Self::preflight_spilled_ops(
@@ -102,7 +104,7 @@ impl WalActor {
                 sequence_plan: &sequence_plan,
                 effective_durability,
                 commit_time_millis,
-                memory: None,
+                memory: append_memory.as_ref(),
             },
         )?;
         cntryl_midge_core::failpoints::fail_point!("midge::wal::after_spilled_preparation");
@@ -120,11 +122,11 @@ impl WalActor {
                 sequence_plan: &sequence_plan,
                 effective_durability,
                 commit_time_millis,
-                memory: None,
+                memory: append_memory.as_ref(),
             },
             &mut wal_may_have_changed,
             None,
-            None,
+            append_reservation,
         );
         // An ambiguous writer failure may still land bytes after it returns.
         // Keep the full reservation until restart reconciles the poisoned WAL;
@@ -173,6 +175,25 @@ impl WalActor {
         Ok((sequence_plan.commit_seq, source.len(), deferred))
     }
 
+    /// A refusal after the first record would leave a torn append and fence
+    /// the WAL, so take the memory for every record first.
+    fn reserve_spilled_append(
+        state: &RuntimeState,
+        source: &crate::runtime::transaction_spill::TransactionOpSource,
+        policy: DurabilityPolicy,
+    ) -> MidgeResult<(Option<ResourceReservation>, Option<ResourceBudget>)> {
+        if policy == DurabilityPolicy::BestEffort {
+            return Ok((None, None));
+        }
+        let bound = source.streaming_memory_bound()?;
+        let wal = state.memory.as_ref().map_or_else(
+            || ResourceBudget::new(bound),
+            |memory| memory.wal.child(bound),
+        );
+        let (reservation, memory) = source.reserve_append_workspace(&wal)?;
+        Ok((Some(reservation), Some(memory)))
+    }
+
     /// Append a Strict spill without waiting for its physical sync or applying
     /// it. The caller retains the source and returned metadata until the
     /// ticketed sync receipt commits.
@@ -183,7 +204,7 @@ impl WalActor {
         params: &super::SpilledTransactionAppendParams,
         proof: Option<&super::SpilledValidationProof>,
         group: Option<&cntryl_midge_durability::lease::WriterEffectGroup>,
-        memory: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+        memory: &ResourceBudget,
     ) -> MidgeResult<super::PreparedSpilledAppend> {
         self.ensure_lease_validity()?;
         let Some(cf_id) =
@@ -282,7 +303,7 @@ impl WalActor {
         state: &mut RuntimeState,
         source: &crate::runtime::transaction_spill::TransactionOpSource,
         prepared: super::PreparedSpilledAppend,
-        memory: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+        memory: &ResourceBudget,
     ) -> MidgeResult<(u64, usize, Vec<cntryl_midge_core::types::ColumnFamilyId>)> {
         let mut applied_ops = 0_usize;
         let context = SpilledTransactionContext {
@@ -323,7 +344,7 @@ impl WalActor {
         source: &crate::runtime::transaction_spill::TransactionOpSource,
         params: &super::SpilledTransactionAppendParams,
         proof: Option<&super::SpilledValidationProof>,
-        memory: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        memory: Option<&ResourceBudget>,
     ) -> MidgeResult<Option<u32>> {
         if let Some(proof) = proof {
             let cf_id = proof.validate(state)?;
@@ -414,7 +435,7 @@ impl WalActor {
         assertions: &[crate::runtime::KeyAssertion],
         start_sequence: u64,
         conflict_policy: crate::runtime::ConflictPolicy,
-        memory: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
+        memory: Option<&ResourceBudget>,
     ) -> MidgeResult<cntryl_midge_core::types::ColumnFamilyId> {
         // A transaction writes one family; check before anything is read.
         let mut families = Vec::new();
