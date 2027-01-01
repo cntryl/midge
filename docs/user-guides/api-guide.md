@@ -362,6 +362,44 @@ registration installed a guard. See the
 [transaction durability contract](transaction-durability-contract.md)
 for the exact isolation and durability boundaries.
 
+### Calling from async code
+
+Every Midge call is synchronous. These can block the calling thread, and an
+async runtime then cannot run other tasks on it:
+
+- `get`, `batch_get`, `scan` and its iterator, `count_scan` and `try_fold_scan`
+  read from disk, and on cloud storage wait for the provider on a cache miss.
+- `commit` waits until the write is as safe as its `WriteOptions` ask, and
+  `wait_cloud_durable` for an upload.
+- `put` and `delete` can write a large transaction to disk.
+- `Engine::open`, `shutdown`, `flush_cf` and `compact_all` can take long.
+
+Run a whole read transaction, including its scan, on a blocking thread, and hand
+the rows back through a bounded channel. A slow receiver then slows the scan:
+
+```rust
+let (rows, mut receiver) = tokio::sync::mpsc::channel(16);
+let scan = tokio::task::spawn_blocking(move || {
+    let read = engine.begin_tx(family, TransactionMode::ReadOnly)?;
+    read.try_fold_scan(&query, 0_u64, |sent, key, value| -> MidgeResult<_> {
+        let row = (Bytes::copy_from_slice(key), Bytes::copy_from_slice(value));
+        Ok(match rows.blocking_send(row) {
+            Ok(()) => ControlFlow::Continue(sent + 1),
+            Err(_) => ControlFlow::Break(sent),
+        })
+    })
+});
+```
+
+Dropping or aborting the async task does not stop a blocking scan. Here the scan
+ends with `ControlFlow::Break` at the next row once the receiver is gone. Check
+the scan's own result too: an error also closes the channel, and the rows before
+it are not the whole answer.
+
+A commit needs no thread while it waits: `submit` it, and let `on_answer` wake
+the task. The complete program is
+[`async_callers.rs`](../../crates/midge/examples/async_callers.rs).
+
 ## Durability and cloud
 
 Every commit chooses when its write becomes safe, with the same three options
