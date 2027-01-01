@@ -14,7 +14,7 @@ pub(super) const HANG_LIMIT: Duration = Duration::from_mins(2);
 pub(super) struct ConcurrentFixture {
     pub(super) event_loop: EventLoop,
     pub(super) workers: crossbeam::channel::Receiver<RuntimeMsg>,
-    requests: crossbeam::channel::Receiver<RuntimeMsg>,
+    pub(super) requests: crossbeam::channel::Receiver<RuntimeMsg>,
     pub(super) directory: tempfile::TempDir,
 }
 
@@ -154,6 +154,8 @@ impl ConcurrentFixture {
             .run_turn_for_test(&self.workers, &self.requests);
     }
 
+    /// Run turns until nothing is left, including a message that waited behind
+    /// a publication. The last turn restores it and the next one handles it.
     pub(super) fn drain(&mut self) {
         let deadline = Instant::now() + HANG_LIMIT;
         while self.event_loop.actors.compaction_actor.active_count() > 0
@@ -162,6 +164,7 @@ impl ConcurrentFixture {
                 .publication
                 .compaction_publication
                 .is_active()
+            || self.event_loop.routing.pending_msg.is_some()
         {
             assert!(
                 Instant::now() < deadline,
