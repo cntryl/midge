@@ -98,7 +98,7 @@ fn should_keep_the_writer_open_when_a_commit_times_out_before_the_wal_queue() {
             .unwrap();
 
         // Act
-        let result = transaction.commit(WriteOptions::sync());
+        let result = transaction.commit(WriteOptions::strict());
         fail::remove(point);
         let mut retried = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -106,7 +106,7 @@ fn should_keep_the_writer_open_when_a_commit_times_out_before_the_wal_queue() {
         retried
             .put(b"after-timeout".to_vec(), vec![8; 4096], None)
             .unwrap();
-        retried.commit(WriteOptions::sync()).unwrap();
+        retried.commit(WriteOptions::strict()).unwrap();
 
         // Assert: the loop itself proved that nothing was queued, so this is a
         // refusal and not an expired caller wait. Restart must find no record
@@ -159,7 +159,7 @@ fn should_classify_commit_timeout_as_outcome_unknown_given_admitted_write_when_r
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
     let error = tx
-        .commit(WriteOptions::sync())
+        .commit(WriteOptions::strict())
         .expect_err("the response must arrive after the caller's budget");
 
     // Assert: the caller is told the outcome is unknown, never to retry, and
@@ -219,7 +219,7 @@ fn should_report_outcome_unknown_when_event_loop_panics_after_transaction_wal_sy
         .unwrap();
 
     // Act
-    let result = tx.commit(WriteOptions::sync());
+    let result = tx.commit(WriteOptions::strict());
     fail::remove(point);
     let _ = engine.shutdown(Duration::from_secs(5));
     drop(engine);
@@ -276,7 +276,7 @@ fn should_not_report_a_definite_refusal_when_a_stall_refuses_the_seal_of_an_appl
 
     // Act
     let error = tx
-        .commit(WriteOptions::cloud_strict())
+        .commit(WriteOptions::strict())
         .expect_err("the refused seal cannot confirm the commit");
     let visible = engine
         .begin_tx(family, TransactionMode::ReadOnly)

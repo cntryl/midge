@@ -228,7 +228,7 @@ fn exercise_accepted_writes(engine: &Engine, campaign: &Campaign) {
         None,
     )
     .expect("put");
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
         .expect("accepted cloud write");
     engine.flush_cf(&cf).expect("flush accepted write");
     // Maintenance must also operate with inventory larger than the working disk.

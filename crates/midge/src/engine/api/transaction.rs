@@ -8,7 +8,6 @@
 
 use super::iterator::ScanLatencyObserver;
 use super::{Query, ScanIterator};
-use crate::engine::api::write_options::effective_wal_durability_policy;
 use crate::engine::api::{CommitRelease, CommitSpan, ExpectedCommit};
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
@@ -198,14 +197,10 @@ fn durability_kind(
     opts: crate::engine::api::WriteOptions,
 ) -> cntryl_midge_core::telemetry::metrics::CommitDurabilityKind {
     use cntryl_midge_core::telemetry::metrics::CommitDurabilityKind;
-    if opts.is_cloud_strict() {
-        CommitDurabilityKind::CloudStrict
-    } else if opts.is_cloud_async() {
-        CommitDurabilityKind::CloudAsync
+    if opts.is_strict() {
+        CommitDurabilityKind::Strict
     } else if opts.is_best_effort() {
         CommitDurabilityKind::BestEffort
-    } else if opts.is_sync() {
-        CommitDurabilityKind::Sync
     } else {
         CommitDurabilityKind::Buffered
     }
@@ -742,7 +737,7 @@ impl Transaction {
             name = "commit",
             level = "debug",
             skip_all,
-            fields(sync = opts.is_sync(), cloud_strict = opts.is_cloud_strict())
+            fields(strict = opts.is_strict())
         )
     )]
     pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
@@ -788,7 +783,7 @@ impl Transaction {
     fn reports_sync(&self, opts: crate::engine::api::WriteOptions) -> bool {
         #[cfg(feature = "otel")]
         {
-            !self.memory_mode && self.has_writes() && (opts.is_sync() || opts.is_cloud_strict())
+            !self.memory_mode && self.has_writes() && opts.is_strict()
         }
         #[cfg(not(feature = "otel"))]
         {
@@ -888,23 +883,18 @@ impl Transaction {
         // answers.
         self.read_snapshot = None;
         let action = self.commit_action(request.opts);
-        let latency = (!self.is_read_only()
-            && (action.is_ok() || (!self.has_writes() && self.assertions.is_empty())))
-        .then(|| (durability_kind(request.opts), request.started));
+        let latency =
+            (!self.is_read_only()).then(|| (durability_kind(request.opts), request.started));
         let sent = match action {
-            Ok(CommitAction::ReleaseSnapshot) => {
+            CommitAction::ReleaseSnapshot => {
                 let result = Ok(self.start_sequence);
                 return Ok(Started::Done(self.finish_here(result, latency, timing)));
             }
-            Ok(CommitAction::SyncEmpty) => self.send_empty_sync(request, latency),
-            Ok(CommitAction::Submit {
+            CommitAction::SyncEmpty => self.send_empty_sync(request, latency),
+            CommitAction::Submit {
                 policy,
                 confirmation,
-            }) => self.send_intents(request, latency, policy, confirmation),
-            Err(error) => {
-                let result = Err(error);
-                return Ok(Started::Done(self.finish_here(result, latency, timing)));
-            }
+            } => self.send_intents(request, latency, policy, confirmation),
         };
         sent.map(|(sent, expected)| Started::Sent(sent, expected))
             .map_err(|error| name_family(error, family))
@@ -982,30 +972,28 @@ impl Transaction {
         Ok((sent, expected))
     }
 
-    fn commit_action(&self, opts: crate::WriteOptions) -> MidgeResult<CommitAction> {
-        let policy = effective_wal_durability_policy(self.cloud_mode, opts)?;
+    fn commit_action(&self, opts: crate::WriteOptions) -> CommitAction {
+        let policy = opts.wal_policy(self.cloud_mode);
         if self.is_read_only() {
-            return Ok(CommitAction::ReleaseSnapshot);
+            return CommitAction::ReleaseSnapshot;
         }
         if !self.has_writes() && self.assertions.is_empty() {
-            return Ok(if opts.is_sync() {
+            return if opts.is_strict() && !self.cloud_mode {
                 CommitAction::SyncEmpty
             } else {
                 CommitAction::ReleaseSnapshot
-            });
+            };
         }
-        let confirmation = match (self.has_writes(), opts.policy()) {
-            (true, crate::DurabilityPolicy::CloudStrict) => Confirmation::CoverWrite,
-            (false, crate::DurabilityPolicy::CloudStrict) => {
-                Confirmation::CoverAssertions(self.cf_id)
-            }
-            (false, crate::DurabilityPolicy::Sync) => Confirmation::SyncAssertions,
+        let confirmation = match (opts.is_strict(), self.cloud_mode, self.has_writes()) {
+            (true, true, true) => Confirmation::CoverWrite,
+            (true, true, false) => Confirmation::CoverAssertions(self.cf_id),
+            (true, false, false) => Confirmation::SyncAssertions,
             _ => Confirmation::AtApplication,
         };
-        Ok(CommitAction::Submit {
+        CommitAction::Submit {
             policy,
             confirmation,
-        })
+        }
     }
 
     fn send_intents(

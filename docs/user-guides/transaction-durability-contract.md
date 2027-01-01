@@ -306,7 +306,7 @@ diagnostic counters. Their deltas include unrelated requests and both successful
 and failed late responses, so they cannot establish whether one specific timed-out
 commit applied.
 
-`WriteOptions::sync()` and `WriteOptions::buffered()` are valid for memory and local storage. `WriteOptions::cloud_buffered()`, `WriteOptions::cloud_async()`, and `WriteOptions::cloud_strict()` are valid for cloud-backed storage. All modes accept `best_effort()`.
+`WriteOptions::strict()` and `WriteOptions::buffered()` are valid for memory and local storage. `WriteOptions::buffered()`, `WriteOptions::buffered()`, and `WriteOptions::strict()` are valid for cloud-backed storage. All modes accept `best_effort()`.
 
 The table describes transactions with writes. An empty read-write commit with
 `sync()` still establishes a local fsync barrier. See [read-only transactions](#read-only-transactions)
@@ -314,12 +314,12 @@ for the snapshot release contract.
 
 | Write option | `commit()` returns after | Local durability at return | Crash outcome | Recovery source on restart |
 |---|---|---|---|---|
-| `WriteOptions::sync()` | local WAL append and local fsync complete | Yes in local mode | local-disk write survives restart assuming local storage survives | WAL replay or later SST state |
+| `WriteOptions::strict()` | local WAL append and local fsync complete | Yes in local mode | local-disk write survives restart assuming local storage survives | WAL replay or later SST state |
 | `WriteOptions::buffered()` | local WAL append barrier and memtable apply complete | Not yet guaranteed in local mode | local-disk write may be lost if the process crashes before the later fsync | WAL replay only if the later fsync completed |
 | `WriteOptions::best_effort()` | memtable apply complete; WAL skipped | No | write is lost unless a later `flush_cf()` publishes it | SST state only if flush completed successfully |
-| `WriteOptions::cloud_buffered()` | local cloud WAL append and memtable apply complete | Pending a later sync | recovery can lose the unconfirmed tail | synced local WAL, published remote WAL or later SST state |
-| `WriteOptions::cloud_async()` | local WAL fsync, durable boundary and memtable apply complete | Yes in the same cache | survives power loss with a surviving cache and the same writer history | synced local WAL, published remote WAL or later SST state |
-| `WriteOptions::cloud_strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
+| `WriteOptions::buffered()` | local cloud WAL append and memtable apply complete | Pending a later sync | recovery can lose the unconfirmed tail | synced local WAL, published remote WAL or later SST state |
+| `WriteOptions::buffered()` | local WAL fsync, durable boundary and memtable apply complete | Yes in the same cache | survives power loss with a surviving cache and the same writer history | synced local WAL, published remote WAL or later SST state |
+| `WriteOptions::strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
 
 `Transaction::submit` gives the same guarantees as `commit` once its handle
 reports success. An unanswered or dropped handle says nothing about the
@@ -339,7 +339,7 @@ range deletes and expiration. Retain each receipt for the whole retry window.
 3. If present, reject a different request fingerprint. For a match, stage
    only `tx.assert_value(receipt_key, Some(receipt_bytes))?`. Return the stored
    result once this transaction's durability barrier succeeds.
-4. Commit with `WriteOptions::sync()` locally or `WriteOptions::cloud_strict()`
+4. Commit with `WriteOptions::strict()` locally or `WriteOptions::strict()`
    in cloud mode. After an unknown outcome or a competing insert, start again
    at step 1. A strict assertion can report `Busy` when the same family has
    unflushed unlogged writes. Flush that family before retrying. Propagate
@@ -351,7 +351,7 @@ is why confirmation uses a strict assertion. This covers a single-family
 database mutation. External effects such as sending a payment need their own
 idempotency protocol.
 
-### `WriteOptions::sync()`
+### `WriteOptions::strict()`
 
 `sync()` is valid only for local or in-memory storage. Cloud-backed storage rejects it with `MidgeError::InvalidArgument`.
 
@@ -390,7 +390,7 @@ At return:
 
 Use `buffered()` when lower latency is more important than eliminating the bounded crash window.
 
-### `WriteOptions::cloud_buffered()`
+### `WriteOptions::buffered()`
 
 This cloud-only option returns after the local WAL append and memtable apply.
 The normal background seal syncs and uploads the WAL segment. An acknowledged
@@ -410,7 +410,7 @@ protect separately published state. Code that selects a wait with
 Latency summaries and the `midge.durability=buffered` label group local and
 cloud append-acknowledged commits under the same policy category.
 
-### `WriteOptions::cloud_async()`
+### `WriteOptions::buffered()`
 
 `cloud_async()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
 
@@ -451,7 +451,7 @@ On cloud-backed storage, `Engine::wait_cloud_durable` tells when a
 published. `Engine::cloud_durable_sequence` does not tell, because it counts WAL
 records only.
 
-### `WriteOptions::cloud_strict()`
+### `WriteOptions::strict()`
 
 `cloud_strict()` is valid only for cloud-backed storage. Non-cloud storage rejects it with `MidgeError::InvalidArgument`.
 

@@ -58,7 +58,7 @@ fn should_abort_at_local_replay_boundary_in_child() {
         for row in 0..ROWS {
             let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
             tx.put(vec![row], vec![row; MIB / 4], None).unwrap();
-            tx.commit(WriteOptions::sync()).unwrap();
+            tx.commit(WriteOptions::strict()).unwrap();
         }
         crash::abort_at_trigger("seed", AFTER_ACKNOWLEDGEMENT);
     }

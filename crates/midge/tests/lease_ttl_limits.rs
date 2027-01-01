@@ -15,7 +15,7 @@ fn should_keep_accepting_writes_when_build_accepted_the_local_lease_ttl() {
         std::thread::sleep(Duration::from_secs(1));
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
     };
 
     // Act

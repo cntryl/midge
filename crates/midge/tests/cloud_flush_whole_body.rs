@@ -40,7 +40,7 @@ fn should_publish_bounded_ssts_when_default_cloud_memtables_outgrow_whole_body_u
         for index in first..(first + BATCH).min(rows) {
             tx.put(index.to_be_bytes().to_vec(), value(index, ROW), None)?;
         }
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
     }
     engine.flush_cf(&family)?;
 
@@ -91,7 +91,7 @@ fn should_keep_every_row_for_an_open_reader_when_a_cloud_flush_writes_several_ta
         for index in first..(first + 16).min(rows) {
             tx.put(index.to_be_bytes().to_vec(), value(index, ROW), None)?;
         }
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
     }
     let before = selected_sst_names(&engine).len();
     let reader = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;

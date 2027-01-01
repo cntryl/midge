@@ -134,7 +134,7 @@ fn should_merge_transaction_intents_when_scanning_after_spill() {
         .expect("begin seed transaction");
     seed.put(b"scan:base".to_vec(), b"snapshot".to_vec(), None)
         .expect("seed snapshot value");
-    seed.commit(WriteOptions::sync()).expect("commit seed");
+    seed.commit(WriteOptions::strict()).expect("commit seed");
 
     let mut tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -250,7 +250,7 @@ fn should_preserve_transaction_atomicity_given_spill_run_read_failure_when_commi
     fs::remove_file(&data_run).expect("remove spill data run");
 
     // Act
-    let result = tx.commit(WriteOptions::sync());
+    let result = tx.commit(WriteOptions::strict());
     let read = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("begin read after failed commit");
@@ -300,7 +300,8 @@ fn should_preserve_put_delete_insert_ordinals_across_spill_runs() {
     let had_spills = !spill_files(temp.path()).is_empty();
 
     // Act
-    tx.commit(WriteOptions::sync()).expect("commit transaction");
+    tx.commit(WriteOptions::strict())
+        .expect("commit transaction");
     let read = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("begin read transaction");
@@ -333,7 +334,7 @@ fn should_reject_duplicate_insert_when_duplicate_is_in_older_spill_run() {
     let had_spills = !spill_files(temp.path()).is_empty();
 
     // Act
-    let result = tx.commit(WriteOptions::sync());
+    let result = tx.commit(WriteOptions::strict());
     engine
         .shutdown(spill_shutdown_timeout())
         .expect("shutdown engine");
@@ -483,7 +484,7 @@ fn should_frame_large_transaction_with_one_commit_marker() {
     let logical_value_bytes = 12 * 8 * 1024;
 
     // Act
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
         .expect("commit large transaction");
     engine
         .shutdown(spill_shutdown_timeout())

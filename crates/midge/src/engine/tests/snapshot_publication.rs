@@ -124,7 +124,7 @@ fn should_preserve_the_recovered_floor_when_a_live_family_misses_the_cache() -> 
     let cf_id = writer.create_column_family("recovered")?.id();
     let mut tx = writer.begin_tx(cf_id, TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"recovered".to_vec(), None)?;
-    let sequence = tx.commit_with_sequence(WriteOptions::sync())?;
+    let sequence = tx.commit_with_sequence(WriteOptions::strict())?;
     writer.shutdown(Duration::from_secs(10))?;
     let engine = Engine::open(options)?;
     let handle = &engine.runtime_handle;

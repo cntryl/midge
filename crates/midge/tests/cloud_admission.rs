@@ -195,9 +195,7 @@ mod cloud_eventual_flush {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"pending".to_vec(), b"value".to_vec(), None)
             .unwrap();
-        let sequence = tx
-            .commit_with_sequence(WriteOptions::cloud_async())
-            .unwrap();
+        let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
         entered_rx.recv_timeout(timeout).expect("WAL upload held");
         let pending = metrics.get_runtime_metrics().unwrap();
         let published_pending = metrics.get_pending_cloud_uploads();
@@ -234,7 +232,7 @@ mod cloud_eventual_flush {
                 &cf,
                 key.as_bytes(),
                 b"strict-gap-value",
-                WriteOptions::cloud_strict(),
+                WriteOptions::strict(),
             );
         }
 
@@ -296,7 +294,7 @@ mod cloud_eventual_flush {
                 &cf,
                 key.as_bytes(),
                 b"buffered-gap-value",
-                WriteOptions::cloud_async(),
+                WriteOptions::buffered(),
             );
         }
 
@@ -321,7 +319,7 @@ mod cloud_eventual_flush {
                 &cf,
                 key.as_bytes(),
                 b"buffered-gap-value",
-                WriteOptions::cloud_async(),
+                WriteOptions::buffered(),
             );
         }
 
@@ -361,7 +359,7 @@ mod cloud_eventual_flush {
                 &light_cf,
                 key.as_bytes(),
                 b"light-gap-value",
-                WriteOptions::cloud_async(),
+                WriteOptions::buffered(),
             );
         }
 
@@ -372,7 +370,7 @@ mod cloud_eventual_flush {
                 &busy_cf,
                 key.as_bytes(),
                 b"busy-gap-value",
-                WriteOptions::cloud_async(),
+                WriteOptions::buffered(),
             );
         }
 
@@ -439,7 +437,7 @@ mod cloud_eventual_flush {
                     &cf,
                     key.as_bytes(),
                     b"reopen-gap-value",
-                    WriteOptions::cloud_async(),
+                    WriteOptions::buffered(),
                 );
                 // Each write must cross a seal before the next one can join it.
                 wait_for_metrics(&engine, Duration::from_secs(5), |metrics| {
@@ -534,8 +532,7 @@ mod cloud_local_disk_admission {
                     .expect("transaction");
                 tx.put(index.to_be_bytes().to_vec(), value.clone(), None)
                     .expect("put");
-                tx.commit(WriteOptions::cloud_strict())
-                    .expect("cloud commit");
+                tx.commit(WriteOptions::strict()).expect("cloud commit");
             }
             let flush = engine.flush_cf(&cf);
             let shutdown = engine.shutdown(Duration::from_secs(10));
@@ -603,7 +600,7 @@ mod cloud_local_disk_admission {
             let before_wal = private_wal_files(directory.path());
 
             // Act
-            let result = tx.commit(WriteOptions::cloud_strict());
+            let result = tx.commit(WriteOptions::strict());
             let after_wal = private_wal_files(directory.path());
             let reader = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -650,7 +647,7 @@ mod cloud_local_disk_admission {
             let before = private_wal_files(directory.path());
 
             // Act
-            let result = tx.commit(WriteOptions::cloud_strict());
+            let result = tx.commit(WriteOptions::strict());
             let after = private_wal_files(directory.path());
             engine.shutdown(Duration::from_secs(10)).expect("shutdown");
 
@@ -770,7 +767,7 @@ mod cloud_many_families {
                 .begin_tx(family.id(), TransactionMode::ReadWrite)
                 .expect("transaction");
             tx.put(b"key".to_vec(), value.to_vec(), None).expect("put");
-            let error = match tx.commit(WriteOptions::cloud_strict()) {
+            let error = match tx.commit(WriteOptions::strict()) {
                 Ok(()) => return,
                 Err(error @ (MidgeError::NoSpace(_) | MidgeError::WriteStall(_))) => error,
                 Err(error) => panic!("cloud commit: {error}"),
@@ -812,7 +809,7 @@ mod cloud_many_families {
             .put(b"too-large".to_vec(), vec![1; 64 * 1024], None)
             .expect("buffer put");
         assert!(matches!(
-            oversized.commit(WriteOptions::cloud_strict()),
+            oversized.commit(WriteOptions::strict()),
             Err(MidgeError::NoSpace(_))
         ));
         assert_eq!(
@@ -891,7 +888,7 @@ mod cloud_many_families {
                 .unwrap();
             tx.put(candidate_key.to_vec(), candidate.clone(), None)
                 .unwrap();
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
         };
         let wal_before = private_wal_files(path);
         let metrics = engine.metrics();
@@ -1176,7 +1173,7 @@ mod cloud_many_families {
         for byte in 0..=u8::MAX {
             let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
             transaction.put(vec![byte], vec![byte; 512], None).unwrap();
-            transaction.commit(WriteOptions::cloud_strict()).unwrap();
+            transaction.commit(WriteOptions::strict()).unwrap();
         }
         let observed = engine.metrics().get_runtime_metrics().unwrap();
         let files = private_wal_files(directory.path());
@@ -1315,7 +1312,7 @@ mod cloud_small_memory {
             .put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
         transaction
-            .commit(WriteOptions::cloud_strict())
+            .commit(WriteOptions::strict())
             .expect("cloud acknowledgement");
         engine.flush_cf(&cf).expect("publish SST");
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
@@ -1381,7 +1378,7 @@ mod commit_and_flush_order {
                         .expect("begin write");
                     let result = write
                         .put(round.to_be_bytes().to_vec(), value(round), None)
-                        .and_then(|()| write.commit(WriteOptions::cloud_async()));
+                        .and_then(|()| write.commit(WriteOptions::buffered()));
                     match result {
                         Ok(()) => break,
                         Err(MidgeError::WriteStall(_) | MidgeError::NoSpace(_))

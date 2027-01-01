@@ -34,7 +34,7 @@ pub fn run(ctx: &mut StressContext, profile: &str, builder: OpenOptionsBuilder, 
 
 fn seed(engine: &Engine, page_bytes: usize, persistent: bool, cloud: bool) {
     let commit = if cloud {
-        WriteOptions::cloud_strict()
+        WriteOptions::strict()
     } else {
         WriteOptions::buffered()
     };

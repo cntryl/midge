@@ -108,17 +108,6 @@ impl Process {
         self.epoch.0.load(Ordering::SeqCst)
     }
 }
-
-impl Mode {
-    /// A write that survives a process crash.
-    fn durable(self) -> WriteOptions {
-        match self {
-            Self::Local => WriteOptions::sync(),
-            Self::SimulatedCloud | Self::ProviderCloud => WriteOptions::cloud_strict(),
-        }
-    }
-}
-
 fn put(engine: &Engine, key: &[u8], options: WriteOptions) -> Result<(), MidgeError> {
     let cf = engine.get_column_family("default").expect("default");
     let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
@@ -148,7 +137,7 @@ fn restart_after_crash(mode: Mode, advance: Duration) -> Takeover {
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let first = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
     let engine = Engine::open(first.options(mode, named.path())).expect("first open");
-    put(&engine, b"k", mode.durable()).expect("put");
+    put(&engine, b"k", WriteOptions::strict()).expect("put");
     first.crash();
     drop(engine);
     let restarted = Process::new(first.device.clone(), &store, first.clock.clone());
@@ -251,7 +240,7 @@ fn should_not_signal_lease_loss_when_a_cloud_writer_releases_cleanly() {
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let holder = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
     let mut engine = Engine::open(holder.options(Mode::ProviderCloud, named.path())).unwrap();
-    put(&engine, b"before", WriteOptions::cloud_strict()).unwrap();
+    put(&engine, b"before", WriteOptions::strict()).unwrap();
 
     // Act
     engine.shutdown(Duration::from_secs(10)).unwrap();
@@ -274,7 +263,7 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
     let old = Process::new(CrashDevice::new(), &store, SimulatedClock::new());
     let engine =
         Engine::open(old.options(Mode::ProviderCloud, named.path())).expect("old holder opens");
-    put(&engine, b"before", WriteOptions::cloud_async()).expect("old holder writes");
+    put(&engine, b"before", WriteOptions::buffered()).expect("old holder writes");
     let competitor = Process::new(CrashDevice::new(), &store, old.clock.fork());
     competitor.clock.advance(PAST_EXPIRY);
 
@@ -285,7 +274,7 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
     while !old.lost_lease.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let after_loss = put(&engine, b"after", WriteOptions::cloud_async());
+    let after_loss = put(&engine, b"after", WriteOptions::buffered());
 
     // Assert
     assert_eq!(competitor.epoch(), old.epoch() + 1);
@@ -297,8 +286,7 @@ fn should_fence_running_holder_when_a_process_with_a_later_clock_takes_over() {
         matches!(after_loss, Err(MidgeError::Fenced(_))),
         "a fenced holder must report its stale authority: {after_loss:?}"
     );
-    put(&successor, b"successor", WriteOptions::cloud_strict())
-        .expect("successor remains writable");
+    put(&successor, b"successor", WriteOptions::strict()).expect("successor remains writable");
     assert_eq!(
         get(&successor, b"after"),
         None,
@@ -343,7 +331,7 @@ fn should_report_retired_when_writer_loses_its_lease_outside_a_handoff() {
     // Assert
     assert!(!engine.is_primary_lease_healthy());
     assert!(matches!(
-        put(&engine, b"fenced", WriteOptions::cloud_async()),
+        put(&engine, b"fenced", WriteOptions::buffered()),
         Err(MidgeError::Fenced(_))
     ));
     assert_eq!(engine.writer_state(), cntryl_midge::WriterState::Retired);
@@ -368,7 +356,7 @@ fn handoff_options(
 fn incumbent_and_stale_cache(named: &Path, store: &SimulatedObjectStore) -> (Engine, Process) {
     let first = Process::new(CrashDevice::new(), store, SimulatedClock::new());
     let original = Engine::open(handoff_options(&first, named, 1).build().unwrap()).unwrap();
-    put(&original, b"old tail", WriteOptions::cloud_async()).unwrap();
+    put(&original, b"old tail", WriteOptions::buffered()).unwrap();
     first.crash();
     drop(original);
     let live = Process::new(CrashDevice::new(), store, first.clock.fork());
@@ -432,7 +420,7 @@ fn should_keep_the_incumbents_absent_key_absent_when_retrying_a_rejected_precras
         );
     };
     verify(&next);
-    put(&next, b"successor", WriteOptions::cloud_strict()).unwrap();
+    put(&next, b"successor", WriteOptions::strict()).unwrap();
     next.shutdown(Duration::from_secs(10)).unwrap();
     let fresh = Process::new(CrashDevice::new(), &store, back.clock.fork());
     let reopened = Engine::open(handoff_options(&fresh, named.path(), 3).build().unwrap()).unwrap();
@@ -495,7 +483,7 @@ fn should_exclude_stale_wal_when_assigned_replacement_crashes_before_recovery() 
         Some(b"present".as_slice())
     );
     drop(read);
-    put(&recovered, b"post-recovery", WriteOptions::cloud_async()).unwrap();
+    put(&recovered, b"post-recovery", WriteOptions::buffered()).unwrap();
     restart.crash();
     drop(recovered);
     let again = Process::new(restart.device.clone(), &store, restart.clock.fork());
@@ -535,7 +523,7 @@ fn should_open_when_local_verification_outlasts_the_lease_ttl() {
     let directory = tempfile::tempdir().expect("database directory");
     let mut seeded = Engine::open(OpenOptions::local(directory.path()).build().unwrap())
         .expect("seed the database");
-    put(&seeded, b"k", WriteOptions::sync()).expect("put");
+    put(&seeded, b"k", WriteOptions::strict()).expect("put");
     seeded.shutdown(Duration::from_secs(5)).expect("shutdown");
     let slow = std::sync::Arc::new(SlowActivation {
         path: directory.path().to_path_buf(),
@@ -552,7 +540,7 @@ fn should_open_when_local_verification_outlasts_the_lease_ttl() {
 
     // Assert
     let mut engine = opened.expect("the lease must be renewed during startup");
-    put(&engine, b"later", WriteOptions::sync()).expect("the writer still owns its lease");
+    put(&engine, b"later", WriteOptions::strict()).expect("the writer still owns its lease");
     let contender = slow.contender.lock().unwrap().take();
     assert!(
         matches!(contender, Some(MidgeError::LeaseHeld(_))),

@@ -728,7 +728,7 @@ fn tier4_compaction_write_backpressure_cloud_simulated(ctx: &mut StressContext) 
         ctx,
         "tier4_compaction_write_backpressure_cloud_simulated",
         "cloud",
-        WriteOptions::cloud_async,
+        WriteOptions::buffered,
     );
 }
 

@@ -548,7 +548,7 @@ impl Harness {
         }
         let clock = self.now_millis();
         let options = if sync {
-            WriteOptions::sync()
+            WriteOptions::strict()
         } else {
             WriteOptions::buffered()
         };

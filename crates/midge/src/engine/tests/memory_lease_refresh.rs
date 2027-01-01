@@ -43,7 +43,7 @@ fn checked_record(holder: &str, epoch: u64, timestamp: &str) -> String {
 fn commit(engine: &Engine) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(b"row".to_vec(), b"committed".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
 }
 
 #[test]

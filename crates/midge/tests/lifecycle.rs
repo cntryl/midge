@@ -75,7 +75,7 @@ mod engine_gc {
                 // key makes these generations overlap, requiring a rewrite.
                 tx.put(b"key_0_0000".to_vec(), b"v1".to_vec(), None)
                     .expect("overlap physical rewrite inputs");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush L0 generation");
             }
             let db_path = get_storage_path_if_local(&opts).expect("local storage path");
@@ -144,7 +144,7 @@ mod engine_gc {
                 tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                     .expect("stage referenced value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush");
 
             // Act: Don't trigger compaction; SST remains active
@@ -270,7 +270,7 @@ mod engine_gc {
                     tx.put(key.as_bytes().to_vec(), b"v1".to_vec(), None)
                         .expect("stage first generation");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 // Write batch 2
@@ -284,7 +284,7 @@ mod engine_gc {
                 }
                 tx.put(b"persist_key_0000".to_vec(), b"v1".to_vec(), None)
                     .expect("overlap physical GC generations");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 // Trigger manual compaction (marks orphans for deletion)
@@ -361,7 +361,7 @@ mod engine_gc {
                 tx.put(key.as_bytes().to_vec(), b"snapshot_value".to_vec(), None)
                     .expect("stage snapshot value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush");
 
             // Act: Create snapshot (read lock on SSTs)
@@ -383,7 +383,7 @@ mod engine_gc {
                         )
                         .unwrap();
                 }
-                write.commit(buffered_write_options(mode)).unwrap();
+                write.commit(WriteOptions::buffered()).unwrap();
                 engine.flush_cf(&cf).unwrap();
             }
 
@@ -450,7 +450,7 @@ mod engine_gc {
                 tx.put(key.as_bytes().to_vec(), b"wal_value".to_vec(), None)
                     .expect("stage WAL value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Act: Flush to SST (WAL segment becomes obsolete)
             engine.flush_cf(&cf).expect("flush");
@@ -505,7 +505,7 @@ mod engine_gc {
                     tx.put(key.as_bytes().to_vec(), b"recovery_value".to_vec(), None)
                         .expect("stage recovery value");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(Duration::from_secs(5))
                     .expect("shutdown before restart");
@@ -1016,7 +1016,7 @@ mod memory_management {
     //! Memory-related tests (formerly Phase 1 fixes)
 
     use crate::common::*;
-    use cntryl_midge::{EngineHealth, MidgeError, TransactionMode};
+    use cntryl_midge::{EngineHealth, MidgeError, TransactionMode, WriteOptions};
     use std::time::Duration;
 
     #[test]
@@ -1041,7 +1041,7 @@ mod memory_management {
                     .unwrap();
                 tx.put(key.into_bytes(), value, None).unwrap();
 
-                match tx.commit(buffered_write_options(mode)) {
+                match tx.commit(WriteOptions::buffered()) {
                     Ok(()) => {
                         write_count += 1;
                     }
@@ -1111,7 +1111,7 @@ mod memory_management {
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act: shut down explicitly (this drops the WAL writer as part of an
             // orderly shutdown) and assert it actually reports success within a
@@ -1394,7 +1394,7 @@ mod memory_spill_audit {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
 
     #[test]
     fn should_commit_large_transaction_given_memory_budget_exceeded_when_committed() {
@@ -1413,7 +1413,7 @@ mod memory_spill_audit {
             }
 
             // Act
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .expect("commit large transaction");
 
             // Assert
@@ -1453,7 +1453,7 @@ mod memory_spill_audit {
                 tx1.put(key.as_bytes().to_vec(), vec![65u8; 1024], None)
                     .expect("put batch1 value");
             }
-            tx1.commit(buffered_write_options(mode))
+            tx1.commit(WriteOptions::buffered())
                 .expect("commit first transaction");
             let mut tx2 = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -1465,7 +1465,7 @@ mod memory_spill_audit {
             }
 
             // Act
-            tx2.commit(buffered_write_options(mode))
+            tx2.commit(WriteOptions::buffered())
                 .expect("commit second transaction");
 
             // Assert
@@ -1508,7 +1508,7 @@ mod memory_spill_audit {
             }
 
             // Act
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .expect("commit low-budget transaction");
 
             // Assert
@@ -1610,7 +1610,7 @@ mod backpressure {
                     while !stop.load(Ordering::Acquire) {
                         round += 1;
                         let options = if writer % 3 == 0 || round.is_multiple_of(7) {
-                            WriteOptions::sync()
+                            WriteOptions::strict()
                         } else {
                             WriteOptions::buffered()
                         };
@@ -1839,7 +1839,7 @@ mod backpressure {
                 txn.put(key.as_bytes().to_vec(), value.clone(), None)
                     .expect("put");
 
-                match txn.commit(buffered_write_options(mode)) {
+                match txn.commit(WriteOptions::buffered()) {
                     Ok(()) => {}
                     Err(MidgeError::WriteStall(_msg)) => {
                         write_stall_observed = true;
@@ -1887,7 +1887,7 @@ mod backpressure {
             let cf_id = cf.id();
 
             let max_attempts = 64;
-            let write_options = buffered_write_options(mode);
+            let write_options = WriteOptions::buffered();
             let mut total_writes = 0;
             let mut total_stalls = 0;
 
@@ -1968,7 +1968,7 @@ mod backpressure {
             for thread_id in 0..4 {
                 let engine_clone = Arc::clone(&engine);
                 let cf_id = cf.id();
-                let write_opts = buffered_write_options(mode);
+                let write_opts = WriteOptions::buffered();
 
                 let handle = std::thread::spawn(move || {
                     let mut writes = 0u64;
@@ -2081,11 +2081,7 @@ mod column_family_reclamation_hardening {
         .expect("open engine")
     }
 
-    fn write_and_flush(
-        engine: &Engine,
-        cf: &cntryl_midge::ColumnFamilyHandle,
-        storage: TestStorage,
-    ) -> Vec<String> {
+    fn write_and_flush(engine: &Engine, cf: &cntryl_midge::ColumnFamilyHandle) -> Vec<String> {
         let mut transaction = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin write transaction");
@@ -2093,10 +2089,7 @@ mod column_family_reclamation_hardening {
             .put(b"retained-key".to_vec(), vec![b'x'; 32 * 1024], None)
             .expect("put retained value");
         transaction
-            .commit(match storage {
-                TestStorage::Local => WriteOptions::sync(),
-                TestStorage::SimulatedCloud => WriteOptions::cloud_strict(),
-            })
+            .commit(WriteOptions::strict())
             .expect("commit retained value");
         engine.flush_cf(cf).expect("flush column family");
 
@@ -2171,7 +2164,7 @@ mod column_family_reclamation_hardening {
             let cf = engine
                 .create_column_family("reclaim-unpinned")
                 .expect("create column family");
-            let files = write_and_flush(&engine, &cf, storage);
+            let files = write_and_flush(&engine, &cf);
 
             // Act
             engine
@@ -2192,7 +2185,7 @@ mod column_family_reclamation_hardening {
             let cf = engine
                 .create_column_family("snapshot-drop")
                 .expect("create column family");
-            let files = write_and_flush(&engine, &cf, storage);
+            let files = write_and_flush(&engine, &cf);
             let snapshot = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
                 .expect("begin pre-drop snapshot");
@@ -2227,7 +2220,7 @@ mod column_family_reclamation_hardening {
             let cf = engine
                 .create_column_family("reclaim-pinned")
                 .expect("create column family");
-            let files = write_and_flush(&engine, &cf, storage);
+            let files = write_and_flush(&engine, &cf);
             let snapshot = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
                 .expect("begin pinned snapshot");
@@ -2299,7 +2292,7 @@ mod local_wal_retention {
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin");
         tx.put(key.to_vec(), vec![b'v'; 1024], None).expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
     }
 
     fn delete(engine: &Engine, cf: &ColumnFamilyHandle, key: &[u8]) {
@@ -2307,7 +2300,7 @@ mod local_wal_retention {
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin");
         tx.delete(key.to_vec()).expect("delete");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
     }
 
     fn delete_range(engine: &Engine, cf: &ColumnFamilyHandle, start: &[u8], end: &[u8]) {
@@ -2316,7 +2309,7 @@ mod local_wal_retention {
             .expect("begin");
         tx.delete_range(start.to_vec(), end.to_vec())
             .expect("delete range");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
     }
 
     fn get(engine: &Engine, cf_name: &str, key: &[u8]) -> Option<Vec<u8>> {
@@ -2815,7 +2808,7 @@ mod sequence_reservation {
         let device = CrashDevice::new();
         let clock = SimulatedClock::new();
         let engine = Engine::open(options(named.path(), &device, &clock)).expect("open");
-        commit(&engine, b"synced", WriteOptions::sync());
+        commit(&engine, b"synced", WriteOptions::strict());
         let lost = commit(&engine, b"buffered", WriteOptions::buffered());
         device.process_crash();
         drop(engine);
@@ -2824,7 +2817,7 @@ mod sequence_reservation {
 
         // Act
         let reopened = Engine::open(options(named.path(), &device, &clock)).expect("reopen");
-        let after = commit(&reopened, b"after", WriteOptions::sync());
+        let after = commit(&reopened, b"after", WriteOptions::strict());
 
         // Assert
         assert_eq!(get(&reopened, b"buffered"), None, "the tail must be lost");
@@ -2912,7 +2905,7 @@ mod fresh_cache_sequence_floor {
             .begin_tx(default.id(), TransactionMode::ReadWrite)
             .expect("begin");
         tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
-        tx.commit(WriteOptions::cloud_strict()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
         sequence(engine)
     }
 

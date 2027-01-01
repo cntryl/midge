@@ -53,7 +53,7 @@ fn should_verify_candidate_written_database_when_cli_runs() {
         .put(b"release/key".to_vec(), b"release/value".to_vec(), None)
         .expect("write candidate record");
     write
-        .commit(cntryl_midge::WriteOptions::sync())
+        .commit(cntryl_midge::WriteOptions::strict())
         .expect("commit candidate record");
     engine.flush_cf(&family).expect("flush candidate SST");
     engine
@@ -440,7 +440,7 @@ fn should_exit_four_given_corrupt_database_when_midge_verify_runs() {
         .expect("begin write");
     tx.put(b"corrupt-me".to_vec(), b"value".to_vec(), None)
         .expect("put value");
-    tx.commit(WriteOptions::sync()).expect("commit value");
+    tx.commit(WriteOptions::strict()).expect("commit value");
     engine.flush_cf(&default_cf).expect("flush value");
     engine
         .shutdown(Duration::from_secs(2))

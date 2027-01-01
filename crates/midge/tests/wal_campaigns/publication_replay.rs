@@ -98,7 +98,7 @@ impl Campaign {
                 .unwrap();
             tx.put(vec![0], b"during".to_vec(), None).unwrap();
             let sequence = tx
-                .commit_with_sequence(cntryl_midge::WriteOptions::cloud_strict())
+                .commit_with_sequence(cntryl_midge::WriteOptions::strict())
                 .unwrap();
             engine.flush_cf(&family).unwrap();
             let winner = usize::from(schedule.reverse_release);

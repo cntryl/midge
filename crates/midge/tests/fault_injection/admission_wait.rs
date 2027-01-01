@@ -48,7 +48,7 @@ fn should_keep_other_families_writable_when_one_family_has_parked_commits() -> M
             &engine,
             &family,
             &ordinal.to_be_bytes(),
-            WriteOptions::sync(),
+            WriteOptions::strict(),
         ) {
             Ok(()) => engine.flush_cf(&family)?,
             Err(MidgeError::WriteStall(stall)) => {
@@ -60,7 +60,7 @@ fn should_keep_other_families_writable_when_one_family_has_parked_commits() -> M
         }
     }
     assert!(stalled, "the family never stalled");
-    let waiting = WriteOptions::sync().with_admission_timeout(HANG_LIMIT);
+    let waiting = WriteOptions::strict().with_admission_timeout(HANG_LIMIT);
 
     // Act
     let (plain, other_waiting, committed) = std::thread::scope(|scope| {
@@ -71,7 +71,7 @@ fn should_keep_other_families_writable_when_one_family_has_parked_commits() -> M
         {
             assert!(!commit.is_finished(), "the commit did not wait for room");
         }
-        let plain = put(&engine, &other, b"plain", WriteOptions::sync());
+        let plain = put(&engine, &other, b"plain", WriteOptions::strict());
         let other_waiting = put(&engine, &other, b"waiting", waiting);
         assert!(!commit.is_finished(), "still stalled");
         drop(release);

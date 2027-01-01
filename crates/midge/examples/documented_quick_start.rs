@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut write_tx = engine.begin_tx(default_cf.id(), TransactionMode::ReadWrite)?;
     write_tx.put(b"user:1".to_vec(), b"alice".to_vec(), None)?;
     write_tx.put(b"user:2".to_vec(), b"bob".to_vec(), None)?;
-    write_tx.commit(WriteOptions::sync())?;
+    write_tx.commit(WriteOptions::strict())?;
 
     let read_tx = engine.begin_tx(default_cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(read_tx.get(b"user:1")?, Some(Bytes::from_static(b"alice")));

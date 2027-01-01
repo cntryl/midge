@@ -17,7 +17,7 @@ fn should_recover_strict_writes_from_the_exclusive_format_12_root() -> cntryl_mi
     let mut engine = open(path)?;
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(b"k".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())?;
+    tx.commit(WriteOptions::strict())?;
     engine.shutdown(Duration::from_secs(5))?;
 
     // Act

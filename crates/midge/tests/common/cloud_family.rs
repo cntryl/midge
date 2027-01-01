@@ -57,7 +57,7 @@ pub(super) fn put(engine: &Engine, family: &str, value: &str) -> MidgeResult<()>
         .ok_or_else(|| MidgeError::InvalidArgument(format!("no family {family}")))?;
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     write.put(b"key".to_vec(), value.as_bytes().to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())
+    write.commit(WriteOptions::strict())
 }
 
 pub(super) fn get(engine: &Engine, family: &str) -> Option<Vec<u8>> {

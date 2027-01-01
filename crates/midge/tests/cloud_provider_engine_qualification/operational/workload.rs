@@ -249,7 +249,7 @@ fn try_write_round(
         )
         .expect("mixed write");
     }
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
 }
 
 fn fail_uploads_then_resume(

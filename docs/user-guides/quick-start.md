@@ -13,7 +13,7 @@ let cf = engine.get_column_family("default").unwrap();
 let mut write = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
 write.put(b"user:1".to_vec(), b"alice".to_vec(), None)?;
 write.put(b"user:2".to_vec(), b"bob".to_vec(), None)?;
-write.commit(WriteOptions::sync())?;
+write.commit(WriteOptions::strict())?;
 
 let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
 assert_eq!(read.get(b"user:1")?, Some(Bytes::from_static(b"alice")));

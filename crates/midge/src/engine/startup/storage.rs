@@ -387,7 +387,7 @@ mod shared_simulated_authority_tests {
         let family = predecessor.create_column_family("preserved")?;
         let mut seed = predecessor.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         seed.put(b"seed".to_vec(), b"shared".to_vec(), None)?;
-        seed.commit(WriteOptions::cloud_strict())?;
+        seed.commit(WriteOptions::strict())?;
         predecessor.flush_cf(&family)?;
         let mut stale = predecessor.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         stale.put(b"stale".to_vec(), b"invalid".to_vec(), None)?;
@@ -409,7 +409,7 @@ mod shared_simulated_authority_tests {
         let read = successor.begin_tx(recovered.id(), TransactionMode::ReadOnly)?;
         let value = read.get(b"seed")?;
         drop(read);
-        let stale_result = stale.commit(WriteOptions::cloud_strict());
+        let stale_result = stale.commit(WriteOptions::strict());
 
         // Assert
         assert!(epoch(&options(second_cache.path())?)? > old_epoch);

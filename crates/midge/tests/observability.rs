@@ -28,7 +28,7 @@ mod telemetry_integration {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
 
     #[test]
     fn should_preserve_host_subscriber_given_concurrent_metrics_only_initialization() {
@@ -78,7 +78,7 @@ mod telemetry_integration {
                 tx.put(key.as_bytes().to_vec(), b"metric_value".to_vec(), None)
                     .expect("put read-path value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush");
 
             // Act: first read pass is expected to miss the block cache (data was
@@ -159,7 +159,7 @@ mod telemetry_integration {
                     None,
                 )
                 .expect("overlap real inputs so compaction rewrites bytes");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush batch");
             }
 
@@ -224,7 +224,7 @@ mod telemetry_integration {
                 tx.put(key.as_bytes().to_vec(), value.clone(), None)
                     .expect("put wal-sized value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush");
 
             // Assert: flushing the WAL-backed write batch to an SST must be

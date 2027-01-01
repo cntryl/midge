@@ -58,7 +58,7 @@ fn late_wal_uploads() -> Schedule {
 }
 
 fn commit_one(engine: &Engine, cf_id: u32, key: &[u8], value: &[u8]) -> u64 {
-    commit_one_with(engine, cf_id, key, value, WriteOptions::cloud_async())
+    commit_one_with(engine, cf_id, key, value, WriteOptions::buffered())
 }
 
 fn commit_one_with(
@@ -106,7 +106,7 @@ fn should_fsync_async_writes_when_remote_publication_is_delayed() {
             tx.put(vec![index], vec![b'x'; bytes], None).expect("put");
         }
         let sequence = tx
-            .commit_with_sequence(WriteOptions::cloud_async())
+            .commit_with_sequence(WriteOptions::buffered())
             .expect("commit");
         let metrics = engine.metrics().get_runtime_metrics().expect("metrics");
 
@@ -146,7 +146,7 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
         buffered_cf.id(),
         b"buffered",
         b"v",
-        WriteOptions::cloud_buffered(),
+        WriteOptions::buffered(),
     );
     assert_eq!(
         read_one(&engine, buffered_cf.id(), b"buffered"),
@@ -177,7 +177,7 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
         strict_cf.id(),
         b"cloud-durable",
         b"v",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     assert!(engine.cloud_durable_sequence().unwrap() >= remote);
     let published = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
@@ -231,7 +231,7 @@ fn should_publish_cloud_buffered_spilled_writes_when_the_background_seal_is_due(
 
     // Act: observe the frontier without asking the engine to force a seal.
     let sequence = tx
-        .commit_with_sequence(WriteOptions::cloud_buffered())
+        .commit_with_sequence(WriteOptions::buffered())
         .expect("commit");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while engine.cloud_durable_sequence().unwrap() < sequence {
@@ -349,7 +349,7 @@ fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload()
     );
 
     // Act
-    let snapshot = reader.commit_with_sequence(WriteOptions::cloud_strict());
+    let snapshot = reader.commit_with_sequence(WriteOptions::strict());
 
     // Assert
     assert_eq!(snapshot.expect("read-only commit"), sequence);
@@ -366,12 +366,12 @@ fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload()
 
 #[test]
 fn should_lose_unacknowledged_cloud_async_write_given_cache_loss_when_successor_opens() {
-    assert_successor_recovers_only_the_published_prefix(WriteOptions::cloud_async());
+    assert_successor_recovers_only_the_published_prefix(WriteOptions::buffered());
 }
 
 #[test]
 fn should_replay_only_published_cloud_buffered_writes_when_the_old_cache_is_lost() {
-    assert_successor_recovers_only_the_published_prefix(WriteOptions::cloud_buffered());
+    assert_successor_recovers_only_the_published_prefix(WriteOptions::buffered());
 }
 
 fn assert_successor_recovers_only_the_published_prefix(options: WriteOptions) {
@@ -513,14 +513,14 @@ fn should_return_increasing_assigned_sequences_given_local_writes_when_committed
         tx.put(i.to_be_bytes().to_vec(), b"v".to_vec(), None)
             .expect("put");
         sequences.push(
-            tx.commit_with_sequence(WriteOptions::sync())
+            tx.commit_with_sequence(WriteOptions::strict())
                 .expect("sync commit"),
         );
     }
     let read_only = engine
         .begin_tx(cf_id, TransactionMode::ReadOnly)
         .expect("begin read-only")
-        .commit_with_sequence(WriteOptions::sync())
+        .commit_with_sequence(WriteOptions::strict())
         .expect("read-only commit");
 
     // Assert: each write got a later sequence, none exceeds the committed
@@ -564,7 +564,7 @@ fn should_accept_an_assertion_only_strict_commit_when_a_flushed_best_effort_load
         check
             .assert_value(b"k".to_vec(), Some(b"v".to_vec()))
             .expect("assert");
-        outcomes.push(check.commit(WriteOptions::cloud_strict()));
+        outcomes.push(check.commit(WriteOptions::strict()));
     }
     let wait = engine.wait_cloud_durable(loaded, Duration::from_secs(10));
 
@@ -688,7 +688,7 @@ fn should_recover_a_compressible_entry_at_the_size_limit_when_the_cache_is_lost(
     tx.put(b"one".to_vec(), vec![7; len], None).expect("put");
 
     // Act
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
         .expect("commit compressed value");
     let published = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
     drop(engine);
@@ -712,7 +712,7 @@ fn assert_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Result<(), MidgeError>
     check
         .assert_value(key.to_vec(), Some(b"v".to_vec()))
         .expect("assert");
-    check.commit(WriteOptions::cloud_strict())
+    check.commit(WriteOptions::strict())
 }
 
 #[test]

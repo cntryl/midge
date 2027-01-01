@@ -14,7 +14,7 @@ fn seed_predecessor_rows(predecessor: &Engine, cf: &ColumnFamilyHandle) {
         )
         .unwrap();
     }
-    seed.commit(WriteOptions::cloud_strict()).unwrap();
+    seed.commit(WriteOptions::strict()).unwrap();
     predecessor.flush_cf(cf).unwrap();
 }
 
@@ -49,7 +49,7 @@ fn reclaim_successor_inputs(successor: &Engine, proxy: &Proxy) {
                 )
                 .unwrap();
         }
-        write.commit(WriteOptions::cloud_strict()).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         successor.flush_cf(&successor_cf).unwrap();
     }
     let inputs = uploaded_tables(proxy);
@@ -155,7 +155,7 @@ fn should_fence_predecessor_reads_when_retired_remote_snapshot_files_are_removed
     predecessor_proxy.control.stop_renewals();
     loss_rx.recv_timeout(WAIT).expect("actual authority loss");
     assert!(matches!(
-        old_write.commit(WriteOptions::cloud_strict()),
+        old_write.commit(WriteOptions::strict()),
         Err(MidgeError::Fenced(_))
     ));
     let successor_options = options(

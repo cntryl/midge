@@ -58,7 +58,7 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
             let clock = SimulatedClock::new();
             let cache = tempfile::tempdir().expect("create cache");
             let engine = open(cache.path(), &store, &clock);
-            put(&engine, "before", WriteOptions::cloud_strict()).unwrap();
+            put(&engine, "before", WriteOptions::strict()).unwrap();
             let before = store.object(LEASE).expect("control");
             store.set_schedule(Schedule::Seeded {
                 seed: 7,
@@ -71,9 +71,7 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
             let result = if asynchronous {
                 let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
                 tx.put(b"during".to_vec(), b"value".to_vec(), None).unwrap();
-                let sequence = tx
-                    .commit_with_sequence(WriteOptions::cloud_async())
-                    .unwrap();
+                let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
                 // The writer keeps retrying while it can. Until it gives up, a
                 // wait reports that the commit is not durable yet.
                 let deadline = Instant::now() + Duration::from_mins(1);
@@ -84,10 +82,10 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
                     }
                 }
             } else {
-                put(&engine, "during", WriteOptions::cloud_strict()).map(|()| true)
+                put(&engine, "during", WriteOptions::strict()).map(|()| true)
             };
             store.set_schedule(Schedule::Eager);
-            let later = put(&engine, "stale", WriteOptions::cloud_strict());
+            let later = put(&engine, "stale", WriteOptions::strict());
 
             // Assert
             assert_ne!(
@@ -108,7 +106,7 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
             let mut reopened = open(empty.path(), &store, &clock);
             assert!(holds(&reopened, "before") && holds(&reopened, "during"));
             assert!(!holds(&reopened, "stale"));
-            put(&reopened, "later", WriteOptions::cloud_strict()).expect("write after recovery");
+            put(&reopened, "later", WriteOptions::strict()).expect("write after recovery");
             assert!(holds(&reopened, "later"));
             reopened
                 .shutdown(SHUTDOWN)

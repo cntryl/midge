@@ -238,7 +238,7 @@ fn acknowledge_rows(engine: &Engine, cf: &ColumnFamilyHandle) -> MidgeResult<()>
             None,
         )?;
     }
-    write.commit(WriteOptions::cloud_async())?;
+    write.commit(WriteOptions::buffered())?;
     Ok(())
 }
 
@@ -479,7 +479,7 @@ fn should_fence_empty_flush_when_the_selected_grant_expires() -> MidgeResult<()>
 fn write_row(engine: &Engine, cf: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {
     let mut write = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     write.put(key.to_vec(), b"value".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_async())?;
+    write.commit(WriteOptions::buffered())?;
     Ok(())
 }
 

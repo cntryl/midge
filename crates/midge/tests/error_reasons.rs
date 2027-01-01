@@ -11,7 +11,7 @@ const MIB: usize = 1024 * 1024;
 fn write(engine: &Engine, ordinal: u32) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
 }
 
 fn stall_of(result: MidgeResult<()>) -> (WriteStallReason, Option<u32>) {
@@ -165,7 +165,7 @@ fn should_report_transaction_too_large_when_replay_could_not_hold_the_commit() -
     }
 
     // Act
-    let refused = tx.commit(WriteOptions::sync());
+    let refused = tx.commit(WriteOptions::strict());
     let definite = refused.as_ref().is_err_and(MidgeError::is_definite_refusal);
     engine.shutdown(Duration::from_secs(60))?;
     drop(engine);

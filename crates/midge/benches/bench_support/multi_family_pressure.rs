@@ -171,7 +171,7 @@ fn write_pair(engine: &Engine, family: u32, generation: u64) -> MidgeResult<()> 
     for key in KEYS {
         tx.put(key.to_vec(), value.clone(), None)?;
     }
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
 }
 
 fn read_pair(engine: &Engine, family: u32) -> MidgeResult<u64> {

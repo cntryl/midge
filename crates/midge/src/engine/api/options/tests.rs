@@ -1145,7 +1145,7 @@ fn should_accept_writes_when_storage_io_timeout_is_the_longest_allowed() -> Midg
     let mut engine = crate::Engine::open(build(longest)?)?;
     let mut tx = engine.begin_tx(0, crate::TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(crate::WriteOptions::cloud_strict())?;
+    tx.commit(crate::WriteOptions::strict())?;
     engine.shutdown(Duration::from_secs(30))?;
 
     // Assert

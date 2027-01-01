@@ -22,7 +22,7 @@ fn commit_cloud_async_when_admitted(
         for (key, value) in entries {
             transaction.put(key.clone(), value.clone(), None)?;
         }
-        match transaction.commit(WriteOptions::cloud_async()) {
+        match transaction.commit(WriteOptions::buffered()) {
             Ok(()) => return Ok(()),
             Err(MidgeError::WriteStall(_)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -148,7 +148,7 @@ fn verify_pinned_flush_admission(options: cntryl_midge::OpenOptionsBuilder, poli
 #[test]
 fn should_clear_local_flush_pressure_when_retired_generations_are_unpinned() {
     let path = tempfile::tempdir().unwrap();
-    verify_pinned_flush_admission(OpenOptions::local(path.path()), WriteOptions::sync());
+    verify_pinned_flush_admission(OpenOptions::local(path.path()), WriteOptions::strict());
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn should_clear_cloud_flush_pressure_when_retired_generations_are_unpinned() {
     let options = OpenOptions::cloud_simulated(path.path(), "bucket", "retired-generations");
     // Act
     // Assert: the fixture checks exact historical rows and resumed admission.
-    verify_pinned_flush_admission(options, WriteOptions::cloud_strict());
+    verify_pinned_flush_admission(options, WriteOptions::strict());
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn should_recover_long_bound_cloud_metadata_at_32_mib() {
         transaction
             .put(key, vec![u8::try_from(sequence).unwrap(); 15_000], None)
             .unwrap();
-        transaction.commit(WriteOptions::cloud_strict()).unwrap();
+        transaction.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&family).unwrap();
     }
     engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
@@ -316,7 +316,7 @@ fn should_scan_overlapping_long_indexes_at_32_mib() {
                     .put(key.clone(), vec![generation; 32_768], None)
                     .unwrap();
             }
-            transaction.commit(WriteOptions::cloud_async()).unwrap();
+            transaction.commit(WriteOptions::buffered()).unwrap();
         }
         engine.flush_cf(&family).unwrap();
     }
@@ -558,7 +558,7 @@ fn put_synced(engine: &Engine, key: &[u8], value: Vec<u8>) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value, None)?;
-    transaction.commit(WriteOptions::sync())
+    transaction.commit(WriteOptions::strict())
 }
 
 fn read_length(engine: &Engine, key: &[u8]) -> Result<Option<usize>, String> {

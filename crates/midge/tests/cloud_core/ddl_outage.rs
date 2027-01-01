@@ -27,7 +27,7 @@ fn put_async(engine: &Engine, value: &str) -> u64 {
         .put(b"key".to_vec(), value.as_bytes().to_vec(), None)
         .expect("buffer write");
     write
-        .commit_with_sequence(WriteOptions::cloud_async())
+        .commit_with_sequence(WriteOptions::buffered())
         .expect("accept write")
 }
 

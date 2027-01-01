@@ -72,7 +72,7 @@ Cloud strict acknowledgement and sync seal:
 - `cloud_async_wal_uploads_failed == 0`.
 - For strict acknowledgement cases, `wal_cloud_durable_lag_end == 0`.
 - Sync seal cases tag durable lag but do not claim cloud acknowledgement unless
-  `WriteOptions::cloud_strict()` is used.
+  `WriteOptions::strict()` is used.
 
 Hybrid:
 

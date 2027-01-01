@@ -23,7 +23,7 @@ fn options(directory: &Path, objects: &SimulatedObjectStore) -> MidgeResult<Open
 fn write(engine: &Engine, key: &[u8]) -> MidgeResult<u64> {
     let mut txn = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     txn.put(key.to_vec(), key.to_vec(), None)?;
-    txn.commit_with_sequence(WriteOptions::cloud_strict())
+    txn.commit_with_sequence(WriteOptions::strict())
 }
 
 fn assert_values(engine: &Engine, keys: &[&[u8]]) -> MidgeResult<()> {

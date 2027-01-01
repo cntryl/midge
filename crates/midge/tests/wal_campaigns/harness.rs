@@ -477,7 +477,7 @@ impl Campaign {
                     Some(value) => tx.put(vec![key], value.clone(), None)?,
                     None => tx.delete(vec![key])?,
                 }
-                tx.commit(self.config.mode.write_options(durability))
+                tx.commit(durability.write_options())
             });
         let acknowledged = committed.is_ok();
         let id = self.history.commit(Commit {

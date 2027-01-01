@@ -44,7 +44,7 @@ fn seed_family(
         for row in 0..ROWS_PER_BATCH {
             transaction.put(key(prefix, batch, row), value(prefix, batch, row), None)?;
         }
-        transaction.commit(WriteOptions::sync())?;
+        transaction.commit(WriteOptions::strict())?;
         engine.flush_cf(family)?;
     }
     Ok(())

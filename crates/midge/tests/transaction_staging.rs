@@ -119,7 +119,7 @@ fn should_reject_oversized_value_without_publishing_any_part_of_transaction() {
         .unwrap();
 
     // Act
-    let result = transaction.commit(WriteOptions::cloud_strict());
+    let result = transaction.commit(WriteOptions::strict());
     let after = engine.metrics().get_runtime_metrics().unwrap();
 
     // Assert

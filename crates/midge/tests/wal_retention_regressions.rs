@@ -28,7 +28,7 @@ fn retire_history(pin: Pin) -> Root {
     blocker
         .put(b"blocker".to_vec(), b"value".to_vec(), None)
         .unwrap();
-    blocker.commit(WriteOptions::cloud_strict()).unwrap();
+    blocker.commit(WriteOptions::strict()).unwrap();
     let initial = common::selected_cloud_root(&database);
     assert!(initial.wal.is_some(), "the first write must pin history");
     let family = match pin {
@@ -45,7 +45,7 @@ fn retire_history(pin: Pin) -> Root {
             Err(cntryl_midge::MidgeError::InvalidArgument(_))
         ));
     }
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     match pin {
         Pin::DroppedFamily { discard: true } => engine
             .drop_column_family_discarding_unflushed(family.id())
@@ -69,9 +69,7 @@ fn retire_history(pin: Pin) -> Root {
             None,
         )
         .unwrap();
-        through = tx
-            .commit_with_sequence(WriteOptions::cloud_strict())
-            .unwrap();
+        through = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
         engine.flush_cf(&default).unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -1511,7 +1511,7 @@ fn seed(engine: &Engine, family: &ColumnFamilyHandle, progress: &ProgressHandle,
         }
         transaction
             .commit(if cloud {
-                WriteOptions::cloud_async()
+                WriteOptions::buffered()
             } else {
                 WriteOptions::best_effort()
             })
@@ -1799,9 +1799,9 @@ fn write_key(stage: usize, client: usize, kind: usize, sequence: u64, row: usize
 
 fn write_options(cloud: bool) -> WriteOptions {
     if cloud {
-        WriteOptions::cloud_async()
+        WriteOptions::buffered()
     } else {
-        WriteOptions::sync()
+        WriteOptions::strict()
     }
 }
 

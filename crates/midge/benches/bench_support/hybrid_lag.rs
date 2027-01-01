@@ -57,9 +57,8 @@ pub(crate) enum CommitMode {
 impl CommitMode {
     fn write_options(self) -> WriteOptions {
         match self {
-            Self::CloudAsync => WriteOptions::cloud_async(),
-            Self::CloudStrict => WriteOptions::cloud_strict(),
-            Self::LocalSync => WriteOptions::sync(),
+            Self::CloudAsync => WriteOptions::buffered(),
+            Self::CloudStrict | Self::LocalSync => WriteOptions::strict(),
         }
     }
 

@@ -123,19 +123,19 @@ impl Storage {
 
     fn durable(&self) -> WriteOptions {
         match self {
-            Self::Local => WriteOptions::sync(),
-            Self::Cloud(..) => WriteOptions::cloud_strict(),
+            Self::Local => WriteOptions::strict(),
+            Self::Cloud(..) => WriteOptions::strict(),
         }
     }
 
     /// Every way a checked commit can ask to be acknowledged.
     fn acknowledgements(&self) -> Vec<(&'static str, WriteOptions)> {
         match self {
-            Self::Local => vec![("sync", WriteOptions::sync())],
+            Self::Local => vec![("sync", WriteOptions::strict())],
             Self::Cloud(..) => vec![
-                ("strict", WriteOptions::cloud_strict()),
-                ("async", WriteOptions::cloud_async()),
-                ("buffered", WriteOptions::cloud_buffered()),
+                ("strict", WriteOptions::strict()),
+                ("async", WriteOptions::buffered()),
+                ("buffered", WriteOptions::buffered()),
             ],
         }
     }
@@ -342,7 +342,7 @@ fn refuse_a_real_conflict_around_a_publication(publication: Publication) -> Midg
             held.reached
                 .recv_timeout(HANG_LIMIT)
                 .expect("publication reached");
-            let commit = scope.spawn(|| loser.commit(WriteOptions::sync()));
+            let commit = scope.spawn(|| loser.commit(WriteOptions::strict()));
             validation
                 .recv_timeout(HANG_LIMIT)
                 .expect("commit in validation");

@@ -67,7 +67,7 @@ mod cloud_recovery {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
     use std::thread;
     use std::time::Duration;
 
@@ -100,7 +100,7 @@ mod cloud_recovery {
                     )
                     .expect("put value");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
 
                 engine.flush_cf(&cf).expect("flush");
                 thread::sleep(Duration::from_millis(50));
@@ -154,7 +154,7 @@ mod cloud_recovery {
                     tx.put(key.as_bytes().to_vec(), b"v1".to_vec(), None)
                         .expect("put first flushed batch");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 let mut tx = engine
@@ -165,7 +165,7 @@ mod cloud_recovery {
                     tx.put(key.as_bytes().to_vec(), b"v2".to_vec(), None)
                         .expect("put second flushed batch");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 engine.compact_all().expect("compact both flushed batches");
@@ -217,7 +217,7 @@ mod cloud_recovery {
                     tx.put(key.as_bytes().to_vec(), b"retry_value".to_vec(), None)
                         .expect("put retry value");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
 
                 engine.flush_cf(&cf).expect("flush");
 
@@ -265,7 +265,7 @@ mod cloud_recovery {
                 tx.put(key.as_bytes().to_vec(), b"safe_value".to_vec(), None)
                     .expect("put safe value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             let snapshot = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -303,7 +303,7 @@ mod cloud_recovery {
                     tx.put(key.as_bytes().to_vec(), b"batch1".to_vec(), None)
                         .expect("put batch1 value");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 let mut tx = engine
@@ -314,7 +314,7 @@ mod cloud_recovery {
                     tx.put(key.as_bytes().to_vec(), b"batch2".to_vec(), None)
                         .expect("put batch2 value");
                 }
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 thread::sleep(Duration::from_millis(50));
@@ -414,7 +414,7 @@ mod cloud_remote_sst {
                     .expect("begin");
                 tx.put(b"key".to_vec(), value.to_be_bytes().to_vec(), None)
                     .expect("put");
-                tx.commit(WriteOptions::cloud_async()).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
             }
             engine.compact_all().expect("compact");
@@ -477,8 +477,7 @@ mod cloud_remote_sst {
         // Keep the first block outside the V12 tail loaded with the pin.
         let padding = crate::hybrid_storage::incompressible_value(128 * 1024, 7);
         tx.put(b"z".to_vec(), padding, None).unwrap();
-        tx.commit(WriteOptions::cloud_strict())
-            .expect("cloud commit");
+        tx.commit(WriteOptions::strict()).expect("cloud commit");
         engine.flush_cf(&cf).expect("flush");
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
         drop(engine);
@@ -577,8 +576,7 @@ mod cloud_remote_sst {
                 .expect("transaction");
             tx.put(format!("key-{index}").into_bytes(), value.clone(), None)
                 .expect("put");
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            tx.commit(WriteOptions::strict()).expect("cloud commit");
             engine.flush_cf(&cf).expect("flush");
             assert_eq!(
                 sst_bytes(&dir.path().join("cache")),
@@ -664,7 +662,7 @@ mod cloud_remote_sst {
             .expect("put");
         let padding = crate::hybrid_storage::incompressible_value(128 * 1024, 7);
         tx.put(b"z".to_vec(), padding, None).unwrap();
-        tx.commit(WriteOptions::cloud_strict()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
         engine.flush_cf(&cf).expect("flush");
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
         drop(engine);
@@ -721,8 +719,7 @@ mod cloud_sst_refusal {
                 .expect("transaction");
             tx.put(b"key".to_vec(), b"verified local value".to_vec(), None)
                 .expect("put");
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            tx.commit(WriteOptions::strict()).expect("cloud commit");
             engine.flush_cf(&cf).expect("flush");
             engine.shutdown(Duration::from_secs(30)).expect("shutdown");
             drop(engine);
@@ -880,7 +877,7 @@ mod cloud_write_durability {
             let value = format!("value_{i:04}");
             tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
                 .unwrap();
-            tx.commit(WriteOptions::cloud_async()).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
         }
 
         // Assert
@@ -915,7 +912,7 @@ mod cloud_write_durability {
         tx.put(b"strict_key".to_vec(), b"strict_value".to_vec(), None)
             .unwrap();
 
-        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         let acknowledged = SimulatedObjectStore::from_image(Schedule::Eager, &store.image());
         engine
             .shutdown(Duration::from_secs(10))
@@ -976,7 +973,7 @@ mod cloud_write_durability {
             let value = format!("shutdown_value_{i:04}");
             tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
                 .unwrap();
-            tx.commit(WriteOptions::cloud_async()).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
         }
 
         engine
@@ -1056,7 +1053,7 @@ mod engine_cloud {
             .expect("begin write transaction");
         tx.put(b"cloud_key".to_vec(), b"cloud_value".to_vec(), None)
             .expect("put cloud value");
-        tx.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit cloud write");
 
         // Assert
@@ -1081,7 +1078,7 @@ mod engine_cloud {
             .expect("begin transaction");
         txn.put(b"tx_key1".to_vec(), b"tx_value1".to_vec(), None)
             .expect("put transaction value");
-        txn.commit(cntryl_midge::WriteOptions::cloud_async())
+        txn.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit cloud transaction");
 
         // Assert
@@ -1107,7 +1104,7 @@ mod engine_cloud {
                 .expect("begin scan seed transaction");
             tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                 .expect("put scan seed value");
-            tx.commit(cntryl_midge::WriteOptions::cloud_async())
+            tx.commit(cntryl_midge::WriteOptions::buffered())
                 .expect("commit scan seed transaction");
         }
 
@@ -1144,7 +1141,7 @@ mod engine_cloud {
             .expect("begin seed transaction");
         tx.put(b"snap_key".to_vec(), b"snap_v1".to_vec(), None)
             .expect("put initial snapshot value");
-        tx.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit seed transaction");
 
         let snapshot = engine
@@ -1157,7 +1154,7 @@ mod engine_cloud {
             .expect("begin overwrite transaction");
         tx2.put(b"snap_key".to_vec(), b"snap_v2".to_vec(), None)
             .expect("put overwrite value");
-        tx2.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx2.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit overwrite transaction");
 
         // Assert
@@ -1185,7 +1182,7 @@ mod engine_cloud {
             .expect("begin seed transaction");
         tx.put(b"del_key".to_vec(), b"to_delete".to_vec(), None)
             .expect("put delete seed value");
-        tx.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit seed transaction");
 
         // Act
@@ -1193,7 +1190,7 @@ mod engine_cloud {
             .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
             .expect("begin delete transaction");
         tx.delete(b"del_key".to_vec()).expect("delete cloud key");
-        tx.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit delete transaction");
 
         // Assert
@@ -1215,7 +1212,7 @@ mod engine_cloud {
             .expect("begin first write transaction");
         tx.put(b"lww_key".to_vec(), b"v1".to_vec(), None)
             .expect("put first value");
-        tx.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit first write");
 
         let mut tx = engine
@@ -1223,7 +1220,7 @@ mod engine_cloud {
             .expect("begin second write transaction");
         tx.put(b"lww_key".to_vec(), b"v2".to_vec(), None)
             .expect("put second value");
-        tx.commit(cntryl_midge::WriteOptions::cloud_async())
+        tx.commit(cntryl_midge::WriteOptions::buffered())
             .expect("commit second write");
 
         // Assert
@@ -1254,8 +1251,7 @@ mod cloud_snapshot_retirement {
             tx.put(b"shared-key".to_vec(), b"shared".to_vec(), None)
                 .unwrap();
         }
-        tx.commit(WriteOptions::cloud_strict())
-            .expect("strict commit");
+        tx.commit(WriteOptions::strict()).expect("strict commit");
         engine.flush_cf(&cf).expect("publish SST");
     }
 
@@ -1363,7 +1359,7 @@ mod cloud_wal_strict_refusal {
         let process = store.process();
         let mut engine = Engine::open(options(live.path(), &process, clock)).expect("open");
         for key in [b"x", b"y", b"z"] {
-            put_default(&engine, key, b"value", WriteOptions::cloud_strict());
+            put_default(&engine, key, b"value", WriteOptions::strict());
         }
         process.process_crash();
         let _ = engine.shutdown(Duration::from_millis(200));

@@ -169,7 +169,7 @@ mod tests {
             .insert_with(&engine, cf.id(), &stop, 0, |key, value| {
                 let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
                 tx.put(key.to_vec(), value.to_vec(), None)?;
-                tx.commit(WriteOptions::sync())?;
+                tx.commit(WriteOptions::strict())?;
                 stop.store(true, Ordering::Release);
                 Ok(())
             })

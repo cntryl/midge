@@ -95,7 +95,7 @@ fn should_keep_acknowledged_writes_when_replay_hits_a_transient_io_error() {
             None,
         )
         .expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
     }
     engine.shutdown(Duration::from_secs(10)).expect("shutdown");
     drop(engine);
@@ -143,7 +143,7 @@ fn should_refuse_damaged_acknowledged_wal_before_any_writable_recovery() {
             .expect("begin");
         tx.put(format!("acked-{index:03}").into(), b"v".to_vec(), None)
             .expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
     }
     engine
         .shutdown(Duration::from_secs(10))

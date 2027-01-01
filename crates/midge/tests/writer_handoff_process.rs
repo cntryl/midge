@@ -33,7 +33,7 @@ fn should_admit_exactly_one_writer_when_replacement_processes_race() {
                 let mut engine = candidate.promote(TIMEOUT).unwrap();
                 let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
                 tx.put(b"winner".to_vec(), vec![42], None).unwrap();
-                tx.commit(WriteOptions::sync()).unwrap();
+                tx.commit(WriteOptions::strict()).unwrap();
                 engine.shutdown(TIMEOUT).unwrap();
             }
             Err(MidgeError::LeaseHeld(_)) => println!("contended"),
@@ -123,7 +123,7 @@ fn should_recover_when_replacement_process_dies_before_or_after_assignment() {
         let owner = prepared.promote(TIMEOUT).unwrap();
         let mut tx = owner.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"after".to_vec(), b"second".to_vec(), None).unwrap();
-        tx.commit(WriteOptions::sync()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         // End the process without running Engine or lease destructors.
         std::process::exit(0);
     }
@@ -275,7 +275,7 @@ fn should_recover_on_both_sides_of_the_locked_filesystem_assignment_after_incumb
         ));
         let mut write = owner.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         write.put(b"after-crash".to_vec(), vec![7], None).unwrap();
-        write.commit(WriteOptions::sync()).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         owner.shutdown(TIMEOUT).unwrap();
     }
 }

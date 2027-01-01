@@ -39,14 +39,6 @@ fn options(path: &Path, backend: Backend) -> cntryl_midge::MidgeResult<cntryl_mi
     )
 }
 
-fn write_options(backend: Backend) -> WriteOptions {
-    if matches!(backend, Backend::Local) {
-        WriteOptions::sync()
-    } else {
-        WriteOptions::cloud_strict()
-    }
-}
-
 fn seed(path: &Path, backend: Backend) {
     let mut engine = Engine::open(options(path, backend).unwrap()).unwrap();
     let cf = engine.get_column_family("default").unwrap();
@@ -57,7 +49,7 @@ fn seed(path: &Path, backend: Backend) {
         tx.put(format!("key-{index:02}").into_bytes(), vec![42; 1024], None)
             .unwrap();
     }
-    tx.commit(write_options(backend)).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(10)).unwrap();
 }
@@ -113,7 +105,7 @@ fn pin_cloud_wal(engine: &Engine) {
         .unwrap();
     pin.put(b"pin".to_vec(), b"retained".to_vec(), None)
         .unwrap();
-    pin.commit(WriteOptions::cloud_strict()).unwrap();
+    pin.commit(WriteOptions::strict()).unwrap();
 }
 
 fn assert_retirement(before: &Root, after: &Root, through: u64) {
@@ -369,9 +361,7 @@ fn should_abort_physical_history_when_child_requested() {
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .unwrap();
         tx.delete_range(b"key-".to_vec(), b"key.".to_vec()).unwrap();
-        let deleted = tx
-            .commit_with_sequence(write_options(case.backend))
-            .unwrap();
+        let deleted = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
         engine.flush_cf(&cf).unwrap();
         let engine = if matches!(case.backend, Backend::CloudSimulated) {
             retire_cloud_wal_before_compaction(engine, &case, deleted)
@@ -399,7 +389,7 @@ fn should_collect_tombstone_when_live_runtime_receives_cloud_wal_retirement() {
         .unwrap();
     put.put(b"key-00".to_vec(), b"value".to_vec(), None)
         .unwrap();
-    put.commit(WriteOptions::cloud_strict()).unwrap();
+    put.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     let mut delete = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -407,9 +397,7 @@ fn should_collect_tombstone_when_live_runtime_receives_cloud_wal_retirement() {
     delete
         .delete_range(b"key-".to_vec(), b"key.".to_vec())
         .unwrap();
-    let deleted = delete
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted = delete.commit_with_sequence(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     let retained = selected_cloud_root(path);
     assert!(retained.wal.is_some());

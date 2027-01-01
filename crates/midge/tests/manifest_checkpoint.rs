@@ -71,11 +71,7 @@ fn should_preserve_every_flushed_row_when_manifest_checkpoints_advance_through_c
             .map(|bucket| bucket.counters.checkpoint_complete_count)
             .sum();
         let family = engine.create_column_family("data").unwrap();
-        let write = if cloud {
-            WriteOptions::cloud_strict()
-        } else {
-            WriteOptions::sync()
-        };
+        let write = WriteOptions::strict();
         let mut previous = durable_checkpoint(directory.path(), cloud);
 
         // Act: publish distinct SSTs, then replace them through compaction.

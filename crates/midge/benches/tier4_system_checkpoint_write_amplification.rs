@@ -216,7 +216,7 @@ fn commit_cycle(
         transaction.put(key, value, None)?;
     }
     // Actual local strict acknowledgement; no terminal/backpressure error is hidden.
-    transaction.commit(WriteOptions::sync())
+    transaction.commit(WriteOptions::strict())
 }
 
 fn verify(engine: &Engine, cell: Cell, progress: &ProgressHandle) -> Result<(), String> {

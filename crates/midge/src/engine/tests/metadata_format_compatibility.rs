@@ -34,7 +34,7 @@ fn should_keep_the_same_verified_table_when_reopening_populated_format_eleven() 
     ] {
         transaction.put(key.to_vec(), value.to_vec(), None)?;
     }
-    transaction.commit(WriteOptions::sync())?;
+    transaction.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let original = selected_table(&engine)?;
     engine.shutdown(Duration::from_secs(10))?;

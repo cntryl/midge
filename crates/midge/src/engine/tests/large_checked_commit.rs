@@ -20,7 +20,7 @@ fn open(directory: &std::path::Path, transaction_pool: Option<usize>) -> MidgeRe
 fn put(engine: &Engine, family: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     write.put(key.to_vec(), b"small".to_vec(), None)?;
-    write.commit(WriteOptions::sync())
+    write.commit(WriteOptions::strict())
 }
 
 fn commit(
@@ -30,7 +30,7 @@ fn commit(
 ) -> MidgeResult<()> {
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     fill(&mut write)?;
-    write.commit(WriteOptions::sync())
+    write.commit(WriteOptions::strict())
 }
 
 /// Commit the same transaction to a family without an SST and, twice under
@@ -198,7 +198,7 @@ fn commit_with_slow_turns(
 fn should_free_the_transaction_pool_before_the_caller_has_its_answer() -> MidgeResult<()> {
     let mut late = Vec::new();
     for case in 0..8_u8 {
-        for options in [WriteOptions::sync(), WriteOptions::buffered()] {
+        for options in [WriteOptions::strict(), WriteOptions::buffered()] {
             // Arrange
             let [spilled, with_sst, conflict] = [1, 2, 4].map(|bit| case & bit != 0);
             let name =

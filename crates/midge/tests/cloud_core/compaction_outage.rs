@@ -249,7 +249,7 @@ fn should_keep_the_writer_when_one_upload_fails_while_a_family_is_dropped() {
                 .begin_tx(id, TransactionMode::ReadWrite)
                 .expect("begin write");
             write.put(key.to_vec(), key.to_vec(), None).expect("put");
-            write.commit(WriteOptions::cloud_strict()).expect("commit");
+            write.commit(WriteOptions::strict()).expect("commit");
         }
         let before = store.trace().len();
         let dropped = engine.drop_column_family_discarding_unflushed(family.id());

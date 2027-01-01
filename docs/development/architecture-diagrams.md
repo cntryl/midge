@@ -121,7 +121,7 @@ sequenceDiagram
     Runtime->>Memtable: apply committed operations
     Runtime->>Durability: update local/cloud waiters
 
-    alt WriteOptions::sync
+    alt WriteOptions::strict
         Runtime->>WAL: fsync/group sync
         WAL-->>Runtime: local durable frontier advanced
     else WriteOptions::buffered

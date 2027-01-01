@@ -65,7 +65,7 @@ fn read_row(engine: &Engine, cf_id: cntryl_midge::ColumnFamilyId) -> Option<cntr
 fn commit_row(engine: &Engine, family: &ColumnFamilyHandle) -> cntryl_midge::MidgeResult<()> {
     let mut tx = engine.begin_tx(family.id(), cntryl_midge::TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(cntryl_midge::WriteOptions::sync())
+    tx.commit(cntryl_midge::WriteOptions::strict())
 }
 
 #[test]

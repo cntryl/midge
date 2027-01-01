@@ -29,7 +29,7 @@ fn write_and_flush(engine: &Engine, round: u32) {
         None,
     )
     .expect("put");
-    tx.commit(WriteOptions::sync()).expect("commit");
+    tx.commit(WriteOptions::strict()).expect("commit");
     engine.flush_cf(&cf).expect("flush");
 }
 

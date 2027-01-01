@@ -119,7 +119,7 @@ fn run_wave(engine: &Arc<Engine>, cf_id: cntryl_midge::ColumnFamilyId, wave: usi
                     transaction
                         .put(key.clone(), value.clone(), None)
                         .expect("stage strict system value");
-                    match transaction.commit(WriteOptions::sync()) {
+                    match transaction.commit(WriteOptions::strict()) {
                         Ok(()) => break,
                         Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                             assert!(

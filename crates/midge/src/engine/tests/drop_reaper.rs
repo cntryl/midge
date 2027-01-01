@@ -34,11 +34,7 @@ fn should_fence_outliving_transactions_when_drop_transaction_wait_expires() -> M
         let mut seed = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         seed.put(b"a".to_vec(), b"committed".to_vec(), None)?;
         seed.put(b"b".to_vec(), b"second".to_vec(), None)?;
-        seed.commit(if cloud {
-            WriteOptions::cloud_strict()
-        } else {
-            WriteOptions::sync()
-        })?;
+        seed.commit(WriteOptions::strict())?;
         let frozen = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         writer.put(b"own".to_vec(), b"uncommitted".to_vec(), None)?;
@@ -53,11 +49,7 @@ fn should_fence_outliving_transactions_when_drop_transaction_wait_expires() -> M
         assert!(matches!(frozen.get(b"a"), Err(MidgeError::Fenced(_))));
         assert!(matches!(writer.get(b"own"), Err(MidgeError::Fenced(_))));
         assert!(matches!(scan.next(), Some(Err(MidgeError::Fenced(_)))));
-        let commit = writer.commit(if cloud {
-            WriteOptions::cloud_async()
-        } else {
-            WriteOptions::buffered()
-        });
+        let commit = writer.commit(WriteOptions::buffered());
         assert!(matches!(commit, Err(MidgeError::Fenced(_))), "{commit:?}");
         let current = successor.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         assert_eq!(current.get(b"a")?.as_deref(), Some(b"committed".as_slice()));

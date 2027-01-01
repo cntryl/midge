@@ -10,16 +10,13 @@ use crate::telemetry::config::TelemetryConfig;
 /// Durability level a commit was acknowledged at, for latency attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitDurabilityKind {
-    /// `WriteOptions::sync()`: acknowledged after the local fsync.
-    Sync,
-    /// `WriteOptions::buffered()` and `WriteOptions::cloud_buffered()`: acknowledged after WAL append.
+    /// `WriteOptions::strict()`: acknowledged once synced locally, or uploaded
+    /// on cloud storage.
+    Strict,
+    /// `WriteOptions::buffered()`: acknowledged after WAL append.
     Buffered,
     /// `WriteOptions::best_effort()`: acknowledged after the memtable apply.
     BestEffort,
-    /// `WriteOptions::cloud_async()`: acknowledged after the cloud WAL append barrier.
-    CloudAsync,
-    /// `WriteOptions::cloud_strict()`: acknowledged after the cloud upload.
-    CloudStrict,
 }
 
 impl CommitDurabilityKind {
@@ -27,11 +24,9 @@ impl CommitDurabilityKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Sync => "sync",
+            Self::Strict => "strict",
             Self::Buffered => "buffered",
             Self::BestEffort => "best_effort",
-            Self::CloudAsync => "cloud_async",
-            Self::CloudStrict => "cloud_strict",
         }
     }
 }
@@ -67,11 +62,9 @@ pub struct Metrics {
 
     // Latency distributions. Always on for an engine's own counters; one
     // relaxed increment per record.
-    commit_latency_sync: AtomicLatencyHistogram,
+    commit_latency_strict: AtomicLatencyHistogram,
     commit_latency_buffered: AtomicLatencyHistogram,
     commit_latency_best_effort: AtomicLatencyHistogram,
-    commit_latency_cloud_async: AtomicLatencyHistogram,
-    commit_latency_cloud_strict: AtomicLatencyHistogram,
     point_read_latency: AtomicLatencyHistogram,
     /// Whole-scan latency, recorded when the iterator is dropped.
     scan_latency: AtomicLatencyHistogram,
@@ -362,11 +355,9 @@ impl Metrics {
     pub fn record_commit_latency(&self, kind: CommitDurabilityKind, elapsed: Duration) {
         if self.enabled {
             let histogram = match kind {
-                CommitDurabilityKind::Sync => &self.commit_latency_sync,
+                CommitDurabilityKind::Strict => &self.commit_latency_strict,
                 CommitDurabilityKind::Buffered => &self.commit_latency_buffered,
                 CommitDurabilityKind::BestEffort => &self.commit_latency_best_effort,
-                CommitDurabilityKind::CloudAsync => &self.commit_latency_cloud_async,
-                CommitDurabilityKind::CloudStrict => &self.commit_latency_cloud_strict,
             };
             histogram.record(elapsed);
         }
@@ -809,11 +800,9 @@ impl Metrics {
 
     fn latency_summaries(&self) -> crate::types::RuntimeLatencySummaries {
         crate::types::RuntimeLatencySummaries {
-            commit_sync: self.commit_latency_sync.summary(),
+            commit_strict: self.commit_latency_strict.summary(),
             commit_buffered: self.commit_latency_buffered.summary(),
             commit_best_effort: self.commit_latency_best_effort.summary(),
-            commit_cloud_async: self.commit_latency_cloud_async.summary(),
-            commit_cloud_strict: self.commit_latency_cloud_strict.summary(),
             point_read: self.point_read_latency.summary(),
             scan: self.scan_latency.summary(),
             flush: self.flush_latency.summary(),
@@ -1190,7 +1179,7 @@ mod tests {
         metrics.record_delete();
         metrics.record_get();
         metrics.record_range_scan();
-        metrics.record_commit_latency(CommitDurabilityKind::Sync, Duration::from_micros(11));
+        metrics.record_commit_latency(CommitDurabilityKind::Strict, Duration::from_micros(11));
         metrics.record_point_read_latency(Duration::from_micros(7));
         metrics.record_wal_append(128);
         metrics.record_wal_sync();
@@ -1210,7 +1199,7 @@ mod tests {
         assert_eq!(snap.merges, 0);
         assert_eq!(snap.gets, 1);
         assert_eq!(snap.range_scans, 1);
-        assert_eq!(snap.latency.commit_sync.count, 1);
+        assert_eq!(snap.latency.commit_strict.count, 1);
         assert_eq!(snap.latency.commit_buffered.count, 0);
         assert_eq!(snap.latency.point_read.count, 1);
         assert_eq!(snap.wal_appends, 1);

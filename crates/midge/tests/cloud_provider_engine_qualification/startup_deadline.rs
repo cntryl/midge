@@ -250,7 +250,7 @@ fn record_rows_and_verify(engine: &Engine) {
             )
             .unwrap();
     }
-    write.commit(WriteOptions::cloud_strict()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     verify_rows(engine);
 }

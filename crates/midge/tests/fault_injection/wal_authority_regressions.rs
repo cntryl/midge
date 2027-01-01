@@ -99,12 +99,12 @@ fn should_abort_predecessor_when_audit_child_is_requested() {
         .unwrap();
     put.put(b"J".to_vec(), b"predecessor-only".to_vec(), None)
         .unwrap();
-    put.commit(WriteOptions::cloud_async()).unwrap();
+    put.commit(WriteOptions::buffered()).unwrap();
     let mut delete = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     delete.delete(b"K".to_vec()).unwrap();
-    delete.commit(WriteOptions::cloud_async()).unwrap();
+    delete.commit(WriteOptions::buffered()).unwrap();
     // Assert: the parent requires this exact synced marker and process abort.
     assert_eq!(get(&engine, b"J"), Some(b"predecessor-only".to_vec()));
     crash::abort_at_trigger(SCENARIO, TRIGGER);
@@ -150,7 +150,7 @@ fn should_preserve_successor_strict_commits_when_predecessor_reopens_old_cache()
         .unwrap();
     tx.put(b"Q".to_vec(), b"successor-Q".to_vec(), None)
         .unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     assert_eq!(get(&engine, b"K"), Some(b"successor-K".to_vec()));
     assert_eq!(get(&engine, b"Q"), Some(b"successor-Q".to_vec()));
@@ -255,7 +255,7 @@ fn should_abort_before_local_retirement_when_substitute_child_is_requested() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     seed.put(b"seed".to_vec(), b"value".to_vec(), None).unwrap();
-    seed.commit(WriteOptions::cloud_strict()).unwrap();
+    seed.commit(WriteOptions::strict()).unwrap();
     std::thread::sleep(Duration::from_secs(10));
 
     // Assert: the parent requires this exact synced marker and process abort.

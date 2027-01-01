@@ -39,7 +39,7 @@ fn should_serve_routed_files_from_injected_root_when_opening_local_database() {
             .expect("begin");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
         engine
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
@@ -85,7 +85,7 @@ fn should_recover_synced_write_when_injected_root_is_in_memory() {
             .expect("begin");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
         engine
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
@@ -165,7 +165,7 @@ fn should_keep_named_path_empty_when_flushing_through_injected_root() {
     // Act
     let health = {
         let mut engine = Engine::open(options.clone()).expect("open");
-        flush_three_generations(&mut engine, WriteOptions::sync());
+        flush_three_generations(&mut engine, WriteOptions::strict());
         let health = engine
             .metrics()
             .get_runtime_metrics()
@@ -209,7 +209,7 @@ fn should_recover_compacted_data_when_injected_root_is_in_memory() {
         .expect("open options");
     {
         let mut engine = Engine::open(options.clone()).expect("open");
-        flush_three_generations(&mut engine, WriteOptions::sync());
+        flush_three_generations(&mut engine, WriteOptions::strict());
         engine
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
@@ -229,7 +229,7 @@ fn should_report_orphan_residue_when_injected_root_holds_unpublished_sst() {
     let named = tempfile::tempdir().expect("named directory");
     let served = tempfile::tempdir().expect("served directory");
     let mut engine = Engine::open(served_options(named.path(), served.path())).expect("open");
-    flush_three_generations(&mut engine, WriteOptions::sync());
+    flush_three_generations(&mut engine, WriteOptions::strict());
     std::fs::write(served.path().join("orphan.sst"), b"unpublished").expect("plant orphan");
 
     // Act
@@ -254,7 +254,7 @@ fn should_report_orphan_residue_when_injected_root_holds_unpublished_sst() {
 fn flush_restart_read(options: &OpenOptions) -> Vec<Option<Vec<u8>>> {
     {
         let mut engine = Engine::open(options.clone()).expect("open");
-        flush_three_generations(&mut engine, WriteOptions::cloud_strict());
+        flush_three_generations(&mut engine, WriteOptions::strict());
         engine
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
@@ -460,7 +460,7 @@ fn should_verify_injected_root_when_verifying_online() {
     let named = tempfile::tempdir().expect("named directory");
     let served = tempfile::tempdir().expect("served directory");
     let mut engine = Engine::open(served_options(named.path(), served.path())).expect("open");
-    flush_three_generations(&mut engine, WriteOptions::sync());
+    flush_three_generations(&mut engine, WriteOptions::strict());
 
     // Act
     let report = engine
@@ -482,7 +482,7 @@ fn should_back_up_served_root_when_root_is_injected() {
     let served = tempfile::tempdir().expect("served directory");
     let artifacts = tempfile::tempdir().expect("artifact directory");
     let mut engine = Engine::open(served_options(named.path(), served.path())).expect("open");
-    flush_three_generations(&mut engine, WriteOptions::sync());
+    flush_three_generations(&mut engine, WriteOptions::strict());
 
     // Act
     let manifest = engine.backup_to(
@@ -553,7 +553,7 @@ fn should_keep_sst_effects_inside_the_simulated_store_when_compacting() {
         .expect("open options");
     {
         let mut engine = Engine::open(options.clone()).expect("open");
-        flush_three_generations(&mut engine, WriteOptions::cloud_strict());
+        flush_three_generations(&mut engine, WriteOptions::strict());
         engine
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
@@ -599,7 +599,7 @@ fn commit_spilled_transaction(engine: &Engine) {
             .as_deref(),
         Some(&[7_u8; 512][..])
     );
-    tx.commit(WriteOptions::sync()).expect("commit");
+    tx.commit(WriteOptions::strict()).expect("commit");
 }
 
 #[test]
@@ -728,7 +728,7 @@ fn recover_every_power_loss(
         tx.put(key.to_vec(), value.to_vec(), None).expect("put");
         tx.commit(options).expect("commit");
     };
-    write(b"synced", b"value", WriteOptions::sync());
+    write(b"synced", b"value", WriteOptions::strict());
     let selected = device.files();
     write(b"buffered", tail, WriteOptions::buffered());
     device.process_crash();
@@ -848,7 +848,7 @@ fn should_not_read_unrelated_tables_when_publishing_a_local_flush() {
             .begin_tx(family, TransactionMode::ReadWrite)
             .expect("begin");
         tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
     };
     for (family, key) in [(&default, b"a"), (&default, b"b"), (&other, b"c")] {
         put(family.id(), key);

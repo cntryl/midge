@@ -25,14 +25,6 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn write_options(self) -> WriteOptions {
-        if matches!(self, Self::Local) {
-            WriteOptions::sync()
-        } else {
-            WriteOptions::cloud_strict()
-        }
-    }
-
     fn durability(self) -> &'static str {
         if matches!(self, Self::Local) {
             "sync"
@@ -206,7 +198,7 @@ impl Driver {
         Ok(())
     }
 
-    fn apply(&mut self, action: &Action, fixture: Fixture) -> MidgeResult<Observation> {
+    fn apply(&mut self, action: &Action) -> MidgeResult<Observation> {
         match action {
             Action::Begin(id) => {
                 self.transactions[usize::from(*id)] = Some(
@@ -239,7 +231,7 @@ impl Driver {
                 let tx = self.transactions[usize::from(*id)]
                     .take()
                     .expect("legal active slot");
-                tx.commit(fixture.backend.write_options())?;
+                tx.commit(WriteOptions::strict())?;
             }
             Action::Rollback(id) => self.transactions[usize::from(*id)]
                 .take()
@@ -355,7 +347,7 @@ pub fn execute(
             _ => {}
         }
         let actual = driver
-            .apply(action, fixture)
+            .apply(action)
             .map_err(|error| api_fail(step, action_name(action), &error, &counters))?;
         // Only successful accepted operations advance the oracle. An unexpected
         // API error fails the probe; it is not assumed to imply nonapplication.

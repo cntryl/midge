@@ -52,7 +52,7 @@ fn should_retain_an_oversized_cloud_record_when_repeated_flushes_cannot_upload_i
     let data = value(0, 7 * MIB / 4);
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(b"large".to_vec(), data.clone(), None)?;
-    tx.commit(WriteOptions::cloud_strict())?;
+    tx.commit(WriteOptions::strict())?;
 
     // Act
     let first = engine.flush_cf(&family);
@@ -99,7 +99,7 @@ fn should_acknowledge_a_later_strict_commit_while_cloud_flush_verifies_hot_key_v
     for version in 0..1024_u32 {
         seed.put(b"hot".to_vec(), version.to_le_bytes().to_vec(), None)?;
     }
-    seed.commit(WriteOptions::cloud_strict())?;
+    seed.commit(WriteOptions::strict())?;
     let (entered, checking) = crossbeam::channel::bounded(1);
     let (release, resume) = crossbeam::channel::bounded(1);
     fail::cfg_callback(CHECK, move || {
@@ -119,7 +119,7 @@ fn should_acknowledge_a_later_strict_commit_while_cloud_flush_verifies_hot_key_v
             let result = (|| {
                 let mut later = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
                 later.put(b"later".to_vec(), b"sealed".to_vec(), None)?;
-                later.commit(WriteOptions::cloud_strict())
+                later.commit(WriteOptions::strict())
             })();
             let _ = done.send(result);
         });
@@ -177,7 +177,7 @@ fn should_publish_a_cloud_flush_when_staging_leaves_no_budget_for_coverage() -> 
     let family = engine.get_column_family("default").expect("default family");
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::cloud_strict())?;
+    tx.commit(WriteOptions::strict())?;
     // Outlasts the budget that staging started with.
     let delay = format!(
         "sleep({})",

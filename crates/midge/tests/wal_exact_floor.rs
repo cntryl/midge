@@ -69,7 +69,7 @@ fn commit_sync(engine: &Engine, key: &[u8]) {
         .expect("transaction");
     tx.put(key.to_vec(), b"acknowledged".to_vec(), None)
         .expect("put");
-    tx.commit(WriteOptions::sync()).expect("sync commit");
+    tx.commit(WriteOptions::strict()).expect("sync commit");
 }
 
 #[test]

@@ -515,7 +515,7 @@ fn should_exit_after_cloud_durable_spilled_transaction_in_child() {
     // Act
     tx.put(b"spilled".to_vec(), spilled_value(), None)
         .expect("spill value larger than transaction pool");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("accept cloud durable spilled transaction");
 
     // Assert
@@ -656,7 +656,7 @@ fn should_flush_admitted_large_value_when_memtable_target_is_small() {
         .expect("write");
     tx.put(b"large".to_vec(), payload.clone(), None)
         .expect("large put");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("cloud acknowledgment");
 
     // Act
@@ -696,7 +696,7 @@ fn should_exit_after_runtime_flush_uploads_sst_in_child() {
         .expect("write");
     tx.put(b"before-crash".to_vec(), value(1), None)
         .expect("put");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("cloud acknowledgment");
     fail::cfg_callback("midge::flush_worker::after_cloud_sst_upload", || {
         std::process::exit(75);
@@ -742,7 +742,7 @@ fn should_not_reuse_flush_sst_name_when_crash_follows_remote_upload() {
         .expect("write");
     tx.put(b"after-crash".to_vec(), value(2), None)
         .expect("put");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("cloud acknowledgment");
     engine
         .flush_cf(&cf)
@@ -797,7 +797,7 @@ fn incompressible(len: usize) -> Vec<u8> {
 fn commit_one(engine: &Engine, key: &[u8], value: Vec<u8>) -> crate::MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value, None)?;
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
 }
 
 #[test]

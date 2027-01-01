@@ -56,7 +56,7 @@ fn should_recover_across_many_timely_requests_when_open_has_no_deadline() -> Mid
     for index in 0_u8..8 {
         let mut write = seed.begin_tx(0, TransactionMode::ReadWrite)?;
         write.put(vec![index], vec![index; 512], None)?;
-        write.commit(WriteOptions::cloud_strict())?;
+        write.commit(WriteOptions::strict())?;
     }
     cloud.crash(seed);
     cloud.private = CrashDevice::new();
@@ -131,7 +131,7 @@ fn should_expire_an_unadmitted_cloud_grant_when_selected_view_installation_fails
     let cf = seed.get_column_family("default").unwrap();
     let mut write = seed.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     write.put(b"selected".to_vec(), b"value".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())?;
+    write.commit(WriteOptions::strict())?;
     seed.flush_cf(&cf)?;
     seed.shutdown(TIMEOUT)?;
     drop(seed);
@@ -190,7 +190,7 @@ fn should_skip_selected_wal_reads_for_a_fresh_cache_while_the_grant_is_live() ->
     let incumbent = Engine::open(options(&cloud)?)?;
     let mut write = incumbent.begin_tx(0, TransactionMode::ReadWrite)?;
     write.put(b"wal-only".to_vec(), b"acknowledged".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())?;
+    write.commit(WriteOptions::strict())?;
     cloud.private = CrashDevice::new();
     clock.0.store(lease_boundary, Ordering::Relaxed);
     let before = cloud.objects.image();
@@ -234,7 +234,7 @@ fn should_reduce_selected_wal_range_requests_when_the_recovery_window_is_larger(
     let value = vec![17; 240 * 1024];
     let mut write = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     write.put(b"range".to_vec(), value.clone(), None)?;
-    let through = write.commit_with_sequence(WriteOptions::cloud_strict())?;
+    let through = write.commit_with_sequence(WriteOptions::strict())?;
     cloud.crash(writer);
     let image = cloud.objects.image();
 
@@ -317,7 +317,7 @@ fn failed_checkpoint_unlink(path: &Path) -> MidgeResult<(CloudRestart, String)> 
     let writer = Engine::open(cloud.options(path).build()?)?;
     let mut tx = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(b"scratch".to_vec(), vec![17; 240 * 1024], None)?;
-    let through = tx.commit_with_sequence(WriteOptions::cloud_strict())?;
+    let through = tx.commit_with_sequence(WriteOptions::strict())?;
     cloud.crash(writer);
     let observer = Arc::new(BlockCheckpointUnlink {
         private: cloud.private.clone(),
@@ -455,7 +455,7 @@ fn should_recover_every_accepted_large_key_when_cloud_strict_crashes_before_flus
     txn.put(key.clone(), b"v".to_vec(), None)?;
 
     // Act
-    let committed = txn.commit_with_sequence(WriteOptions::cloud_strict());
+    let committed = txn.commit_with_sequence(WriteOptions::strict());
     let after = writer.cloud_durable_sequence()?;
     cloud.crash(writer);
 
@@ -511,7 +511,7 @@ fn should_refuse_checkpoint_staging_when_recovered_private_wal_uses_the_remainin
     let value = vec![17; 224 * 1024];
     let mut tx = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value.clone(), None)?;
-    tx.commit(WriteOptions::cloud_async())?;
+    tx.commit(WriteOptions::buffered())?;
     cloud.crash(writer);
     let retained: u64 = cloud
         .private
@@ -578,7 +578,7 @@ fn should_replay_a_large_accepted_row_when_it_uses_most_of_one_checkpoint() -> M
     let value = vec![17; 240 * 1024];
     let mut txn = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     txn.put(b"large".to_vec(), value.clone(), None)?;
-    let sequence = txn.commit_with_sequence(WriteOptions::cloud_strict())?;
+    let sequence = txn.commit_with_sequence(WriteOptions::strict())?;
     cloud.crash(writer);
 
     // Act
@@ -615,7 +615,7 @@ fn should_refuse_an_unreplayable_commit_when_checkpoint_memory_is_explicit() -> 
     txn.put(b"large".to_vec(), vec![7; 300 * 1024], None)?;
 
     // Act
-    let result = txn.commit(WriteOptions::cloud_strict());
+    let result = txn.commit(WriteOptions::strict());
     let after = writer.cloud_durable_sequence()?;
     writer.shutdown(TIMEOUT)?;
 
@@ -660,7 +660,7 @@ fn assert_retriable_with_larger_budget(size: usize) -> MidgeResult<()> {
     let mut txn = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     let value = vec![7; size];
     txn.put(b"large".to_vec(), value.clone(), None)?;
-    txn.commit(WriteOptions::cloud_strict())?;
+    txn.commit(WriteOptions::strict())?;
     cloud.crash(engine);
     let before = cloud.objects.image();
     let control = cloud.objects.object("midge_primary_lease.json").unwrap();
@@ -704,7 +704,7 @@ fn should_stream_complete_transactions_when_the_tail_exceeds_replay_memtable_spa
     for index in 0..12_u8 {
         let mut txn = writer.begin_tx(0, TransactionMode::ReadWrite)?;
         txn.put(vec![index], vec![index; 160 * 1024], None)?;
-        through = txn.commit_with_sequence(WriteOptions::cloud_strict())?;
+        through = txn.commit_with_sequence(WriteOptions::strict())?;
     }
     cloud.crash(writer);
     let small = cloud

@@ -231,7 +231,7 @@ fn commit_rotation_value(engine: &Engine, cf_id: ColumnFamilyId, ordinal: usize,
             .expect("begin rotation transaction");
         tx.put(key.clone(), value.clone(), None)
             .expect("put rotation value");
-        match tx.commit(WriteOptions::sync()) {
+        match tx.commit(WriteOptions::strict()) {
             Ok(()) => return,
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 assert!(
@@ -370,7 +370,7 @@ fn writer_workload(
         tx.put(key, value, None)
             .expect("put durability latency value");
         let commit_started_at = Instant::now();
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit durability latency transaction");
         commit_latencies_us
             .push(u64::try_from(commit_started_at.elapsed().as_micros()).unwrap_or(u64::MAX));

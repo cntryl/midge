@@ -326,16 +326,12 @@ pub struct WalSyncPhaseMetricsSnapshot {
 /// increment per record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RuntimeLatencySummaries {
-    /// `WriteOptions::sync()` commits, from `commit()` entry to return.
-    pub commit_sync: crate::common::LatencySummary,
-    /// `WriteOptions::buffered()` and `WriteOptions::cloud_buffered()` commits.
+    /// `WriteOptions::strict()` commits, from `commit()` entry to return.
+    pub commit_strict: crate::common::LatencySummary,
+    /// `WriteOptions::buffered()` commits.
     pub commit_buffered: crate::common::LatencySummary,
     /// `WriteOptions::best_effort()` commits.
     pub commit_best_effort: crate::common::LatencySummary,
-    /// `WriteOptions::cloud_async()` commits.
-    pub commit_cloud_async: crate::common::LatencySummary,
-    /// `WriteOptions::cloud_strict()` commits.
-    pub commit_cloud_strict: crate::common::LatencySummary,
     /// `Transaction::get`, write set and snapshot included. Sampled: one read
     /// in sixteen per thread is timed, so `count` is the sample count, not the
     /// read count; the percentiles describe the whole population.

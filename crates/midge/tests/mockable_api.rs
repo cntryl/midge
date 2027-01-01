@@ -90,7 +90,7 @@ fn write_and_read<E: EngineApi>(engine: &E) -> MidgeResult<Vec<(Bytes, Bytes)>> 
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
     assert_eq!(tx.get(b"key")?.as_deref(), Some(b"value".as_slice()));
     let rows = tx.scan(&Query::new())?.try_collect()?;
-    tx.commit(WriteOptions::sync())?;
+    tx.commit(WriteOptions::strict())?;
     let tx = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
     assert_eq!(tx.get(b"key")?.as_deref(), Some(b"value".as_slice()));
     tx.rollback()?;
@@ -144,7 +144,7 @@ fn should_preserve_scan_reductions_when_using_generic_transactions() {
         for (key, value) in [(b"p:b", 3), (b"q:a", 9), (b"p:a", 2), (b"p:c", 5)] {
             writer.put(key.to_vec(), vec![value], None)?;
         }
-        writer.commit(WriteOptions::sync())?;
+        writer.commit(WriteOptions::strict())?;
         let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         let prefix = Query::new().prefix(Bytes::from_static(b"p:"));
         let missing = Query::new().prefix(Bytes::from_static(b"missing"));
@@ -231,7 +231,7 @@ fn write_through_object(engine: &dyn cntryl_midge::DynEngine) -> MidgeResult<()>
     let family = engine.get_column_family("default").expect("default family");
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(b"dynamic".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
 }
 
 #[test]
@@ -286,14 +286,14 @@ where
 
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.insert(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())?;
+    tx.commit(WriteOptions::strict())?;
 
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.set_conflict_policy(ConflictPolicy::AbortOnWriteConflict);
     assert_eq!(tx.conflict_policy(), ConflictPolicy::AbortOnWriteConflict);
     tx.assert_value(b"key".to_vec(), Some(b"value".to_vec()))?;
     tx.delete_range(b"a".to_vec(), b"z".to_vec())?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
 }
 
 #[test]

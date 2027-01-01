@@ -155,7 +155,7 @@ impl Campaign {
             None,
         )
         .expect("seed value");
-        tx.commit(WriteOptions::cloud_strict())
+        tx.commit(WriteOptions::strict())
             .expect("seed cloud acknowledgment");
         engine.flush_cf(&cf).expect("publish seed SST");
         let seed = super::super::sqrzl_selected_root(&provider, &self.prefix);
@@ -172,7 +172,7 @@ impl Campaign {
                 tx.put(key(index), value(index, self.profile.value_bytes), None)
                     .expect("backlog value");
             }
-            tx.commit(WriteOptions::cloud_strict())
+            tx.commit(WriteOptions::strict())
                 .expect("backlog cloud acknowledgment");
             index += batch;
         }

@@ -23,7 +23,7 @@ Code that builds these errors, for example in a test double, uses
 `MidgeError::resource_limit(reason, message)`.
 
 ```rust,ignore
-match tx.commit(WriteOptions::sync()) {
+match tx.commit(WriteOptions::strict()) {
     Err(MidgeError::WriteStall(stall)) if stall.reason().can_clear() => {
         // Wait, rebuild the transaction and commit again.
     }

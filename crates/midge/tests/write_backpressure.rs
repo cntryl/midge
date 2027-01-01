@@ -16,7 +16,7 @@ fn write(engine: &Engine, ordinal: u32) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeRes
                 None,
             )?;
         }
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
     };
     let limited = || -> MidgeResult<u64> {
         Ok(engine
@@ -274,7 +274,7 @@ fn should_clear_dropped_family_debt_while_an_old_snapshot_pins_its_ssts() -> Mid
     for ordinal in 0_u32..4 {
         let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-        tx.commit(WriteOptions::sync())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&family)?;
     }
     let snapshot = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
@@ -310,7 +310,7 @@ fn should_clear_dropped_family_debt_while_an_old_snapshot_pins_its_ssts() -> Mid
 #[test]
 fn should_clear_aggregate_memtable_pressure_when_local_writers_go_idle() -> MidgeResult<()> {
     let directory = tempfile::tempdir()?;
-    verify_idle_aggregate_pressure(OpenOptions::local(directory.path()), WriteOptions::sync())
+    verify_idle_aggregate_pressure(OpenOptions::local(directory.path()), WriteOptions::strict())
 }
 
 #[test]
@@ -321,7 +321,7 @@ fn should_clear_aggregate_memtable_pressure_when_cloud_writers_go_idle() -> Midg
         .local_storage_budget(128 * 1024 * 1024);
 
     // Act
-    let outcome = verify_idle_aggregate_pressure(options, WriteOptions::cloud_strict());
+    let outcome = verify_idle_aggregate_pressure(options, WriteOptions::strict());
 
     // Assert
     outcome.expect("cloud writes should resume and acknowledged values should survive reopen");
@@ -452,7 +452,7 @@ fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64)
                 index.to_be_bytes().to_vec(),
                 None,
             )?;
-            tx.commit(WriteOptions::sync())
+            tx.commit(WriteOptions::strict())
         };
         match commit() {
             Ok(()) => {}
@@ -588,7 +588,7 @@ fn should_keep_every_family_writable_when_an_idle_cloud_reader_outlives_a_flush(
     verify_idle_reader_keeps_writes_open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "idle-reader")
             .local_storage_budget(256 * 1024 * 1024),
-        WriteOptions::cloud_async(),
+        WriteOptions::buffered(),
         512 << 10,
     );
 }

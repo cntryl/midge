@@ -87,7 +87,7 @@ fn seed(engine: &Engine) {
                     .put(row.to_be_bytes().to_vec(), value(row, batch), None)
                     .unwrap();
             }
-            write.commit(WriteOptions::cloud_strict()).unwrap();
+            write.commit(WriteOptions::strict()).unwrap();
         }
         engine.flush_cf(&cf).unwrap();
     }

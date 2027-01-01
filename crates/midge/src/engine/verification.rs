@@ -534,7 +534,7 @@ mod tests {
             let family = engine.get_column_family("default").unwrap();
             let mut tx = engine.begin_tx(family.id(), crate::TransactionMode::ReadWrite)?;
             tx.put(b"k".to_vec(), b"v".to_vec(), None)?;
-            tx.commit(crate::WriteOptions::sync())?;
+            tx.commit(crate::WriteOptions::strict())?;
             engine.flush_cf(&family)?;
             let verified = StorageVerifier::verify_path(directory.path())?;
             assert!(verified.authoritative && verified.data_blocks_verified > 0);

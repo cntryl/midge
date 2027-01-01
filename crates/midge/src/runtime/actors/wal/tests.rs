@@ -1993,7 +1993,7 @@ fn should_exit_after_flushing_partly_applied_spilled_transaction_in_child() {
 
     // Act: the strict commit is durably logged, but only `first` reaches the
     // memtable; a manual flush then persists that partial memtable before restart.
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::spilled_apply_op");
     assert!(may_be_applied_on_restart(&commit), "{commit:?}");
     let flushed = engine.flush_cf(&family);
@@ -2094,7 +2094,7 @@ fn should_exit_after_writing_to_partly_applied_family_in_child() {
         .expect("spill second");
     fail::cfg("midge::wal::spilled_apply_op", "1*off->return")
         .expect("fail the second post-commit apply");
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::spilled_apply_op");
     assert!(may_be_applied_on_restart(&commit), "{commit:?}");
 
@@ -2112,7 +2112,7 @@ fn should_exit_after_writing_to_partly_applied_family_in_child() {
         b"best-effort",
         crate::WriteOptions::best_effort(),
     );
-    let sync_same = put_one(&engine, &family, b"sync", crate::WriteOptions::sync());
+    let sync_same = put_one(&engine, &family, b"sync", crate::WriteOptions::strict());
     let flushed = engine.flush_cf(&family);
     let fresh = engine
         .begin_tx(family.id(), crate::TransactionMode::ReadOnly)
@@ -2210,7 +2210,7 @@ fn should_exit_after_rejecting_writes_beside_large_partly_applied_family_in_chil
     }
     fail::cfg("midge::wal::spilled_apply_op", "3*off->return")
         .expect("fail the fourth post-commit apply");
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::spilled_apply_op");
     assert!(may_be_applied_on_restart(&commit), "{commit:?}");
 
@@ -2303,7 +2303,7 @@ fn should_exit_after_flushing_past_failed_strict_sync_in_child() {
             .expect("stage failed key");
     }
     fail::cfg("midge::wal::inject_no_space_on_sync", "return").expect("fail the strict sync");
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::inject_no_space_on_sync");
     assert!(
         matches!(commit, Err(MidgeError::OutcomeUnknown(_))),

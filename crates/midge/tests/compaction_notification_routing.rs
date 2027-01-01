@@ -17,7 +17,8 @@ fn write_generations(engine: &Engine) {
             )
             .expect("stage exact value");
         }
-        tx.commit(WriteOptions::sync()).expect("commit generation");
+        tx.commit(WriteOptions::strict())
+            .expect("commit generation");
         engine.flush_cf(&cf).expect("publish generation");
     }
 }

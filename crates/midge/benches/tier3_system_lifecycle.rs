@@ -55,11 +55,7 @@ fn run_flush_cycle(ctx: &mut StressContext, scenario: &'static str, mode: &'stat
                     panic!("{mode} batch {batch} put offset {offset} failed: {error}")
                 });
             }
-            let write_options = if mode == "cloud" {
-                WriteOptions::cloud_async()
-            } else {
-                WriteOptions::buffered()
-            };
+            let write_options = WriteOptions::buffered();
             tx.commit(write_options)
                 .unwrap_or_else(|error| panic!("{mode} batch {batch} commit failed: {error}"));
             engine

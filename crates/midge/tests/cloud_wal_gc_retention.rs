@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 fn put(engine: &Engine, cf: u32, key: &[u8], value: &[u8]) -> u64 {
     let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite).unwrap();
     tx.put(key.to_vec(), value.to_vec(), None).unwrap();
-    tx.commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap()
+    tx.commit_with_sequence(WriteOptions::strict()).unwrap()
 }
 
 #[test]
@@ -32,9 +31,7 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
         .begin_tx(data.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.delete(b"deleted".to_vec()).unwrap();
-    let deleted = tx
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
     engine.flush_cf(&data).unwrap();
     engine.compact_all().unwrap();
     assert!(
@@ -291,9 +288,7 @@ fn retention_control(range: bool) {
         tx.delete(b"deleted-a".to_vec()).unwrap();
         tx.delete(b"deleted-b".to_vec()).unwrap();
     }
-    let deleted = tx
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
     engine.flush_cf(&data).unwrap();
     let original = selected_cloud_root(root);
     assert!(original.wal.is_some());
@@ -498,7 +493,7 @@ fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
         .unwrap();
     deletion.delete(b"deleted".to_vec()).unwrap();
     let deleted = deletion
-        .commit_with_sequence(WriteOptions::cloud_strict())
+        .commit_with_sequence(WriteOptions::strict())
         .unwrap();
     assert!(engine
         .metrics()
@@ -602,9 +597,7 @@ fn should_collect_tombstones_while_unrelated_family_keeps_wal_pinned() {
         tx.delete(point.as_bytes().to_vec()).unwrap();
         tx.delete_range(range.as_bytes().to_vec(), end.as_bytes().to_vec())
             .unwrap();
-        let deleted = tx
-            .commit_with_sequence(WriteOptions::cloud_strict())
-            .unwrap();
+        let deleted = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
         engine.flush_cf(&data).unwrap();
         let original = selected_cloud_root(root);
         assert!(original.wal.is_some());

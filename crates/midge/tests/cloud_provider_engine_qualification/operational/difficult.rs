@@ -112,7 +112,7 @@ fn write_generation(
         let start = if round.is_multiple_of(2) { 8 } else { 16 };
         tx.delete_range(vec![start], vec![start + 8])
             .expect("range tombstone");
-        match tx.commit(WriteOptions::cloud_strict()) {
+        match tx.commit(WriteOptions::strict()) {
             Ok(()) => break,
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 progress.report_wait(engine, "difficult write admission");

@@ -20,7 +20,7 @@ fn should_finish_cold_read_when_shared_memory_is_released() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
@@ -72,7 +72,7 @@ fn should_finish_cold_read_when_second_engine_fills_then_leaves_shared_memory() 
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
@@ -168,7 +168,7 @@ fn should_report_read_memory_when_other_work_holds_the_ceiling() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);

@@ -59,7 +59,7 @@ fn should_release_actual_engine_lease_when_retained_checkpoint_metrics_outlive_s
     }
 
     // Act: strict acknowledgement, actual worker publication, shutdown and same-path reacquisition.
-    transaction.commit(WriteOptions::sync()).unwrap();
+    transaction.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&family).unwrap();
     verify(&engine);
     engine.shutdown(Duration::from_secs(30)).unwrap();

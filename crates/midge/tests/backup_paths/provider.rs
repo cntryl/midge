@@ -32,7 +32,7 @@ fn restored_provider_copy(cache: &Path) -> MidgeResult<SimulatedObjectStore> {
     for key in [b"table", b"later"] {
         let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), b"committed".to_vec(), None)?;
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
         if key == b"table" {
             engine.flush_cf(&family)?;
         }

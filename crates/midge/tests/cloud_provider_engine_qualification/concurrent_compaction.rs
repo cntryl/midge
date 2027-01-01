@@ -109,7 +109,7 @@ fn should_backpressure_oversized_sqrzl_rewrite_when_staging_cannot_hold_both_cop
         write
             .put(b"overlap".to_vec(), vec![generation], None)
             .unwrap();
-        write.commit(WriteOptions::cloud_strict()).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         source.flush_cf(&family).unwrap();
     }
     source.shutdown(WAIT).unwrap();
@@ -170,7 +170,7 @@ fn seed_rewrite(engine: &Engine, family: &ColumnFamilyHandle) {
         write.put(vec![index], vec![index; 4096], None).unwrap();
         // Overlapping source ranges force a rewrite instead of a manifest move.
         write.put(b"overlap".to_vec(), vec![index], None).unwrap();
-        write.commit(WriteOptions::cloud_strict()).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(family).unwrap();
     }
 }

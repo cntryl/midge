@@ -19,7 +19,7 @@ cargo add cntryl-midge
 ```
 
 This example opens a local database in `./db`, writes a key-value pair, and
-reads the value back in a new transaction. With `WriteOptions::sync()`, the
+reads the value back in a new transaction. With `WriteOptions::strict()`, the
 commit waits for Midge to sync the local write-ahead log to disk.
 
 ```rust
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut write = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     write.put(b"hello".to_vec(), b"world".to_vec(), None)?;
-    write.commit(WriteOptions::sync())?;
+    write.commit(WriteOptions::strict())?;
 
     let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     assert_eq!(read.get(b"hello")?, Some(Bytes::from_static(b"world")));

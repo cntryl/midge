@@ -44,7 +44,7 @@ fn write_until_manifest_spans_pages(engine: &Engine, crashed: &AtomicBool) -> Ve
             .put(key(round), value(round), None)
             .expect("put");
         transaction
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("sync before the next catalog edit");
         acknowledged.push(round);
         // Grow the catalog independently of the L0 admission limit.

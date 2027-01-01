@@ -115,7 +115,7 @@ fn acknowledge_flushed_batches(engine: &Engine) -> MidgeResult<Vec<Row>> {
         }
         // The shared key requires a physical merge instead of a legal move.
         write.put(OVERLAP_ANCHOR.to_vec(), batch.to_be_bytes().to_vec(), None)?;
-        write.commit(WriteOptions::cloud_strict())?;
+        write.commit(WriteOptions::strict())?;
         acknowledged.extend(rows);
         engine.flush_cf(&cf)?;
     }
@@ -369,7 +369,7 @@ fn should_hold_overlapping_publications_for_crash_parent() {
             None,
         )
         .unwrap();
-    write.commit(WriteOptions::cloud_strict()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
     let marker = root.with_extension("overlap");
     let outputs: Vec<String> = std::fs::read_dir(root.join("cache"))
         .unwrap()

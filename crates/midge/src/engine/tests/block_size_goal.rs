@@ -15,7 +15,7 @@ fn put_noise(engine: &Engine, family: u32) {
             .collect();
         tx.put(index.to_be_bytes().to_vec(), value, None).unwrap();
     }
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
 }
 
 #[test]

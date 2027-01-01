@@ -8,9 +8,9 @@ This page is intentionally only a pointer. If another guide disagrees with the
 contract, treat the contract, Rust API documentation, and recovery tests as the
 authorities.
 
-`WriteOptions::cloud_buffered()` returns after cloud WAL append and visibility.
-`WriteOptions::cloud_async()` waits for local WAL sync and its durable recovery
-boundary. `WriteOptions::cloud_strict()` waits for cloud publication. These
+`WriteOptions::buffered()` returns after cloud WAL append and visibility.
+`WriteOptions::buffered()` waits for local WAL sync and its durable recovery
+boundary. `WriteOptions::strict()` waits for cloud publication. These
 options apply to cloud-backed storage. Use `sync()` or `buffered()` on local
 storage. The durability contract also covers empty and read-only transactions.
 

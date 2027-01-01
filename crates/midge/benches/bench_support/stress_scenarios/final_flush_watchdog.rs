@@ -106,7 +106,7 @@ fn open_fixture_engine(
             .expect("append real deterministic fixture row");
     }
     transaction
-        .commit(WriteOptions::cloud_async())
+        .commit(WriteOptions::buffered())
         .expect("acknowledge actual fixture transaction");
     artifacts.attempts = 1;
     artifacts.acknowledged = 1;

@@ -85,13 +85,13 @@ fn should_abort_at_native_wal_recovery_boundary_in_child() {
             .is_ok_and(|mut entries| entries.next().is_some()),
         mode == "split",
     );
-    txn.commit(WriteOptions::cloud_strict()).unwrap();
+    txn.commit(WriteOptions::strict()).unwrap();
     if mode == "independent" {
         let mut tail = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         let last = ROWS + 1;
         tail.put(last.to_be_bytes().to_vec(), value(last), None)
             .unwrap();
-        tail.commit(WriteOptions::cloud_strict()).unwrap();
+        tail.commit(WriteOptions::strict()).unwrap();
     }
     crash::abort_at_trigger(&mode, ACKNOWLEDGED);
 }

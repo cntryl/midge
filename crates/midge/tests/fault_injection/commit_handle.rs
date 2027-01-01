@@ -71,7 +71,7 @@ impl Uploads {
 fn submit(engine: &Engine, key: u32) -> MidgeResult<CommitHandle> {
     let mut tx = engine.begin_tx(default_cf(engine).id(), TransactionMode::ReadWrite)?;
     tx.put(key.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.submit(WriteOptions::cloud_strict())
+    tx.submit(WriteOptions::strict())
 }
 
 fn answer(handle: &mut CommitHandle) -> MidgeResult<u64> {
@@ -136,7 +136,7 @@ fn should_finish_the_upload_when_the_handle_is_never_polled_or_dropped() -> Midg
     uploads.release();
     let mut tx = engine.begin_tx(default_cf(&engine).id(), TransactionMode::ReadWrite)?;
     tx.put(b"last".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::cloud_strict())?;
+    tx.commit(WriteOptions::strict())?;
     fail::remove(UPLOAD);
     engine.shutdown(HANG_LIMIT)?;
     drop(unpolled);
@@ -304,7 +304,7 @@ fn should_keep_submission_order_when_an_earlier_commit_is_still_checking() -> Mi
     let other = engine.create_column_family("other")?;
     let mut seed = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     seed.put(b"seed".to_vec(), b"value".to_vec(), None)?;
-    seed.commit(WriteOptions::sync())?;
+    seed.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let (entered_tx, entered) = crossbeam::channel::unbounded();
     let (release, resume) = crossbeam::channel::bounded::<()>(0);
@@ -322,11 +322,11 @@ fn should_keep_submission_order_when_an_earlier_commit_is_still_checking() -> Mi
     unrelated.put(b"last".to_vec(), b"elsewhere".to_vec(), None)?;
 
     // Act
-    let mut checked = checked.submit(WriteOptions::sync())?;
+    let mut checked = checked.submit(WriteOptions::strict())?;
     entered.recv_timeout(HANG_LIMIT).expect("check held");
-    let mut plain = plain.submit(WriteOptions::sync())?;
+    let mut plain = plain.submit(WriteOptions::strict())?;
     // Another family does not wait for the held check.
-    answer(&mut unrelated.submit(WriteOptions::sync())?)?;
+    answer(&mut unrelated.submit(WriteOptions::strict())?)?;
     let overtook = plain.wait(SHORT_WAIT);
     drop(release);
     let first = answer(&mut checked)?;

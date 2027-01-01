@@ -66,8 +66,7 @@ fn cold_engine(dir: &Path, store: &SimulatedObjectStore) -> Engine {
                 let global = sst * KEYS_PER_SST + chunk * KEYS_PER_COMMIT + index;
                 tx.put(key(global), value(global), None).expect("put");
             }
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            tx.commit(WriteOptions::strict()).expect("cloud commit");
         }
         engine.flush_cf(&cf).expect("flush");
     }
@@ -273,8 +272,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
                 for index in first + offset..first + offset + KEYS_PER_COMMIT {
                     tx.put(key(index), value(index), None).expect("put");
                 }
-                tx.commit(WriteOptions::cloud_strict())
-                    .expect("cloud commit");
+                tx.commit(WriteOptions::strict()).expect("cloud commit");
             }
             engine.flush_cf(&cf).expect("flush");
         }
@@ -304,7 +302,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .expect("write transaction");
     tx.put(key(usize::MAX / 2), value(7), None).expect("put");
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
         .expect("commit with a full cache");
     engine.flush_cf(&cf).expect("flush with a full cache");
 

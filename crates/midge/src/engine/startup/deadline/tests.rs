@@ -237,7 +237,7 @@ fn should_keep_actual_ready_engine_when_acceptance_wins_before_cancellation() {
     write
         .put(b"acknowledged".to_vec(), b"value".to_vec(), None)
         .unwrap();
-    write.commit(WriteOptions::sync()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(5)).unwrap();
     let released_first_owner = store.read_current().unwrap();

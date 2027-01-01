@@ -43,20 +43,20 @@ fn should_abort_in_child_process_when_remote_wal_is_selected() {
             &engine,
             b"strict-remote-key",
             b"strict-remote-value",
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
         ),
         PREFIX => {
             put_default(
                 &engine,
                 b"prefix-key",
                 b"prefix-value",
-                WriteOptions::cloud_strict(),
+                WriteOptions::strict(),
             );
             put_default(
                 &engine,
                 b"truncated-key",
                 b"truncated-value",
-                WriteOptions::cloud_strict(),
+                WriteOptions::strict(),
             );
         }
         RANGE => write_range_deletion(&engine),
@@ -99,7 +99,7 @@ fn should_ignore_a_torn_unselected_root_when_reopening_after_publication() {
         .join("cloud_store/roots")
         .join(hex::encode(old.identity().unwrap()));
     let mut bytes = fs::read(&superseded).expect("old root");
-    put_default(&engine, b"committed", b"kept", WriteOptions::cloud_strict());
+    put_default(&engine, b"committed", b"kept", WriteOptions::strict());
     shutdown_test_engine(engine);
     let selected = selected_cloud_root(&db_path);
     assert!(selected.generation > old.generation);
@@ -159,7 +159,7 @@ fn should_retire_the_private_prefix_when_its_shared_upload_is_confirmed() {
         &engine,
         b"cloud-pruned-local-wal",
         b"remote-wal-value",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     let metrics = engine
         .metrics()
@@ -250,7 +250,7 @@ fn should_ignore_reintroduced_manifest_covered_remote_wal_after_restart() {
         &engine,
         b"restart-prune-key",
         b"restart-prune-value",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     let retained_segments = wait_for_remote_wal_count_at_least(&remote_wal_dir, 1)
         .into_iter()
@@ -304,26 +304,26 @@ fn write_range_deletion(engine: &Engine) {
         engine,
         b"range-10",
         b"covered-before-delete",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     put_default(
         engine,
         b"range-15",
         b"covered-before-delete",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     put_default(
         engine,
         b"range-25",
         b"outside-delete-range",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     let mut tx = engine
         .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
         .expect("begin delete-range tx");
     tx.delete_range(b"range-10".to_vec(), b"range-20".to_vec())
         .expect("delete range");
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
         .expect("commit delete range");
 }
 
@@ -362,21 +362,21 @@ fn flush_one_family(engine: &Engine, db_path: &Path) {
         &default_cf,
         b"default-buffered",
         b"default-value",
-        WriteOptions::cloud_async(),
+        WriteOptions::buffered(),
     );
     put_cf(
         engine,
         &other_cf,
         b"other-buffered",
         b"other-value",
-        WriteOptions::cloud_async(),
+        WriteOptions::buffered(),
     );
     put_cf(
         engine,
         &default_cf,
         b"default-strict",
         b"default-strict-value",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     assert!(
         !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
@@ -421,7 +421,7 @@ fn write_after_retirement(engine: &Engine, db_path: &Path) {
         engine,
         b"covered-before-partial-cleanup",
         b"covered-value",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     assert!(
         !wait_for_remote_wal_count_at_least(&remote_wal_dir, 1).is_empty(),
@@ -437,7 +437,7 @@ fn write_after_retirement(engine: &Engine, db_path: &Path) {
         engine,
         b"retained-after-partial-cleanup",
         b"retained-value",
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     );
     let selected = selected_cloud_root(db_path);
     assert!(selected.anchor_sequence >= sequence);
@@ -469,30 +469,6 @@ fn should_recover_partial_remote_wal_cleanup_given_mixed_flush_state_when_reopen
         "later unflushed data should recover from the retained remote WAL"
     );
     shutdown_test_engine(reopened);
-}
-
-#[test]
-fn should_reject_sync_buffered_options_given_cloud_storage_when_committing() {
-    // Arrange
-    let opts = opts_for_mode("cloud");
-    let engine = Engine::open(opts.clone().to_open_options()).expect("open cloud engine");
-
-    // Act
-    let default_cf = default_cf(&engine);
-    let mut tx = engine
-        .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
-        .expect("begin write tx");
-    tx.put(b"sync-local-only".to_vec(), b"sync-value".to_vec(), None)
-        .expect("put sync-local-only value");
-    let error = tx
-        .commit(WriteOptions::sync())
-        .expect_err("sync() should be rejected for cloud-backed storage");
-
-    // Assert
-    assert!(
-        matches!(error, MidgeError::InvalidArgument(message) if message.contains("local-only"))
-    );
-    shutdown_test_engine(engine);
 }
 
 #[test]

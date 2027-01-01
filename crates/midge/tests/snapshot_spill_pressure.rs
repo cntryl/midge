@@ -75,7 +75,7 @@ fn seed_rows(engine: &Engine, cf: &ColumnFamilyHandle) -> BTreeMap<Vec<u8>, Vec<
             if i < 8 { Some(1) } else { None },
         )
         .unwrap();
-        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         initial.insert(key, value);
     }
     engine.flush_cf(cf).unwrap();
@@ -207,7 +207,7 @@ fn rewrite_rows_under_snapshot(
             tx.put(key.clone(), value.clone(), None).unwrap();
             candidate.insert(key, value);
         }
-        tx.commit(WriteOptions::cloud_strict())
+        tx.commit(WriteOptions::strict())
             .expect("bounded mixed transaction fits the cloud staging window");
         expected = candidate;
         engine.flush_cf(cf).unwrap();
@@ -323,7 +323,7 @@ fn assert_rejects_write_under_pressure(engine: &Engine, cf: &ColumnFamilyHandle)
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     let blocked_result = match blocked.put(b"released".to_vec(), vec![7; 65536], None) {
-        Ok(()) => blocked.commit(WriteOptions::cloud_strict()),
+        Ok(()) => blocked.commit(WriteOptions::strict()),
         Err(error) => {
             drop(blocked);
             Err(error)
@@ -383,7 +383,7 @@ fn assert_resumes_compaction(engine: &Engine, cf: &ColumnFamilyHandle) {
         .unwrap();
     tx.put(b"released".to_vec(), b"progress".to_vec(), None)
         .unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(cf).unwrap();
 }
 
@@ -458,7 +458,7 @@ fn should_preserve_snapshot_isolation_when_spill_pressure_is_released() {
     resumed
         .put(b"released".to_vec(), vec![7; 65536], None)
         .unwrap();
-    resumed.commit(WriteOptions::cloud_strict()).unwrap();
+    resumed.commit(WriteOptions::strict()).unwrap();
     expected.insert(b"released".to_vec(), vec![7; 65536]);
     assert_eq!(
         inventory(&old),

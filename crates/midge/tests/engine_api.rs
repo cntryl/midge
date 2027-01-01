@@ -7,7 +7,7 @@ mod startup_deadline;
 
 mod engine_init {
     use crate::common::*;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
 
     #[test]
     fn should_create_engine_in_all_modes() {
@@ -40,7 +40,7 @@ mod engine_init {
                 .unwrap_or_else(|e| panic!("begin_tx failed in mode {mode}: {e}"));
             tx.put(b"init_probe".to_vec(), b"ok".to_vec(), None)
                 .unwrap_or_else(|e| panic!("put failed in mode {mode}: {e}"));
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .unwrap_or_else(|e| panic!("commit failed in mode {mode}: {e}"));
 
             let read_tx = engine
@@ -71,7 +71,7 @@ mod engine_basic {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
 
     // ============================================================================
     // BASIC PUT/GET/DELETE OPERATIONS
@@ -90,7 +90,7 @@ mod engine_basic {
                 .expect("begin_tx");
             tx.put(b"key".to_vec(), b"value".to_vec(), None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Assert
             let tx = engine
@@ -134,7 +134,7 @@ mod engine_basic {
                 .expect("begin_tx");
             tx.put(b"key".to_vec(), b"value1".to_vec(), None)
                 .expect("put initial");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Act
             let mut tx = engine
@@ -142,7 +142,7 @@ mod engine_basic {
                 .expect("begin_tx");
             tx.put(b"key".to_vec(), b"value2".to_vec(), None)
                 .expect("put overwrite");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Assert
             let tx = engine
@@ -170,7 +170,7 @@ mod engine_basic {
                 .expect("begin_tx");
             tx.put(b"key".to_vec(), b"".to_vec(), None)
                 .expect("put empty");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Assert
             let tx = engine
@@ -195,7 +195,7 @@ mod engine_basic {
                 .expect("begin_tx");
             tx.put(b"binary_key".to_vec(), data.clone(), None)
                 .expect("put binary");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Assert
             let tx = engine
@@ -222,14 +222,14 @@ mod engine_basic {
                 .expect("begin_tx");
             tx.put(b"key".to_vec(), b"value".to_vec(), None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Act
             let mut tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .expect("begin_tx");
             tx.delete(b"key".to_vec()).expect("delete");
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
 
             // Assert
             let tx = engine
@@ -252,7 +252,7 @@ mod engine_basic {
                 .expect("begin_tx");
             seed.put(b"sibling".to_vec(), b"value".to_vec(), None)
                 .expect("put sibling");
-            seed.commit(buffered_write_options(mode))
+            seed.commit(WriteOptions::buffered())
                 .expect("commit sibling");
 
             // Act
@@ -260,7 +260,7 @@ mod engine_basic {
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .expect("begin_tx");
             tx.delete(b"nonexistent".to_vec()).expect("delete");
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .expect("delete nonexistent");
 
             // Assert: the deleted key still doesn't exist, and the sibling key
@@ -299,7 +299,7 @@ mod engine_basic {
                     .expect("begin_tx");
                 tx.put(key.as_bytes().to_vec(), val.as_bytes().to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
             }
 
             // Assert
@@ -585,7 +585,7 @@ mod engine_wal {
                 .expect("begin tx");
             tx.put(key.as_bytes().to_vec(), b"batch_value".to_vec(), None)
                 .expect("put");
-            tx.commit(WriteOptions::sync()).expect("commit");
+            tx.commit(WriteOptions::strict()).expect("commit");
         }
         engine
             .shutdown(std::time::Duration::from_secs(5))
@@ -765,7 +765,7 @@ mod engine_ttl {
         .expect("open TTL fixture")
     }
 
-    fn assert_ttl_survives_restart(mode: &str, opts: &MidgeOptions, flush: bool) {
+    fn assert_ttl_survives_restart(opts: &MidgeOptions, flush: bool) {
         let clock = Arc::new(ManualClock::new(10_000));
         let mut engine = open_mode_with_clock(opts, Arc::clone(&clock));
         let cf = engine
@@ -780,7 +780,7 @@ mod engine_ttl {
         write
             .put(b"stable".to_vec(), b"control".to_vec(), None)
             .unwrap();
-        write.commit(sync_write_options(mode)).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         if flush {
             engine.flush_cf(&cf).unwrap();
         }
@@ -1166,7 +1166,7 @@ mod engine_ttl {
             .put(b"no-ttl".to_vec(), b"resident-stable".to_vec(), None)
             .expect("put resident control");
         resident_write
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit resident write");
 
         let mut spilled_write = spilled
@@ -1189,7 +1189,7 @@ mod engine_ttl {
         }
         assert!(contains_spill_run(spill_dir.path()));
         spilled_write
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit spilled write");
 
         // Act
@@ -1272,7 +1272,7 @@ mod engine_ttl {
                     .put(b"no-ttl".to_vec(), b"stable".to_vec(), None)
                     .expect("put control");
             }
-            write.commit(WriteOptions::sync()).expect("commit");
+            write.commit(WriteOptions::strict()).expect("commit");
             engine.flush_cf(&cf).expect("flush V4 SST");
         }
         engine.compact_all().expect("compact V4 SSTs");
@@ -1382,7 +1382,7 @@ mod engine_ttl {
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), Some(3600))
                 .unwrap(); // 1 hour TTL
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let read_tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
@@ -1395,7 +1395,7 @@ mod engine_ttl {
 
     #[test]
     fn should_return_none_given_ttl_elapsed_when_reading() {
-        for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
+        for_each_storage_mode(&all_storage_modes_new(), |_, opts| {
             // Arrange
             let clock = Arc::new(ManualClock::new(10_000));
             let engine = open_mode_with_clock(&opts, Arc::clone(&clock));
@@ -1405,7 +1405,7 @@ mod engine_ttl {
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), Some(1))
                 .unwrap(); // 1 second TTL
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             clock.set(11_000);
@@ -1419,7 +1419,7 @@ mod engine_ttl {
 
     #[test]
     fn should_not_expire_key_given_zero_ttl_when_zero_means_infinite() {
-        for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
+        for_each_storage_mode(&all_storage_modes_new(), |_, opts| {
             // Arrange
             let clock = Arc::new(ManualClock::new(10_000));
             let engine = open_mode_with_clock(&opts, Arc::clone(&clock));
@@ -1429,7 +1429,7 @@ mod engine_ttl {
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), Some(0))
                 .unwrap(); // 0 = no expiration (infinite)
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             clock.set(100_000);
@@ -1447,29 +1447,29 @@ mod engine_ttl {
 
     #[test]
     fn should_persist_ttl_metadata_given_restart_when_reopening() {
-        for_each_storage_mode(&["local", "cloud"], |mode, opts| {
+        for_each_storage_mode(&["local", "cloud"], |_, opts| {
             // Arrange
             let flush = false;
             // Act
             // Assert
-            assert_ttl_survives_restart(mode, &opts, flush);
+            assert_ttl_survives_restart(&opts, flush);
         });
     }
 
     #[test]
     fn should_persist_ttl_metadata_given_flush_and_restart_when_reopening() {
-        for_each_storage_mode(&["local", "cloud"], |mode, opts| {
+        for_each_storage_mode(&["local", "cloud"], |_, opts| {
             // Arrange
             let flush = true;
             // Act
             // Assert
-            assert_ttl_survives_restart(mode, &opts, flush);
+            assert_ttl_survives_restart(&opts, flush);
         });
     }
 
     #[test]
     fn should_expire_after_restart_given_ttl_elapsed_during_shutdown_when_reopening() {
-        for_each_storage_mode(&["local", "cloud"], |mode, opts| {
+        for_each_storage_mode(&["local", "cloud"], |_, opts| {
             // Arrange
             let clock = Arc::new(ManualClock::new(10_000));
             // Act (Phase 1)
@@ -1483,7 +1483,7 @@ mod engine_ttl {
                     .unwrap(); // 1 second
                 tx.put(b"stable".to_vec(), b"control".to_vec(), None)
                     .unwrap();
-                tx.commit(sync_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::strict()).unwrap();
                 engine
                     .shutdown(Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1528,7 +1528,7 @@ mod engine_ttl {
                     .unwrap();
                 let key = format!("compaction_ttl_filler_{batch}");
                 tx.put(key.into_bytes(), b"filler".to_vec(), None).unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
                 engine.flush_cf(&cf).unwrap();
             }
             let mut tx = engine
@@ -1536,7 +1536,7 @@ mod engine_ttl {
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), Some(1))
                 .unwrap(); // 1 second
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).unwrap();
             clock.set(11_000);
 
@@ -1574,7 +1574,7 @@ mod engine_ttl {
                     .unwrap();
                 let key = format!("compaction_ttl_filler_{batch}");
                 tx.put(key.into_bytes(), b"filler".to_vec(), None).unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
                 engine.flush_cf(&cf).unwrap();
             }
             let mut tx = engine
@@ -1582,7 +1582,7 @@ mod engine_ttl {
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), Some(3600))
                 .unwrap(); // 1 hour
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).unwrap();
 
             // Act - trigger a real compaction (not just a flush)
@@ -1605,7 +1605,7 @@ mod engine_ttl {
 
     #[test]
     fn should_handle_mixed_ttl_keys_given_some_expire_when_reading() {
-        for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
+        for_each_storage_mode(&all_storage_modes_new(), |_, opts| {
             // Arrange
             let clock = Arc::new(ManualClock::new(10_000));
             let engine = open_mode_with_clock(&opts, Arc::clone(&clock));
@@ -1615,19 +1615,19 @@ mod engine_ttl {
                 .unwrap();
             tx1.put(b"key1".to_vec(), b"value1".to_vec(), Some(1))
                 .unwrap(); // Expires
-            tx1.commit(buffered_write_options(mode)).unwrap();
+            tx1.commit(WriteOptions::buffered()).unwrap();
             let mut tx2 = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .unwrap();
             tx2.put(b"key2".to_vec(), b"value2".to_vec(), Some(0))
                 .unwrap(); // Never expires
-            tx2.commit(buffered_write_options(mode)).unwrap();
+            tx2.commit(WriteOptions::buffered()).unwrap();
             let mut tx3 = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .unwrap();
             tx3.put(b"key3".to_vec(), b"value3".to_vec(), Some(3600))
                 .unwrap(); // Long TTL
-            tx3.commit(buffered_write_options(mode)).unwrap();
+            tx3.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             clock.set(11_000);
@@ -1651,7 +1651,7 @@ mod engine_ttl {
 
     #[test]
     fn should_update_ttl_given_overwrite_with_new_ttl_when_writing() {
-        for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
+        for_each_storage_mode(&all_storage_modes_new(), |_, opts| {
             // Arrange
             let clock = Arc::new(ManualClock::new(10_000));
             let engine = open_mode_with_clock(&opts, Arc::clone(&clock));
@@ -1661,7 +1661,7 @@ mod engine_ttl {
                 .unwrap();
             tx1.put(b"key1".to_vec(), b"value1".to_vec(), Some(1))
                 .unwrap(); // 1 second
-            tx1.commit(buffered_write_options(mode)).unwrap();
+            tx1.commit(WriteOptions::buffered()).unwrap();
             clock.set(10_500);
 
             // Act - overwrite with longer TTL
@@ -1670,7 +1670,7 @@ mod engine_ttl {
                 .unwrap();
             tx2.put(b"key1".to_vec(), b"value2".to_vec(), Some(3600))
                 .unwrap(); // 1 hour
-            tx2.commit(buffered_write_options(mode)).unwrap();
+            tx2.commit(WriteOptions::buffered()).unwrap();
             clock.set(11_000); // The original TTL has expired.
 
             // Assert - should still be readable with new TTL
@@ -1703,7 +1703,7 @@ mod engine_ttl {
                 tx.put(key.as_bytes().to_vec(), b"ttl_value".to_vec(), Some(1))
                     .unwrap();
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).expect("flush");
 
             // Write range tombstone [k3, k8) - covers k3-k7
@@ -1713,7 +1713,7 @@ mod engine_ttl {
             delete_tx
                 .delete_range(b"k3".to_vec(), b"k8".to_vec())
                 .unwrap();
-            delete_tx.commit(buffered_write_options(mode)).unwrap();
+            delete_tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).expect("flush");
 
             let before_expiry = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
@@ -1767,7 +1767,7 @@ mod engine_ttl {
                 tx.put(key.as_bytes().to_vec(), b"l0_value".to_vec(), Some(1))
                     .unwrap();
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).expect("flush L0");
             engine
                 .compact_all()
@@ -1793,7 +1793,7 @@ mod engine_ttl {
                 tx.put(key.as_bytes().to_vec(), b"l1_value".to_vec(), Some(3600))
                     .unwrap();
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).expect("flush L1");
 
             clock.set(11_000);
@@ -1858,14 +1858,14 @@ mod engine_ttl {
                 .unwrap();
             tx.put(b"k5".to_vec(), b"ttl_tombstone_value".to_vec(), Some(1))
                 .unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Immediately write a range tombstone that covers k5 lexicographically.
             let mut tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .unwrap();
             tx.delete_range(b"k1".to_vec(), b"k9".to_vec()).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act: Read k5 after TTL expiry
             clock.set(11_000);
@@ -1894,7 +1894,7 @@ mod engine_iterators {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::{MidgeError, Query, Transaction};
+    use cntryl_midge::{MidgeError, Query, Transaction, WriteOptions};
 
     fn collect_scan(tx: &Transaction, query: &Query) -> Vec<(Vec<u8>, Vec<u8>)> {
         tx.scan(query)
@@ -1937,7 +1937,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act
@@ -1972,7 +1972,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act
@@ -2009,7 +2009,7 @@ mod engine_iterators {
                     .expect("put boundary row");
             }
             write
-                .commit(buffered_write_options(mode))
+                .commit(WriteOptions::buffered())
                 .expect("commit boundary rows");
             let read = engine
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
@@ -2054,7 +2054,7 @@ mod engine_iterators {
                     .expect("put flushed row");
             }
             write
-                .commit(cntryl_midge::WriteOptions::sync())
+                .commit(cntryl_midge::WriteOptions::strict())
                 .expect("commit flushed generation");
             engine.flush_cf(&cf).expect("flush generation");
         }
@@ -2067,7 +2067,7 @@ mod engine_iterators {
                 .expect("put memtable row");
         }
         memtable
-            .commit(cntryl_midge::WriteOptions::sync())
+            .commit(cntryl_midge::WriteOptions::strict())
             .expect("commit memtable generation");
         let read = engine
             .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
@@ -2109,7 +2109,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act
@@ -2159,7 +2159,7 @@ mod engine_iterators {
             tx.put(b"k01".to_vec(), b"v01".to_vec(), None).unwrap();
             tx.put(b"k03".to_vec(), b"v03".to_vec(), None).unwrap();
             tx.put(b"k05".to_vec(), b"v05".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act: Scan from k00 (doesn't exist)
             let tx = engine
@@ -2187,7 +2187,7 @@ mod engine_iterators {
                 .unwrap();
             tx.put(b"k01".to_vec(), b"v01".to_vec(), None).unwrap();
             tx.put(b"k03".to_vec(), b"v03".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act: Scan starting after all keys
             let tx = engine
@@ -2212,7 +2212,7 @@ mod engine_iterators {
                 .unwrap();
             tx.put(b"k01".to_vec(), b"v01".to_vec(), None).unwrap();
             tx.put(b"k05".to_vec(), b"v05".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let read = engine
@@ -2250,9 +2250,7 @@ mod engine_iterators {
             write
                 .put(b"k01".to_vec(), b"v01".to_vec(), None)
                 .expect("put row");
-            write
-                .commit(buffered_write_options(mode))
-                .expect("commit row");
+            write.commit(WriteOptions::buffered()).expect("commit row");
             let read = engine
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
                 .expect("begin read");
@@ -2282,7 +2280,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Delete k01 and k03
@@ -2291,7 +2289,7 @@ mod engine_iterators {
                 .unwrap();
             tx.delete(b"k01".to_vec()).unwrap();
             tx.delete(b"k03".to_vec()).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let tx = engine
@@ -2324,7 +2322,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Delete range [k02, k07)
@@ -2332,7 +2330,7 @@ mod engine_iterators {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.delete_range(b"k02".to_vec(), b"k07".to_vec()).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let tx = engine
@@ -2362,26 +2360,26 @@ mod engine_iterators {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key".to_vec(), b"value1".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Overwrite
             let mut tx = engine
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key".to_vec(), b"value2".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Delete and re-put
             let mut tx = engine
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.delete(b"key".to_vec()).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             let mut tx = engine
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key".to_vec(), b"value3".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let tx = engine
@@ -2413,7 +2411,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act: Regular range scan
@@ -2448,7 +2446,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act: Query with limit
@@ -2484,7 +2482,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act: Reverse query with limit
@@ -2519,7 +2517,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             let mut tx = engine
@@ -2527,7 +2525,7 @@ mod engine_iterators {
                 .unwrap();
             tx.delete(b"k02".to_vec()).unwrap();
             tx.delete(b"k05".to_vec()).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act: Scan with query
             let query = cntryl_midge::Query::new();
@@ -2562,7 +2560,7 @@ mod engine_iterators {
                 )
                 .unwrap();
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let tx = engine
@@ -2760,7 +2758,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act: Spawn multiple threads doing concurrent scans
@@ -2808,7 +2806,7 @@ mod engine_iterators {
                     None,
                 )
                 .unwrap();
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act: Perform multiple identical scans
@@ -2840,7 +2838,7 @@ mod engine_delete_range {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
     use std::sync::Arc;
 
     #[test]
@@ -2861,7 +2859,7 @@ mod engine_delete_range {
                     .unwrap();
                 tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
                     .expect("seed put");
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act
@@ -2872,7 +2870,7 @@ mod engine_delete_range {
                 .delete_range(b"key2".to_vec(), b"key4".to_vec())
                 .expect("delete_range");
             delete_tx
-                .commit(buffered_write_options(mode))
+                .commit(WriteOptions::buffered())
                 .expect("commit delete_range");
 
             // Assert
@@ -2910,7 +2908,7 @@ mod engine_delete_range {
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key".to_vec(), b"val".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let mut delete_tx = engine
@@ -2926,7 +2924,7 @@ mod engine_delete_range {
             delete_tx
                 .put(b"after".to_vec(), b"valid".to_vec(), None)
                 .unwrap();
-            delete_tx.commit(buffered_write_options(mode)).unwrap();
+            delete_tx.commit(WriteOptions::buffered()).unwrap();
             let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
             assert_eq!(
                 tx.get(b"key").unwrap(),
@@ -2974,7 +2972,7 @@ mod engine_delete_range {
                 .unwrap();
             tx.put(b"target".to_vec(), b"value".to_vec(), None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act
             let mut delete_tx = engine
@@ -2984,7 +2982,7 @@ mod engine_delete_range {
                 .delete_range(b"target".to_vec(), b"targetZ".to_vec())
                 .expect("delete_range");
             delete_tx
-                .commit(buffered_write_options(mode))
+                .commit(WriteOptions::buffered())
                 .expect("commit delete_range");
 
             // Assert
@@ -3011,7 +3009,7 @@ mod engine_delete_range {
                     .unwrap();
                 tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act
@@ -3025,7 +3023,7 @@ mod engine_delete_range {
                 delete_tx
                     .delete_range(start.to_vec(), end.to_vec())
                     .expect(label);
-                delete_tx.commit(buffered_write_options(mode)).expect(label);
+                delete_tx.commit(WriteOptions::buffered()).expect(label);
             }
 
             // Assert
@@ -3060,7 +3058,7 @@ mod engine_delete_range {
                         .unwrap();
                     tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
                         .expect("put seed");
-                    tx.commit(buffered_write_options(mode)).unwrap();
+                    tx.commit(WriteOptions::buffered()).unwrap();
                 }
 
                 let mut delete_tx = engine
@@ -3070,7 +3068,7 @@ mod engine_delete_range {
                     .delete_range(b"key1".to_vec(), b"key3".to_vec())
                     .expect("delete_range");
                 delete_tx
-                    .commit(buffered_write_options(mode))
+                    .commit(WriteOptions::buffered())
                     .expect("commit delete_range");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -3106,7 +3104,7 @@ mod engine_delete_range {
                     .unwrap();
                 tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Act
@@ -3114,7 +3112,7 @@ mod engine_delete_range {
             for thread_id in 0..5 {
                 let engine_clone = Arc::clone(&engine);
                 let cf_clone = cf.clone();
-                let write_options = buffered_write_options(mode);
+                let write_options = WriteOptions::buffered();
                 handles.push(std::thread::spawn(move || {
                     let start = format!("key{:03}", thread_id * 10);
                     let end = format!("key{:03}", (thread_id + 1) * 10);
@@ -3483,7 +3481,7 @@ mod engine_exclusivity {
             .expect("begin_tx should still succeed on a fenced engine");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("buffering a write locally should not fail");
-        let commit = tx.commit(WriteOptions::sync());
+        let commit = tx.commit(WriteOptions::strict());
         assert!(
             matches!(commit, Err(MidgeError::Fenced(_))),
             "commit should be rejected as Fenced once the lease is unhealthy, got {commit:?}"
@@ -3682,7 +3680,7 @@ mod flush_visibility {
             )
             .expect("update after snapshot");
         update
-            .commit(cntryl_midge::WriteOptions::sync())
+            .commit(cntryl_midge::WriteOptions::strict())
             .expect("commit update");
         engine.flush_cf(&cf).expect("flush while snapshot is open");
 
@@ -4169,7 +4167,7 @@ mod delete_range_audit {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::Query;
+    use cntryl_midge::{Query, WriteOptions};
 
     #[test]
     fn should_delete_only_keys_within_requested_range_when_delete_range_commits() {
@@ -4187,7 +4185,7 @@ mod delete_range_audit {
                 tx.put(key.into_bytes(), value.into_bytes(), None)
                     .expect("seed key");
             }
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .expect("commit seed transaction");
 
             // Act
@@ -4196,7 +4194,7 @@ mod delete_range_audit {
                 .expect("begin delete_range transaction");
             tx.delete_range(b"key02".to_vec(), b"key08".to_vec())
                 .expect("delete range");
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .expect("commit delete range transaction");
 
             // Assert
@@ -4238,7 +4236,7 @@ mod delete_range_audit {
                 )
                 .expect("seed scan key");
             }
-            tx.commit(buffered_write_options(mode))
+            tx.commit(WriteOptions::buffered())
                 .expect("commit seed transaction");
 
             // Act
@@ -4671,7 +4669,7 @@ mod edge_cases {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::TransactionMode;
+    use cntryl_midge::{TransactionMode, WriteOptions};
 
     // ============================================================================
     // SIZE EXTREMES (Tests 1-4)
@@ -4692,7 +4690,7 @@ mod edge_cases {
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
             tx.put(large_key.clone(), small_value.to_vec(), None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
             let got = tx.get(&large_key).expect("get");
@@ -4721,7 +4719,7 @@ mod edge_cases {
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
             tx.put(small_key.to_vec(), large_value.clone(), None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
             let got = tx.get(small_key).expect("get");
@@ -4752,7 +4750,7 @@ mod edge_cases {
                 .expect("put");
             tx.put(b"large".to_vec(), vec![42u8; 1_000_000], None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Assert: Retrieve all and verify
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
@@ -4797,7 +4795,7 @@ mod edge_cases {
                 let value = format!("value_{i}");
                 tx.put(key.to_vec(), value.into_bytes(), None).expect("put");
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Assert: Retrieve all
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
@@ -4850,7 +4848,7 @@ mod edge_cases {
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
             tx.put(b"only_key".to_vec(), b"only_value".to_vec(), None)
                 .expect("put");
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Assert: Can retrieve it
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
@@ -4885,7 +4883,7 @@ mod edge_cases {
                 tx.put(key.into_bytes(), format!("value_{i}").into_bytes(), None)
                     .expect("put");
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Assert: Boundary keys are retrievable
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
@@ -4924,7 +4922,7 @@ mod edge_cases {
                 tx.put(key.into_bytes(), format!("v_{i}").into_bytes(), None)
                     .expect("put");
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Assert: All retrievable
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
@@ -4950,7 +4948,7 @@ mod edge_cases {
                 tx.put(key.into_bytes(), b"delete_me".to_vec(), None)
                     .expect("put");
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act: Delete all keys
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
@@ -4958,7 +4956,7 @@ mod edge_cases {
                 let key = format!("del_test_{i:03}");
                 tx.delete(key.into_bytes()).expect("delete");
             }
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
 
             // Assert: All deleted
             let tx = engine.begin_tx(cf_id, TransactionMode::ReadOnly).unwrap();
@@ -4987,11 +4985,11 @@ mod edge_cases {
                     None,
                 )
                 .expect("put");
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
 
                 let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
                 tx.delete(b"tombstone_test".to_vec()).expect("delete");
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
             }
 
             // Assert: Final state is deleted (tombstone wins)
@@ -5028,7 +5026,7 @@ mod edge_cases {
                                 .unwrap();
                             tx.put(key.into_bytes(), b"value".to_vec(), None)
                                 .expect("put");
-                            tx.commit(buffered_write_options(mode)).unwrap();
+                            tx.commit(WriteOptions::buffered()).unwrap();
                         }
                     });
                 }

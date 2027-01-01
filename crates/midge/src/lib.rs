@@ -298,8 +298,8 @@ pub use config::WriteBackpressureConfig;
 
 // Configuration
 pub use engine::{
-    CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder,
-    SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
+    CloudWritePolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget,
+    Storage, WorkloadProfile, WriteOptions,
 };
 
 // Key/value types
@@ -362,7 +362,7 @@ mod internal_path_guards {
 /// // Write: explicit transaction, explicit commit, explicit durability
 /// let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
 /// tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-/// tx.commit(WriteOptions::sync())?;
+/// tx.commit(WriteOptions::strict())?;
 ///
 /// // Read: explicit transaction
 /// let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;

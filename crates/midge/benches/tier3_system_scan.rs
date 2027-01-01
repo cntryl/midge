@@ -38,7 +38,7 @@ impl Layout {
     }
 }
 
-fn write_flush(engine: &Engine, cf: &cntryl_midge::ColumnFamilyHandle, batch: usize, mode: &str) {
+fn write_flush(engine: &Engine, cf: &cntryl_midge::ColumnFamilyHandle, batch: usize) {
     let mut tx = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .expect("begin layout write");
@@ -52,23 +52,19 @@ fn write_flush(engine: &Engine, cf: &cntryl_midge::ColumnFamilyHandle, batch: us
         )
         .expect("stage layout value");
     }
-    let write_options = if mode == "cloud" {
-        WriteOptions::cloud_async()
-    } else {
-        WriteOptions::buffered()
-    };
+    let write_options = WriteOptions::buffered();
     tx.commit(write_options).expect("commit layout batch");
     engine.flush_cf(cf).expect("flush layout batch");
 }
 
-fn prepare_layout(engine: &Engine, layout: Layout, mode: &str) -> cntryl_midge::ColumnFamilyHandle {
+fn prepare_layout(engine: &Engine, layout: Layout) -> cntryl_midge::ColumnFamilyHandle {
     let cf = engine.create_column_family("scan").expect("create scan CF");
-    write_flush(engine, &cf, 0, mode);
+    write_flush(engine, &cf, 0);
     if matches!(layout, Layout::L0PlusL1 | Layout::FullyCompacted) {
         engine.compact_all().expect("compact L1 base");
     }
     for batch in 1..layout.flushes() {
-        write_flush(engine, &cf, batch, mode);
+        write_flush(engine, &cf, batch);
     }
     if matches!(layout, Layout::FullyCompacted) {
         engine.compact_all().expect("fully compact layout");
@@ -92,7 +88,7 @@ fn run_scan_case(
 
     let engine =
         stress_config::bench_stress::open_engine_no_compaction(stress_config::opts_for_mode(mode));
-    let cf = prepare_layout(&engine, layout, mode);
+    let cf = prepare_layout(&engine, layout);
     let snapshot = engine
         .begin_tx(cf.id(), TransactionMode::ReadOnly)
         .expect("begin scan snapshot");

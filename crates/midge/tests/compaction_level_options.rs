@@ -53,7 +53,7 @@ fn write_workload(engine: &Engine) -> MidgeResult<()> {
             let ordinal = flush * KEYS_PER_FLUSH + slot;
             tx.put(key_for(ordinal), value_for(ordinal), None)?;
         }
-        tx.commit(WriteOptions::sync())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&family)?;
         if flush % 6 == 5 {
             engine.compact_all()?;
@@ -226,7 +226,7 @@ fn should_report_grandparent_overlap_rolls_when_a_tiny_overlap_limit_cuts_output
             let ordinal = flush * KEYS_PER_FLUSH + slot;
             tx.put(key_for(ordinal), value_for(ordinal), None)?;
         }
-        tx.commit(WriteOptions::sync())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&family)?;
         engine.compact_all()?;
     }

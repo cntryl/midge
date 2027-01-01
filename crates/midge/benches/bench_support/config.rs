@@ -244,7 +244,7 @@ pub fn memory_opts() -> MidgeOptions {
 #[must_use]
 pub fn measured_write_options(opts: &MidgeOptions) -> cntryl_midge::WriteOptions {
     match &opts.storage_mode {
-        StorageMode::CloudBacked { .. } => cntryl_midge::WriteOptions::cloud_async(),
+        StorageMode::CloudBacked { .. } => cntryl_midge::WriteOptions::buffered(),
         StorageMode::Memory | StorageMode::LocalDisk { .. } => {
             cntryl_midge::WriteOptions::buffered()
         }

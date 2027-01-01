@@ -42,10 +42,9 @@ mod verification;
 pub(crate) use verification::{CapturedSelection, VerificationBarrierGuard};
 
 pub use api::{
-    CloudWritePolicy, CommitHandle, ConflictPolicy, Direction, DurabilityPolicy, Goal,
-    IteratorState, Key, MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, ScanIterator,
-    SharedMemoryBudget, Storage, Transaction, TransactionMode, Value, WorkloadProfile,
-    WriteOptions,
+    CloudWritePolicy, CommitHandle, ConflictPolicy, Direction, Goal, IteratorState, Key,
+    MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, ScanIterator, SharedMemoryBudget,
+    Storage, Transaction, TransactionMode, Value, WorkloadProfile, WriteOptions,
 };
 pub use backup::{BackupManifest, BackupObject, BackupStorageKind};
 pub use cntryl_midge_core::types::ColumnFamilyId;
@@ -497,7 +496,7 @@ impl Engine {
     /// before it that has a WAL record.
     ///
     /// Pair this with [`Transaction::commit_with_sequence`](api::Transaction::commit_with_sequence):
-    /// commit at local latency with `WriteOptions::cloud_async()`, then wait
+    /// commit at local latency with `WriteOptions::buffered()`, then wait
     /// here only where the stronger guarantee is needed. Waiting may seal the
     /// open WAL segment early so the covering upload starts, as
     /// `cloud_strict()` does.

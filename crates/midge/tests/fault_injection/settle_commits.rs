@@ -42,7 +42,7 @@ fn settle_a_held_commit(payload: Payload, caller: Caller) -> MidgeResult<()> {
     let family = default_cf(&engine);
     let mut seed = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     seed.put(b"seed".to_vec(), b"value".to_vec(), None)?;
-    seed.commit(WriteOptions::sync())?;
+    seed.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let hook = match payload {
         Payload::Resident => "midge::validation::before_snapshot_reads",
@@ -65,7 +65,7 @@ fn settle_a_held_commit(payload: Payload, caller: Caller) -> MidgeResult<()> {
         assert!(!spill_files(directory.path()).is_empty());
     }
     let (committed, open, still_open, settled) = std::thread::scope(|scope| {
-        let commit = scope.spawn(|| tx.commit(WriteOptions::sync()));
+        let commit = scope.spawn(|| tx.commit(WriteOptions::strict()));
         held.recv_timeout(HANG_LIMIT).expect("commit held");
         let mut commit = Some(commit);
         let gave_up = (caller == Caller::GivesUp).then(|| commit.take().unwrap().join().unwrap());

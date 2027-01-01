@@ -86,7 +86,7 @@ mod durability_wal {
                 .expect("begin tx");
             tx.put(b"k1".to_vec(), b"v1".to_vec(), None)
                 .expect("put k1");
-            tx.commit(WriteOptions::sync()).expect("commit k1");
+            tx.commit(WriteOptions::strict()).expect("commit k1");
             let mut tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .expect("begin tx");
@@ -94,7 +94,7 @@ mod durability_wal {
             tx.put(b"k2".to_vec(), b"v2".to_vec(), None)
                 .expect("put k2");
             let deleted_at = tx
-                .commit_with_sequence(WriteOptions::sync())
+                .commit_with_sequence(WriteOptions::strict())
                 .expect("commit delete");
             let selected = super::selected_root(db_path).active.unwrap();
             let pinned =
@@ -108,7 +108,7 @@ mod durability_wal {
                 .expect("begin tx");
             tx.put(b"k3".to_vec(), b"v3".to_vec(), None)
                 .expect("put k3");
-            tx.commit(WriteOptions::sync()).expect("commit k3");
+            tx.commit(WriteOptions::strict()).expect("commit k3");
             engine.flush_cf(&cf).expect("flush after delete");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
@@ -163,7 +163,7 @@ mod durability_wal {
                     .expect("put");
                 tx.put(b"key2".to_vec(), b"value2".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).unwrap();
+                tx.commit(WriteOptions::buffered()).unwrap();
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -219,7 +219,7 @@ mod durability_wal {
             .unwrap();
         tx.put(b"critical_key".to_vec(), b"critical_value".to_vec(), None)
             .expect("stage durable write");
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("sync acknowledgement");
 
         // Act
@@ -267,7 +267,7 @@ mod durability_wal {
                 .unwrap();
             tx.put(b"key".to_vec(), cf.name().as_bytes().to_vec(), None)
                 .unwrap();
-            tx.commit(WriteOptions::sync()).expect("sync commit");
+            tx.commit(WriteOptions::strict()).expect("sync commit");
         }
         let original = open_wal_segment(directory.path());
         let selected = super::selected_root(directory.path()).active.unwrap();
@@ -335,14 +335,14 @@ mod durability_wal {
                         tx.put(key.into_bytes(), value.into_bytes(), None)
                             .expect("put");
                     }
-                    tx.commit(WriteOptions::sync()).unwrap();
+                    tx.commit(WriteOptions::strict()).unwrap();
                     let mut marker = engine
                         .begin_tx(flushed.id(), TransactionMode::ReadWrite)
                         .unwrap();
                     marker
                         .put(vec![batch], b"flushed marker".to_vec(), None)
                         .unwrap();
-                    marker.commit(WriteOptions::sync()).unwrap();
+                    marker.commit(WriteOptions::strict()).unwrap();
                     let previous = engine
                         .metrics()
                         .get_runtime_metrics()
@@ -402,7 +402,7 @@ mod durability_wal {
                 let mut handles = vec![];
                 for thread_id in 0..5 {
                     let engine_clone = std::sync::Arc::clone(&engine);
-                    let write_options = buffered_write_options(mode);
+                    let write_options = WriteOptions::buffered();
                     let handle = std::thread::spawn(move || {
                         for i in 0..20 {
                             let key = format!("thread_{thread_id}_key_{i:02}");
@@ -474,7 +474,7 @@ mod durability_wal {
                 let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
                 tx.put(key.into_bytes(), b"value".to_vec(), None)
                     .expect("put");
-                tx.commit(WriteOptions::sync()).expect("sync commit");
+                tx.commit(WriteOptions::strict()).expect("sync commit");
             }
             engine
                 .shutdown(std::time::Duration::from_secs(5))
@@ -526,7 +526,7 @@ mod durability_wal {
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
             tx.put(b"safe_key".to_vec(), b"safe_value".to_vec(), None)
                 .expect("put safe key");
-            tx.commit(WriteOptions::sync()).expect("sync safe commit");
+            tx.commit(WriteOptions::strict()).expect("sync safe commit");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown before interrupted append");
@@ -587,7 +587,7 @@ mod durability_wal {
             .expect("begin durable write");
         tx.put(b"durable_key".to_vec(), b"durable_value".to_vec(), None)
             .expect("put durable key");
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("sync durable commit");
 
         let mut tx = engine
@@ -644,7 +644,7 @@ mod durability_wal {
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
             tx.put(b"valid_key_1".to_vec(), b"value_1".to_vec(), None)
                 .expect("put");
-            tx.commit(WriteOptions::sync()).expect("sync commit 1");
+            tx.commit(WriteOptions::strict()).expect("sync commit 1");
 
             let offset = std::fs::metadata(&wal_path)
                 .expect("wal metadata after first commit")
@@ -653,7 +653,7 @@ mod durability_wal {
             let mut tx = engine.begin_tx(cf_id, TransactionMode::ReadWrite).unwrap();
             tx.put(b"valid_key_2".to_vec(), b"value_2".to_vec(), None)
                 .expect("put");
-            tx.commit(WriteOptions::sync()).expect("sync commit 2");
+            tx.commit(WriteOptions::strict()).expect("sync commit 2");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown before corruption");
@@ -707,7 +707,7 @@ mod durability_wal {
                 .expect("begin write tx");
             tx.put(b"committed".to_vec(), b"value".to_vec(), None)
                 .expect("put committed key");
-            tx.commit(WriteOptions::sync())
+            tx.commit(WriteOptions::strict())
                 .expect("sync commit must succeed");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
@@ -746,14 +746,15 @@ mod durability_wal {
                 .expect("begin prefix tx");
             tx.put(b"prefix".to_vec(), b"value".to_vec(), None)
                 .expect("put prefix");
-            tx.commit(WriteOptions::sync()).expect("sync prefix commit");
+            tx.commit(WriteOptions::strict())
+                .expect("sync prefix commit");
 
             let mut tx = engine
                 .begin_tx(cf.id(), TransactionMode::ReadWrite)
                 .expect("begin torn tx");
             tx.put(b"torn".to_vec(), b"value".to_vec(), None)
                 .expect("put torn");
-            tx.commit(WriteOptions::sync()).expect("sync torn commit");
+            tx.commit(WriteOptions::strict()).expect("sync torn commit");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown before corruption");
@@ -789,7 +790,8 @@ mod durability_wal {
                 .expect("begin prefix tx");
             tx.put(b"prefix".to_vec(), b"value".to_vec(), None)
                 .expect("put prefix");
-            tx.commit(WriteOptions::sync()).expect("sync prefix commit");
+            tx.commit(WriteOptions::strict())
+                .expect("sync prefix commit");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown before interrupted append");
@@ -808,7 +810,8 @@ mod durability_wal {
                 .expect("begin after tx");
             tx.put(b"after".to_vec(), b"value".to_vec(), None)
                 .expect("put after");
-            tx.commit(WriteOptions::sync()).expect("sync after commit");
+            tx.commit(WriteOptions::strict())
+                .expect("sync after commit");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown after post-restart commit");
@@ -868,7 +871,7 @@ mod durability_wal {
                 .expect("begin write tx");
             tx.put(b"first".to_vec(), b"value".to_vec(), None)
                 .expect("put first");
-            tx.commit(WriteOptions::sync()).expect("sync commit");
+            tx.commit(WriteOptions::strict()).expect("sync commit");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
                 .expect("shutdown before corruption");
@@ -918,7 +921,7 @@ mod durability_wal {
                 .expect("begin complete tx");
             tx.put(b"complete".to_vec(), b"value".to_vec(), None)
                 .expect("put complete");
-            tx.commit(WriteOptions::sync())
+            tx.commit(WriteOptions::strict())
                 .expect("sync complete commit");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
@@ -1015,7 +1018,7 @@ mod durability_recovery {
 
     use crate::common::*;
     use bytes::Bytes;
-    use cntryl_midge::{ConflictPolicy, TransactionMode};
+    use cntryl_midge::{ConflictPolicy, TransactionMode, WriteOptions};
 
     // ============================================================================
     // BASIC RECOVERY TESTS
@@ -1036,13 +1039,13 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"key1".to_vec(), b"value1".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 let mut tx = engine
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin_tx");
                 tx.put(b"key2".to_vec(), b"value2".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -1089,7 +1092,7 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"flushed_key".to_vec(), b"flushed_value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 // Additional writes to memtable (not flushed)
@@ -1098,7 +1101,7 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"unflushed_key".to_vec(), b"unflushed_value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1155,9 +1158,8 @@ mod durability_recovery {
                     .expect("tx2 put");
 
                 // Act
-                tx1.commit(buffered_write_options(mode))
-                    .expect("commit tx1");
-                let conflict = tx2.commit(buffered_write_options(mode));
+                tx1.commit(WriteOptions::buffered()).expect("commit tx1");
+                let conflict = tx2.commit(WriteOptions::buffered());
 
                 // Assert
                 assert!(
@@ -1207,7 +1209,7 @@ mod durability_recovery {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), value.as_bytes().to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -1255,7 +1257,7 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"key".to_vec(), b"value_v1".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 // Overwrite with v2 (in WAL only)
@@ -1264,7 +1266,7 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"key".to_vec(), b"value_v2".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1349,7 +1351,7 @@ mod durability_recovery {
                         None,
                     )
                     .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -1392,7 +1394,7 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"to_delete".to_vec(), b"value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 // Delete (written to WAL but not yet persisted)
@@ -1400,7 +1402,7 @@ mod durability_recovery {
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin_tx");
                 tx.delete(b"to_delete".to_vec()).expect("delete");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1442,7 +1444,7 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"key".to_vec(), b"value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1484,7 +1486,7 @@ mod durability_recovery {
                             .expect("begin_tx");
                         tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                             .expect("put");
-                        tx.commit(buffered_write_options(mode)).expect("commit");
+                        tx.commit(WriteOptions::buffered()).expect("commit");
                     }
                 }
                 engine
@@ -1533,13 +1535,13 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"key1".to_vec(), b"value1".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 let mut tx = engine
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin_tx");
                 tx.put(b"key2".to_vec(), b"value2".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1591,13 +1593,13 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"seq_1".to_vec(), b"value_1".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 let mut tx = engine
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin_tx");
                 tx.put(b"seq_2".to_vec(), b"value_2".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1638,13 +1640,13 @@ mod durability_recovery {
                     .expect("begin_tx");
                 tx.put(b"seq_3".to_vec(), b"value_3".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 let mut tx = engine
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin_tx");
                 tx.put(b"seq_4".to_vec(), b"value_4".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
 
                 let sequence_after_new_writes = engine
                     .metrics()
@@ -1714,7 +1716,7 @@ mod durability_recovery {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -1846,7 +1848,7 @@ mod durability_atomicity {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine.flush_cf(&cf).expect("flush");
 
@@ -1858,7 +1860,7 @@ mod durability_atomicity {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -1935,7 +1937,7 @@ mod durability_atomicity {
                     .expect("begin_tx");
                 tx.put(b"key".to_vec(), b"value".to_vec(), None)
                     .expect("put");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine.flush_cf(&cf).expect("flush");
 
                 // Delete the key (creates tombstone in WAL)
@@ -1943,7 +1945,7 @@ mod durability_atomicity {
                     .begin_tx(cf.id(), TransactionMode::ReadWrite)
                     .expect("begin_tx");
                 tx.delete(b"key".to_vec()).expect("delete");
-                tx.commit(buffered_write_options(mode)).expect("commit");
+                tx.commit(WriteOptions::buffered()).expect("commit");
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
                     .expect("shutdown before reopen");
@@ -1988,7 +1990,7 @@ mod durability_atomicity {
             .expect("begin idle transaction");
         pin.put(b"pin".to_vec(), b"unflushed".to_vec(), None)
             .expect("put idle pin");
-        pin.commit(WriteOptions::sync()).expect("commit idle pin");
+        pin.commit(WriteOptions::strict()).expect("commit idle pin");
         let seed_segment = open_wal_segment(directory.path());
         let mut seed = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -1999,7 +2001,7 @@ mod durability_atomicity {
             .expect("put target");
         seed.put(b"z-anchor".to_vec(), b"z".to_vec(), None)
             .expect("put upper anchor");
-        seed.commit(WriteOptions::sync()).expect("commit seed");
+        seed.commit(WriteOptions::strict()).expect("commit seed");
         engine.flush_cf(&cf).expect("flush seed values");
 
         let mut delete = engine
@@ -2007,7 +2009,7 @@ mod durability_atomicity {
             .expect("begin delete transaction");
         delete.delete(b"target".to_vec()).expect("delete target");
         delete
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit durable delete");
         engine.flush_cf(&cf).expect("flush delete tombstone");
         for index in 0..2 {
@@ -2021,7 +2023,9 @@ mod durability_atomicity {
                     None,
                 )
                 .expect("put filler");
-            filler.commit(WriteOptions::sync()).expect("commit filler");
+            filler
+                .commit(WriteOptions::strict())
+                .expect("commit filler");
             engine.flush_cf(&cf).expect("flush filler");
         }
         engine
@@ -2079,7 +2083,7 @@ mod durability_atomicity {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine.flush_cf(&cf).expect("flush");
                 engine
@@ -2121,7 +2125,7 @@ mod durability_atomicity {
                 let mut handles = vec![];
                 for thread_id in 0..2 {
                     let engine_clone = std::sync::Arc::clone(&engine);
-                    let write_options = buffered_write_options(mode);
+                    let write_options = WriteOptions::buffered();
                     let handle = std::thread::spawn(move || {
                         let cf = engine_clone
                             .create_column_family("test")
@@ -2195,7 +2199,7 @@ mod durability_atomicity {
                         None,
                     )
                     .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine.flush_cf(&cf).expect("flush");
                 engine
@@ -2241,7 +2245,7 @@ mod durability_atomicity {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine.flush_cf(&cf).expect("flush");
 
@@ -2253,7 +2257,7 @@ mod durability_atomicity {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"new_value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine.flush_cf(&cf).expect("flush");
                 engine
@@ -2299,7 +2303,7 @@ mod durability_atomicity {
                         .expect("begin_tx");
                     tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                         .expect("put");
-                    tx.commit(buffered_write_options(mode)).expect("commit");
+                    tx.commit(WriteOptions::buffered()).expect("commit");
                 }
                 engine
                     .shutdown(std::time::Duration::from_secs(5))
@@ -2345,7 +2349,7 @@ mod durability_atomicity {
             .expect("put");
         tx.put(b"key2".to_vec(), b"initial2".to_vec(), None)
             .expect("put");
-        tx.commit(WriteOptions::sync()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
 
         // Act: Concurrently execute transaction and reads
         let engine_clone = Arc::clone(&engine);
@@ -2606,7 +2610,7 @@ mod concurrent_commit_durability {
                             .expect("begin write transaction");
                         tx.put(key.into_bytes(), value.into_bytes(), None)
                             .expect("put unique value");
-                        tx.commit(WriteOptions::sync())
+                        tx.commit(WriteOptions::strict())
                             .expect("commit unique value durably");
                     }
                 })
@@ -2682,7 +2686,7 @@ mod strict_recovery {
                 .expect("begin write");
             tx.put(b"key".to_vec(), b"value".to_vec(), None)
                 .expect("stage write");
-            tx.commit(WriteOptions::sync()).expect("commit write");
+            tx.commit(WriteOptions::strict()).expect("commit write");
         }
         engine.flush_cf(&default).expect("flush default family");
         engine
@@ -2790,7 +2794,7 @@ mod strict_recovery {
                 .expect("begin tx");
             tx.put(b"key".to_vec(), b"value".to_vec(), None)
                 .expect("put");
-            tx.commit(cntryl_midge::WriteOptions::sync())
+            tx.commit(cntryl_midge::WriteOptions::strict())
                 .expect("sync commit");
             engine.flush_cf(&cf).expect("flush to sst");
             engine
@@ -2846,7 +2850,7 @@ mod strict_recovery {
                 .begin_tx(0, cntryl_midge::TransactionMode::ReadWrite)
                 .expect("begin tx");
             tx.put(key.to_vec(), b"value".to_vec(), None).expect("put");
-            tx.commit(cntryl_midge::WriteOptions::sync())
+            tx.commit(cntryl_midge::WriteOptions::strict())
                 .expect("sync commit");
         };
         {

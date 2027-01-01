@@ -60,7 +60,7 @@ pub(super) fn exercise(mut engine: Engine, campaign: &Campaign) {
             None,
         )
         .expect("exhaustion value");
-        match tx.commit(WriteOptions::cloud_strict()) {
+        match tx.commit(WriteOptions::strict()) {
             Ok(()) => {
                 ledger.accepted += 1;
                 save(campaign, &ledger);

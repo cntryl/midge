@@ -272,7 +272,7 @@ tx.assert_value(b"key".to_vec(), expected)?;
 tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
 tx.delete(b"old".to_vec())?;
 tx.delete_range(b"prefix/".to_vec(), b"prefix0".to_vec())?;
-tx.commit(WriteOptions::sync())?;
+tx.commit(WriteOptions::strict())?;
 
 let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
 let value = read.get(b"key")?;
@@ -288,7 +288,7 @@ A commit that write pressure refuses fails with `WriteStall`. To wait for room
 instead of building the transaction again, give the commit a deadline:
 
 ```rust
-let opts = WriteOptions::sync().with_admission_timeout(Duration::from_secs(30));
+let opts = WriteOptions::strict().with_admission_timeout(Duration::from_secs(30));
 tx.commit(opts)?;
 ```
 
@@ -300,7 +300,7 @@ To commit without waiting, submit and ask for the result later:
 ```rust
 let mut handles = Vec::new();
 for tx in transactions {
-    handles.push(tx.submit(WriteOptions::cloud_strict())?);
+    handles.push(tx.submit(WriteOptions::strict())?);
 }
 for handle in &mut handles {
     let sequence = handle.wait(Duration::from_secs(60)).transpose()?;
@@ -312,7 +312,7 @@ A thread that also has other work can be told when to ask, instead of polling
 or blocking:
 
 ```rust
-let handle = tx.submit(WriteOptions::cloud_strict())?;
+let handle = tx.submit(WriteOptions::strict())?;
 let inbox = inbox.clone();
 handle.on_answer(move || {
     let _ = inbox.try_send(Event::CommitAnswered(id));
@@ -383,7 +383,7 @@ for the exact isolation and durability boundaries.
 
 ## Durability and cloud
 
-`WriteOptions::sync`, `buffered`, and `best_effort` describe local behavior.
+`WriteOptions::strict`, `buffered`, and `best_effort` describe local behavior.
 For cloud-backed storage, `cloud_async` returns after the local barrier while
 upload continues, and `cloud_strict` waits for the cloud upload. To pay the
 cloud wait only where it matters, commit with `cloud_async` through

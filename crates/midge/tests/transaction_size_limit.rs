@@ -133,7 +133,7 @@ fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResu
         matches!(mode, Mode::Spilled),
         "{kind:?} {mode:?}"
     );
-    Ok(tx.commit(WriteOptions::cloud_async()))
+    Ok(tx.commit(WriteOptions::buffered()))
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn should_accept_a_resident_transaction_when_its_staged_size_reaches_the_replay_
     // Act
     let staged = tx.staged_bytes();
     let resident = !has_spill_files(directory.path());
-    let committed = tx.commit(WriteOptions::cloud_async());
+    let committed = tx.commit(WriteOptions::buffered());
 
     // Assert
     assert!(resident);
@@ -215,8 +215,8 @@ fn should_count_a_large_row_as_the_checkpoint_does() -> MidgeResult<()> {
 
     // Act
     let sizes = (within.staged_bytes(), above.staged_bytes());
-    let within = within.commit(WriteOptions::cloud_async());
-    let above = above.commit(WriteOptions::cloud_async());
+    let within = within.commit(WriteOptions::buffered());
+    let above = above.commit(WriteOptions::buffered());
 
     // Assert
     assert!(sizes.0 <= limit && sizes.1 > limit, "{sizes:?} {limit}");

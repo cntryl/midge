@@ -34,7 +34,7 @@ fn acknowledge_rows(engine: &Engine, rows: &[(Vec<u8>, Vec<u8>)]) {
             .expect("write acknowledged row");
     }
     transaction
-        .commit(WriteOptions::cloud_strict())
+        .commit(WriteOptions::strict())
         .expect("actual strict cloud acknowledgment");
     engine.flush_cf(&cf).expect("actual publication");
 }

@@ -570,7 +570,7 @@ fn should_reject_writes_when_renewal_blocks_past_expiry() -> MidgeResult<()> {
     }
     let mut transaction = engine.begin_tx(default_cf.id(), TransactionMode::ReadWrite)?;
     transaction.put(b"fenced-key".to_vec(), b"value".to_vec(), None)?;
-    let write = transaction.commit(WriteOptions::sync());
+    let write = transaction.commit(WriteOptions::strict());
 
     // Assert
     assert!(!engine.is_primary_lease_healthy());
@@ -708,7 +708,7 @@ fn should_preserve_fenced_kind_when_empty_sync_commit_loses_writer_authority() -
     )?;
 
     // Act
-    let result = transaction.commit(WriteOptions::sync());
+    let result = transaction.commit(WriteOptions::strict());
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
@@ -862,7 +862,7 @@ fn assert_partitioned_compaction_engine_round_trip(
             )?;
         }
         let write_options = if engine.cloud_mode {
-            WriteOptions::cloud_strict()
+            WriteOptions::strict()
         } else {
             WriteOptions::buffered()
         };
@@ -872,7 +872,7 @@ fn assert_partitioned_compaction_engine_round_trip(
     let mut delete = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     delete.delete_range(b"key-0040".to_vec(), b"key-0080".to_vec())?;
     let delete_options = if engine.cloud_mode {
-        WriteOptions::cloud_strict()
+        WriteOptions::strict()
     } else {
         WriteOptions::buffered()
     };
@@ -1013,9 +1013,9 @@ fn should_reject_commit_when_runtime_validity_expires_without_watchdog() -> Midg
         for writes in [
             WriteOptions::best_effort(),
             if cloud {
-                WriteOptions::cloud_async()
+                WriteOptions::buffered()
             } else {
-                WriteOptions::sync()
+                WriteOptions::strict()
             },
         ] {
             let directory = tempfile::tempdir()?;
@@ -1090,11 +1090,7 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
         };
         let mut seeder = Engine::open(options(&current)?)?;
         let cf = seeder.get_column_family("default").unwrap();
-        let durability = if cloud {
-            WriteOptions::cloud_strict()
-        } else {
-            WriteOptions::sync()
-        };
+        let durability = WriteOptions::strict();
         let mut seed = seeder.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         seed.put(b"seed".to_vec(), b"original".to_vec(), None)?;
         seed.commit(durability)?;
@@ -1121,7 +1117,7 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
         successor.flush_cf(&successor_cf)?;
         successor.compact_all()?;
         let second = after_gc.commit(if cloud {
-            WriteOptions::cloud_async()
+            WriteOptions::buffered()
         } else {
             WriteOptions::best_effort()
         });

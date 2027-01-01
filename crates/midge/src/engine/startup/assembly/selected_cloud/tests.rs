@@ -95,7 +95,7 @@ fn assert_cache_held(path: &Path) {
 fn commit(engine: &Engine, family: u32) -> MidgeResult<u64> {
     let mut write = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     write.put(b"order".to_vec(), b"ready".to_vec(), None)?;
-    write.commit_with_sequence(WriteOptions::cloud_strict())
+    write.commit_with_sequence(WriteOptions::strict())
 }
 
 #[test]

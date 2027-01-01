@@ -12,7 +12,7 @@ fn open(opts: &OpenOptions) -> MidgeResult<Engine> {
 }
 
 fn commit(engine: &Engine, value: &[u8]) -> MidgeResult<u64> {
-    write(engine, 0, b"key", value, WriteOptions::sync())
+    write(engine, 0, b"key", value, WriteOptions::strict())
 }
 
 fn write(
@@ -73,7 +73,7 @@ fn should_recover_every_accepted_large_key_when_local_sync_crashes_before_flush(
     let before = device.files();
 
     // Act
-    let committed = write(&writer, 0, &key, b"v", WriteOptions::sync());
+    let committed = write(&writer, 0, &key, b"v", WriteOptions::strict());
     let crash = device.fork();
     drop(writer);
     crash.power_loss(1);
@@ -164,13 +164,13 @@ fn should_preserve_pinned_reads_when_compacting_selected_tables_before_reopen() 
     first.put(b"a".to_vec(), b"old".to_vec(), None)?;
     first.put(b"m".to_vec(), b"removed".to_vec(), None)?;
     first.put(b"z".to_vec(), b"kept".to_vec(), None)?;
-    first.commit(WriteOptions::sync())?;
+    first.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let pinned = engine.begin_tx(0, TransactionMode::ReadOnly)?;
     let mut second = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     second.put(b"a".to_vec(), b"new".to_vec(), None)?;
     second.delete_range(b"b".to_vec(), b"z".to_vec())?;
-    second.commit(WriteOptions::sync())?;
+    second.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let before = engine.storage_verifier().verify_storage(TIMEOUT)?;
     assert_eq!(before.manifest_files_verified, 2);
@@ -326,7 +326,7 @@ fn should_keep_family_incarnations_isolated_when_recreating_and_reopening() -> M
         .build()?;
     let mut engine = open(&options)?;
     let old = engine.create_column_family("events")?;
-    write(&engine, old.id(), b"key", b"old", WriteOptions::sync())?;
+    write(&engine, old.id(), b"key", b"old", WriteOptions::strict())?;
     let safe_drop = engine.drop_column_family(old.id());
     engine.flush_cf(&old)?;
     let pinned = engine.begin_tx(old.id(), TransactionMode::ReadOnly)?;

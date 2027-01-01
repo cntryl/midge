@@ -25,14 +25,14 @@ fn should_account_strict_sync_boundaries_through_restart() -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut warmup = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     warmup.put(b"first".to_vec(), b"one".to_vec(), None)?;
-    warmup.commit(WriteOptions::sync())?;
+    warmup.commit(WriteOptions::strict())?;
     let before = engine.metrics().get_runtime_metrics()?;
     let initial = selection(directory.path())?;
 
     // Act
     let mut measured = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     measured.put(b"second".to_vec(), b"two".to_vec(), None)?;
-    measured.commit(WriteOptions::sync())?;
+    measured.commit(WriteOptions::strict())?;
     let after = engine.metrics().get_runtime_metrics()?;
 
     // Assert: the new prefix is selected by a staged file sync followed by
@@ -76,7 +76,7 @@ fn should_persist_a_proof_for_each_separate_strict_group() -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut warmup = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     warmup.put(b"first".to_vec(), b"one".to_vec(), None)?;
-    warmup.commit(WriteOptions::sync())?;
+    warmup.commit(WriteOptions::strict())?;
     let before = engine.metrics().get_runtime_metrics()?;
     let mut previous = selection(directory.path())?;
 
@@ -84,7 +84,7 @@ fn should_persist_a_proof_for_each_separate_strict_group() -> MidgeResult<()> {
     for key in [b"second".as_slice(), b"third"] {
         let mut measured = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         measured.put(key.to_vec(), b"value".to_vec(), None)?;
-        measured.commit(WriteOptions::sync())?;
+        measured.commit(WriteOptions::strict())?;
         let selected = selection(directory.path())?;
         assert_eq!(selected.generation, previous.generation + 1);
         assert_eq!(selected.predecessor, previous.identity()?);

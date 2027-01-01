@@ -72,7 +72,7 @@ fn should_keep_all_large_values_readable_after_cloud_publication_releases_stagin
             tx.put(key.as_bytes().to_vec(), large_value.clone(), None)
                 .expect("stage large value");
         }
-        tx.commit(buffered_write_options(mode)).expect("commit");
+        tx.commit(WriteOptions::buffered()).expect("commit");
 
         // Act: publish the complete SST remotely and release its staging file.
         engine.flush_cf(&cf).expect("flush");
@@ -125,7 +125,7 @@ fn should_keep_writes_running_when_published_ssts_exceed_local_budget() {
                 None,
             )
             .expect("put");
-            match tx.commit(WriteOptions::cloud_strict()) {
+            match tx.commit(WriteOptions::strict()) {
                 Ok(()) => break,
                 Err(MidgeError::NoSpace(message))
                     if message == "ephemeral local disk budget cannot admit WAL append" =>
@@ -212,7 +212,7 @@ fn should_accept_more_writes_after_cloud_flush_releases_staging() {
                 tx.put(key.as_bytes().to_vec(), medium_value.clone(), None)
                     .expect("stage initial value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("publish admitted batch");
         }
 
@@ -231,7 +231,7 @@ fn should_accept_more_writes_after_cloud_flush_releases_staging() {
             let key = format!("resume_key_{i:02}");
             tx.put(key.as_bytes().to_vec(), medium_value.clone(), None)
                 .expect("stage subsequent value");
-            tx.commit(WriteOptions::cloud_strict())
+            tx.commit(WriteOptions::strict())
                 .expect("acknowledge subsequent write");
         }
 
@@ -273,7 +273,7 @@ fn should_read_published_cloud_ssts_without_local_replica() {
         tx.put(key.as_bytes().to_vec(), small_value.to_vec(), None)
             .expect("put");
     }
-    tx.commit(WriteOptions::cloud_async()).expect("commit");
+    tx.commit(WriteOptions::buffered()).expect("commit");
     engine.flush_cf(&cf).expect("flush");
 
     // Act: Read published SST blocks through the cloud-backed reader.
@@ -322,7 +322,7 @@ fn should_fetch_from_cloud_after_local_eviction() {
             tx.put(key.as_bytes().to_vec(), value.clone(), None)
                 .expect("put");
         }
-        tx.commit(WriteOptions::cloud_async()).expect("commit");
+        tx.commit(WriteOptions::buffered()).expect("commit");
     }
     engine.flush_cf(&cf).expect("publish and evict SST");
 
@@ -369,7 +369,7 @@ fn should_recover_every_published_cloud_value_without_restoring_local_sst_replic
                 tx.put(key.as_bytes().to_vec(), value.clone(), None)
                     .expect("stage published value");
             }
-            tx.commit(buffered_write_options(mode)).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush");
 
             engine
@@ -427,7 +427,7 @@ fn should_preserve_snapshot_values_when_cloud_publication_removes_local_staging(
             tx.put(key.as_bytes().to_vec(), value.clone(), None)
                 .expect("stage snapshot value");
         }
-        tx.commit(WriteOptions::cloud_strict()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
         engine.flush_cf(&cf).expect("flush");
 
         // Create read snapshot (holds reference to SST)
@@ -446,7 +446,7 @@ fn should_preserve_snapshot_values_when_cloud_publication_removes_local_staging(
                 .put(key.into_bytes(), replacement.clone(), None)
                 .unwrap();
         }
-        writer.commit(WriteOptions::cloud_strict()).unwrap();
+        writer.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&cf).expect("publish replacement SST");
         engine
             .compact_all()

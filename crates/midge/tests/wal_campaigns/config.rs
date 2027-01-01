@@ -87,21 +87,6 @@ impl Mode {
         }
     }
 
-    /// What `durability` asks of the engine here.
-    pub(crate) fn write_options(self, durability: Durability) -> WriteOptions {
-        match (durability, self) {
-            (Durability::Sync, Self::Local) => WriteOptions::sync(),
-            (Durability::Buffered, Self::Local) => WriteOptions::buffered(),
-            (Durability::Sync, Self::SimulatedCloud | Self::ProviderCloud) => {
-                WriteOptions::cloud_strict()
-            }
-            (Durability::Buffered, Self::SimulatedCloud | Self::ProviderCloud) => {
-                WriteOptions::cloud_async()
-            }
-            (Durability::BestEffort, _) => WriteOptions::best_effort(),
-        }
-    }
-
     /// The lease TTL campaigns use here.
     fn lease_ttl_millis(self) -> u64 {
         match self {
@@ -217,5 +202,15 @@ impl Config {
 
     pub(crate) fn faulting(self) -> bool {
         self.store_faults != StoreFaults::None
+    }
+}
+
+impl Durability {
+    pub(crate) fn write_options(self) -> WriteOptions {
+        match self {
+            Self::Sync => WriteOptions::strict(),
+            Self::Buffered => WriteOptions::buffered(),
+            Self::BestEffort => WriteOptions::best_effort(),
+        }
     }
 }

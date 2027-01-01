@@ -56,7 +56,7 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
 
     let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     writer.put(b"fit".to_vec(), b"writable".to_vec(), None)?;
-    writer.commit(WriteOptions::cloud_strict())?;
+    writer.commit(WriteOptions::strict())?;
     let read = engine.begin_tx(0, TransactionMode::ReadOnly)?;
     assert_eq!(read.get(b"fit")?.as_deref(), Some(b"writable".as_slice()));
     Ok(())
@@ -79,7 +79,7 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
     let write = || {
         let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         transaction.put(b"key".to_vec(), vec![7; 32 * 1024], None)?;
-        transaction.commit(WriteOptions::cloud_strict())
+        transaction.commit(WriteOptions::strict())
     };
 
     // Act
@@ -135,7 +135,7 @@ fn commit_large(engine: &Engine, mib: usize, options: WriteOptions) -> MidgeResu
 fn commit_small(engine: &Engine) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     transaction.put(b"small".to_vec(), b"value".to_vec(), None)?;
-    transaction.commit(WriteOptions::cloud_strict())
+    transaction.commit(WriteOptions::strict())
 }
 
 fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
@@ -147,7 +147,7 @@ fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
             .expect("options"),
     )
     .expect("engine");
-    let large = commit_large(&engine, mib, WriteOptions::cloud_strict());
+    let large = commit_large(&engine, mib, WriteOptions::strict());
     let small = commit_small(&engine);
     (large, small)
 }
@@ -200,7 +200,7 @@ fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() 
             .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
             .build()?,
     )?;
-    commit_large(&engine, 40, WriteOptions::cloud_async())?;
+    commit_large(&engine, 40, WriteOptions::buffered())?;
     let stopped = engine.shutdown(Duration::from_secs(60));
     drop(engine);
     fail::remove("midge::cloud::inject_fail_wal_upload");
@@ -245,9 +245,9 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
     let mut result = Ok(());
     for index in 0..=earlier {
         let options = if index < earlier {
-            WriteOptions::cloud_async()
+            WriteOptions::buffered()
         } else {
-            WriteOptions::cloud_strict()
+            WriteOptions::strict()
         };
         let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         transaction.put(

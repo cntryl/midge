@@ -18,7 +18,7 @@ fn should_preserve_local_data_when_timed_startup_completes() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     write.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    write.commit(WriteOptions::sync()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
 
     // Act
     engine.flush_cf(&cf).unwrap();

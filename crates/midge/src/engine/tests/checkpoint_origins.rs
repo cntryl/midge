@@ -18,11 +18,7 @@ fn write_rows(engine: &Engine, start: u8, end: u8) {
             .put(vec![index], vec![index; 128], None)
             .unwrap();
     }
-    let write_options = if engine.cloud_mode {
-        WriteOptions::cloud_strict()
-    } else {
-        WriteOptions::sync()
-    };
+    let write_options = WriteOptions::strict();
     transaction
         .commit(write_options)
         .expect("actual acknowledgement");
