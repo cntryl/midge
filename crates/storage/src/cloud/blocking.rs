@@ -316,6 +316,9 @@ impl<'a> BlockingCloud<'a> {
             .transpose()
     }
 
+    /// Success proves that the provider holds exactly these bytes, from its
+    /// checksum receipt or from one full read if it sends none.
+    ///
     /// An admitted FORMAT 10 stage can be reclaimed only after each payload
     /// PUT has a positive terminal reply. Readback alone can prove bytes, but
     /// cannot prove that a timed-out request will never create them again.

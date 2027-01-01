@@ -79,6 +79,11 @@ impl Selected {
     }
 
     fn read(&self, io: &BlockingCloud<'_>, database: Identity) -> MidgeResult<Root> {
+        self.read_pinned(io, database, self.identity()?)
+    }
+
+    /// The exact object version that this reference names.
+    fn identity(&self) -> MidgeResult<ObjectMetadata> {
         if self.length == 0
             || self.length > MAX_ROOT_BYTES as u64
             || self.etag.len() > 1024
@@ -94,7 +99,7 @@ impl Selected {
         StoragePrecondition::IfMatch(identity.clone())
             .headers()
             .map_err(|_| invalid("missing root version"))?;
-        self.read_pinned(io, database, identity)
+        Ok(identity)
     }
 
     fn read_restored(&self, io: &BlockingCloud<'_>, database: Identity) -> MidgeResult<Root> {
@@ -123,7 +128,11 @@ impl Selected {
         if self.length != bytes.len() as u64 || self.digest != digest(&bytes) {
             return Err(invalid("selected remote root changed"));
         }
-        let root = Root::decode(&bytes, database)?;
+        Self::decode(&bytes, database)
+    }
+
+    fn decode(bytes: &[u8], database: Identity) -> MidgeResult<Root> {
+        let root = Root::decode(bytes, database)?;
         if root.active.is_some() {
             return Err(invalid("private WAL in shared root"));
         }
@@ -132,21 +141,24 @@ impl Selected {
 
     fn stage(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<Self> {
         let bytes = root.encode()?;
+        if Self::decode(&bytes, root.database)? != *root {
+            return Err(invalid("staged root differs from candidate"));
+        }
         let hash = digest(&bytes);
         let key = Self::key(hash);
+        // This proves the stored bytes, so only their version is still unknown.
         io.put_immutable_terminal(&key, &bytes)?;
         let proof = io
             .range_identity(&key)?
-            .ok_or_else(|| invalid("staged root disappeared"))?;
+            .filter(|head| head.size == bytes.len() as u64)
+            .ok_or_else(|| invalid("missing or changed staged root"))?;
         let selected = Self {
             digest: hash,
             length: proof.size,
             etag: proof.etag,
             generation: proof.generation,
         };
-        if selected.read(io, root.database)? != *root {
-            return Err(invalid("staged root differs from candidate"));
-        }
+        selected.identity()?;
         Ok(selected)
     }
 }
