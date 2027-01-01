@@ -79,7 +79,7 @@ pub(crate) use scan::SnapshotScan;
 pub(crate) use selected::{
     KnownTables, OutputPins, PreparedCloudView, SelectedTable, SelectedTables,
 };
-pub(crate) use switch::{FlushSwitch, Replacement, SnapshotCell};
+pub(crate) use switch::{MemtableSwitch, Replacement, SnapshotCell};
 
 impl std::fmt::Debug for ReadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

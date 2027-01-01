@@ -204,6 +204,8 @@ Three cases keep the memtable:
 - a dropped column family has no table to move to;
 - if the replacement cannot be built, for example without memory for its index, the transaction keeps reading the memtable and Midge logs a warning.
 
+An in-memory database never flushes. Under memtable pressure it copies the rows that are still needed into a new memtable and moves open transactions to that copy. The copy keeps every version, and every row not yet expired, that an open transaction can see, so a transaction that stays open still limits how much can be freed. An open iterator keeps the old memtable until it ends.
+
 Transactions are registered in `RuntimeState.active_snapshots` during `begin_tx` and unregistered on commit, rollback, or drop. Each registration includes sequence and pinned SST names used by compaction/GC retention logic.
 
 ### Consistency guarantee

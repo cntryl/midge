@@ -48,6 +48,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - In-memory databases free the memory of deleted, range-deleted and expired
   keys. Under memtable pressure they copy the live rows into a new memtable, so
   writes no longer stall for good with almost nothing live (#1588).
+- An open transaction no longer keeps that memory either, so
+  `wait_for_write_stall_clear` reports room while its caller holds the
+  transaction that it is about to commit (#1599).
 - A cloud write stall for local disk space is reported clear only when the
   refused commit fits in full, its WAL record included. Before, a retry could be
   refused again (#1596).
