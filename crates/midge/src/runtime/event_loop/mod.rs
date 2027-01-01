@@ -31,6 +31,7 @@ mod flush_pipeline;
 mod groups;
 mod manifest;
 mod memtable_apply;
+mod parked_commits;
 mod read_path;
 mod scheduler;
 mod settle;

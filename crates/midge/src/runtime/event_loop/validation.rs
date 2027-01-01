@@ -210,6 +210,11 @@ impl ValidationCoordinator {
         }
     }
 
+    #[cfg(all(test, feature = "failpoints"))]
+    pub(super) fn completions_for_test(&self) -> Receiver<ValidationCompletion> {
+        self.completions.clone()
+    }
+
     pub(super) fn has_ready_result(&self) -> bool {
         !self.completions.is_empty()
     }

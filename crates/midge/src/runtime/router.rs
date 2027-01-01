@@ -17,6 +17,8 @@ struct PendingRequest {
     request_kind: &'static str,
     registered_at: Instant,
     deadline: Option<OperationDeadline>,
+    /// How long a refused commit may wait for room.
+    admission: Option<OperationDeadline>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,9 +168,23 @@ impl ResponseRouter {
                 request_kind,
                 registered_at,
                 deadline,
+                admission: None,
             },
         );
         rx
+    }
+
+    /// Let the registered commit wait for room until `admission`.
+    pub(crate) fn set_admission_deadline(&self, request_id: u64, admission: OperationDeadline) {
+        if let Some(mut pending) = self.pending.get_mut(&request_id) {
+            pending.admission = Some(admission);
+        }
+    }
+
+    pub(crate) fn admission_deadline(&self, request_id: u64) -> Option<OperationDeadline> {
+        self.pending
+            .get(&request_id)
+            .and_then(|pending| pending.admission)
     }
 
     #[cfg(test)]
@@ -659,6 +675,7 @@ mod tests {
                 request_kind: "Queue",
                 registered_at: Instant::now(),
                 deadline: None,
+                admission: None,
             },
         );
         let completer = Arc::clone(&router);
