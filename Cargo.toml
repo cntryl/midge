@@ -38,7 +38,7 @@ hmac = "0.13"
 hostname = "0.4"
 libc = "0.2"
 loom = "0.7"
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 md5 = { package = "md-5", version = "0.11" }
 mimalloc = "3.7"
 num_cpus = "1.17"
