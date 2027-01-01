@@ -301,6 +301,7 @@ fn should_keep_submission_order_when_an_earlier_commit_is_still_checking() -> Mi
             .build()?,
     )?;
     let family = default_cf(&engine);
+    let other = engine.create_column_family("other")?;
     let mut seed = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     seed.put(b"seed".to_vec(), b"value".to_vec(), None)?;
     seed.commit(WriteOptions::sync())?;
@@ -317,11 +318,15 @@ fn should_keep_submission_order_when_an_earlier_commit_is_still_checking() -> Mi
     checked.put(b"last".to_vec(), b"first".to_vec(), None)?;
     let mut plain = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     plain.put(b"last".to_vec(), b"second".to_vec(), None)?;
+    let mut unrelated = engine.begin_tx(other.id(), TransactionMode::ReadWrite)?;
+    unrelated.put(b"last".to_vec(), b"elsewhere".to_vec(), None)?;
 
     // Act
     let mut checked = checked.submit(WriteOptions::sync())?;
     entered.recv_timeout(HANG_LIMIT).expect("check held");
     let mut plain = plain.submit(WriteOptions::sync())?;
+    // Another family does not wait for the held check.
+    answer(&mut unrelated.submit(WriteOptions::sync())?)?;
     let overtook = plain.wait(SHORT_WAIT);
     drop(release);
     let first = answer(&mut checked)?;
