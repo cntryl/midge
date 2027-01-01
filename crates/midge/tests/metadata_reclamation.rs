@@ -72,6 +72,59 @@ fn should_remove_superseded_local_metadata_when_flushes_repeat() -> MidgeResult<
     assert_rows(&reopened, 40)
 }
 
+#[test]
+fn should_bound_local_files_when_a_database_restarts_between_compactions() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let open = || {
+        Engine::open(
+            OpenOptions::local(directory.path())
+                .background_compaction(false)
+                .build()?,
+        )
+    };
+    let files = || -> Vec<String> {
+        std::fs::read_dir(directory.path())
+            .expect("list database")
+            .map(|entry| entry.expect("entry").file_name().into_string().unwrap())
+            .collect()
+    };
+    let mut engine = open()?;
+
+    // Act: each round leaves SSTs and WAL that only the next writer replaces.
+    for _ in 0..4 {
+        let family = engine.get_column_family("default").expect("default family");
+        for key in 0..3 {
+            put(&engine, key, WriteOptions::sync())?;
+            engine.flush_cf(&family)?;
+        }
+        put(&engine, 3, WriteOptions::sync())?;
+        engine.shutdown(TIMEOUT)?;
+        engine = open()?;
+        let family = engine.get_column_family("default").expect("default family");
+        engine.flush_cf(&family)?;
+        engine.compact_all()?;
+    }
+    let layout = engine.metrics().get_storage_layout()?;
+    let live: usize = layout.levels.iter().map(|level| level.file_count).sum();
+    let settled = settles(|| {
+        let names = files();
+        names
+            .iter()
+            .filter(|name| name.rsplit('.').next() == Some("sst"))
+            .count()
+            == live
+            && ["WAL-", "MANIFEST-", "INTENTS-", "HISTORY-"]
+                .iter()
+                .all(|kind| starting_with(&names, kind) <= 2)
+    });
+
+    // Assert
+    assert!(settled, "{:#?}", files());
+    engine.shutdown(TIMEOUT)?;
+    assert_rows(&open()?, 4)
+}
+
 fn check_cloud(objects: &SimulatedObjectStore, delay: Duration, commits: u32) -> MidgeResult<()> {
     // Arrange
     let directory = tempfile::tempdir()?;

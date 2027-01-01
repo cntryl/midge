@@ -105,6 +105,9 @@ pub(super) struct Selector {
     namespace: Namespace,
     selected: Root,
     history: super::history::Retained,
+    /// Roots replaced before the journal worker starts. The worker takes them
+    /// and removes the files that only they named.
+    replaced: Option<Vec<Root>>,
     fenced: bool,
 }
 
@@ -136,6 +139,7 @@ impl Selector {
             namespace: owner,
             syncs,
             selected: initial,
+            replaced: Some(Vec::new()),
             fenced: false,
         })
     }
@@ -162,6 +166,7 @@ impl Selector {
             namespace,
             syncs: PublicationSyncs::default(),
             selected,
+            replaced: Some(Vec::new()),
             fenced: false,
         })
     }
@@ -202,7 +207,10 @@ impl Selector {
             self.fenced = true;
             return Err(error);
         }
-        self.selected = pending.next;
+        let previous = std::mem::replace(&mut self.selected, pending.next);
+        if let Some(replaced) = &mut self.replaced {
+            replaced.push(previous);
+        }
         Ok(())
     }
 }

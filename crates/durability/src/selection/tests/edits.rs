@@ -19,6 +19,7 @@ use cntryl_midge_table::{
 };
 
 mod coverage;
+mod inherited;
 mod restart;
 mod worker;
 

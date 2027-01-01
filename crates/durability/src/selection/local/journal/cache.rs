@@ -237,6 +237,7 @@ impl CacheJournal {
                         syncs,
                         namespace,
                         selected: initial,
+                        replaced: None,
                         fenced: false,
                     },
                 )

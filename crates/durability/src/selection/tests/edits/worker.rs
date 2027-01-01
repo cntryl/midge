@@ -706,97 +706,6 @@ fn should_fence_both_handles_when_catalog_selection_fails() {
 }
 
 #[test]
-fn should_keep_inherited_inputs_when_a_predecessor_backup_outlives_its_writer() {
-    // Arrange
-    let device = CrashDevice::new();
-    let fs: Arc<dyn cntryl_midge_core::io::Fs> = Arc::new(device.fs());
-    let memory = ResourceBudget::new(2 * 1024 * 1024);
-    let (journal, _) = local::open(fs.clone(), WRITER, &memory, TIMEOUT).unwrap();
-    let (writer, handle) = journal.into_writer_with_catalog(memory.clone()).unwrap();
-    append_one(writer.as_ref(), 1);
-    writer.sync_with_timeout(TIMEOUT).unwrap();
-    let selected = handle.selected(TIMEOUT).unwrap();
-    let database = selected.root().database;
-    let wal = local::recover_memtables(&device.fs(), database, &memory).unwrap();
-    let source = &wal.memtables[&0];
-    let factory =
-        TableFactory::from_selection(&selected, 0, 4096, CompressionPolicy::None).unwrap();
-    let built = factory
-        .flush(source, wal.through, &memory)
-        .unwrap()
-        .retain(source.clone())
-        .unwrap();
-    let table = built.table().id();
-    let edit = CatalogEdit::PrepareFlush {
-        built: built.clone(),
-        through: wal.through,
-    };
-    handle
-        .publish(selected.root(), [10; 16], edit, TIMEOUT)
-        .unwrap();
-    let pending = handle.selected(TIMEOUT).unwrap();
-    handle
-        .publish(
-            pending.root(),
-            [11; 16],
-            CatalogEdit::CommitIntent([10; 16]),
-            TIMEOUT,
-        )
-        .unwrap();
-    let old_cut = handle.selected(TIMEOUT).unwrap();
-    drop(writer);
-
-    // Act
-    let (next, _) = local::open(fs, [12; 16], &memory, TIMEOUT).unwrap();
-    let (_successor, handle) = next.into_writer_with_catalog(memory.clone()).unwrap();
-    let installed = handle.selected(TIMEOUT).unwrap();
-    let factory =
-        TableFactory::from_selection(&installed, 0, 4096, CompressionPolicy::None).unwrap();
-    let replacement = factory.flush(source, wal.through, &memory).unwrap().id();
-    let output = factory
-        .verify_output(&replacement.name(), memory.clone())
-        .unwrap();
-    let edit = CatalogEdit::PrepareCompaction {
-        inputs: vec![table.table],
-        level: 1,
-        outputs: vec![output],
-    };
-    handle
-        .publish(installed.root(), [13; 16], edit, TIMEOUT)
-        .unwrap();
-    let prepared = handle.selected(TIMEOUT).unwrap();
-    handle
-        .publish(
-            prepared.root(),
-            [14; 16],
-            CatalogEdit::CommitIntent([13; 16]),
-            TIMEOUT,
-        )
-        .unwrap();
-    drop((installed, prepared));
-    assert!(handle
-        .selected(TIMEOUT)
-        .unwrap()
-        .catalog()
-        .retired(table.table));
-
-    // Assert
-    let backup = CrashDevice::new();
-    old_cut.backup(&backup.fs(), [15; 16]).unwrap();
-    let restored = CrashDevice::new();
-    let root = local::restore(&backup.fs(), &restored.fs(), database, [16; 16]).unwrap();
-    let catalog = local::Catalog::read(&restored.fs(), &root).unwrap();
-    let (_, input) = catalog.tables().next().unwrap();
-    assert_eq!(input.id(), table);
-    let restored_fs = restored.fs();
-    let reader = input.open_local(&restored_fs, memory.into()).unwrap();
-    assert!(matches!(
-        reader.get(b"key", 3, 0).unwrap(),
-        KeyState::Value(_, 2, None, _)
-    ));
-}
-
-#[test]
 fn should_reopen_the_durable_cut_when_a_stopped_worker_has_an_outstanding_reader() {
     // Arrange
     let device = CrashDevice::new();
@@ -977,7 +886,7 @@ fn should_name_the_blocking_family_when_the_sealed_history_fills() {
 }
 
 /// Replaces the single live table with an equal one at the next level.
-fn replace_table(
+pub(super) fn replace_table(
     handle: &local::CatalogHandle,
     memory: &ResourceBudget,
     live: &mut crate::selection::table::TableId,

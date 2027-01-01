@@ -93,6 +93,13 @@ impl Log {
         }
     }
 
+    fn journal_mut(&mut self) -> &mut Journal {
+        match self {
+            Self::Local(journal) => journal,
+            Self::Cache(cache) => &mut cache.journal,
+        }
+    }
+
     fn write<T>(
         &mut self,
         writes: impl Iterator<Item = (u32, u64)>,
@@ -546,7 +553,7 @@ fn start_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Box<dyn WalWrit
     Ok(Box::new(start_journal_worker(log, memory)?))
 }
 
-fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<JournalWriter> {
+fn start_journal_worker(mut log: Log, memory: ResourceBudget) -> MidgeResult<JournalWriter> {
     let journal = log.journal();
     journal.ready()?;
     let root = &journal.selector.selected;
@@ -568,7 +575,7 @@ fn start_journal_worker(log: Log, memory: ResourceBudget) -> MidgeResult<Journal
             sequence_limit: root.sequence_limit,
         },
     }));
-    let retirement = super::retirement::Retirement::new(active.segment, journal);
+    let retirement = super::retirement::Retirement::new(log.journal_mut());
     let overlap = match &log {
         Log::Local(_) => Some(overlap::Overlap::start()?),
         Log::Cache(_) => None,
