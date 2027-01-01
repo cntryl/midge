@@ -27,6 +27,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- A cloud read no longer downloads a range again when the local disk cache
+  already holds it in several neighbouring pieces, such as a batch over pages
+  that were read one at a time (#1589).
 - Builds with `cloud-common` but no provider feature compile again, including
   `--features telemetry` without default features. Opening a cloud store there
   fails with the error naming the provider feature to enable (#1590).
