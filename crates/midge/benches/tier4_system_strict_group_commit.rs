@@ -6,8 +6,6 @@
 
 use cntryl_midge::{Engine, OpenOptions, Query, TransactionMode, WriteOptions};
 use cntryl_stress::{stress, stress_main, ObservationDirection, ObservationUnit, StressContext};
-use std::fs;
-use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -157,20 +155,15 @@ fn run_wave(engine: &Arc<Engine>, cf_id: cntryl_midge::ColumnFamilyId, wave: usi
     })
 }
 
-fn sst_footprint(path: &Path) -> (usize, u64) {
-    fs::read_dir(path.join("sst"))
-        .expect("read final SST directory")
-        .filter_map(|entry| {
-            let entry = entry.expect("read final SST entry");
-            (entry
-                .file_type()
-                .expect("read final SST file type")
-                .is_file()
-                && entry.path().extension().is_some_and(|ext| ext == "sst"))
-            .then(|| entry.metadata().expect("read final SST metadata").len())
-        })
-        .fold((0, 0), |(count, bytes), size| {
-            (count + 1, bytes.saturating_add(size))
+fn sst_footprint(engine: &Engine) -> (usize, u64) {
+    engine
+        .metrics()
+        .get_storage_layout()
+        .expect("read final SST layout")
+        .levels
+        .iter()
+        .fold((0, 0), |(count, bytes), level| {
+            (count + level.file_count, bytes + level.total_bytes)
         })
 }
 
@@ -269,11 +262,11 @@ fn execute_system_workload() -> SystemOutcome {
     let mut reopened =
         Engine::open(options).expect("reopen strict system benchmark database after compaction");
     verify_reopened(&reopened, expected);
+    let (final_sst_count, final_sst_bytes) = sst_footprint(&reopened);
     reopened
         .shutdown(Duration::from_secs(30))
         .expect("cleanly shut down reopened strict system database");
     let total = total_started_at.elapsed();
-    let (final_sst_count, final_sst_bytes) = sst_footprint(temp.path());
 
     SystemOutcome {
         strict_ingest,

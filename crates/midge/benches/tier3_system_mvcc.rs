@@ -178,10 +178,12 @@ fn run_read_latest_of_many_versions_case(
     );
     let reads =
         read_path_after.candidate_sst_files_checked - read_path_before.candidate_sst_files_checked;
+    let blocks =
+        read_path_after.candidate_blocks_checked - read_path_before.candidate_blocks_checked;
+    assert!(reads > 0, "the reads must reach the SST");
     assert!(
-        read_path_after.candidate_blocks_checked - read_path_before.candidate_blocks_checked
-            > reads.saturating_mul(8),
-        "the hot key's retained versions must span many candidate blocks"
+        blocks <= reads.saturating_mul(2),
+        "a lookup must not read through the hot key's retained versions"
     );
 
     drop(reader);
