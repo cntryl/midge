@@ -210,13 +210,12 @@ fn assert_empty_compaction_recovery(case: &CrashCase, counters: &mut Counters) {
         assert_eq!(recovery.intent_log_entries_replayed, expected);
         let cf = engine.get_column_family("default").unwrap();
         let layout = engine.metrics().get_storage_layout().unwrap();
-        if pending || committed {
-            assert!(layout
-                .levels
-                .iter()
-                .flat_map(|level| &level.files)
-                .all(|file| file.cf_id != cf.id()));
-        }
+        let inputs_remain = layout
+            .levels
+            .iter()
+            .flat_map(|level| &level.files)
+            .any(|file| file.cf_id == cf.id());
+        assert_eq!(inputs_remain, !pending && !committed);
         {
             let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
             let rows = tx.scan(&Query::new()).unwrap().try_collect().unwrap();

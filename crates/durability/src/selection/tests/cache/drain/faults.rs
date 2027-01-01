@@ -318,6 +318,51 @@ fn should_publish_a_cloud_flush_once_when_its_output_is_staged() -> MidgeResult<
 }
 
 #[test]
+fn should_accept_the_same_flush_later_when_every_attempt_to_select_it_is_refused() -> MidgeResult<()>
+{
+    // Arrange
+    let ready = ready_to_flush()?;
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let task = ready.task;
+    let retry = CloudFlush {
+        installed: task.installed.clone(),
+        fs: task.fs.clone(),
+        memtable: task.memtable.clone(),
+        compression: task.compression.clone(),
+        ..task
+    };
+    ready.cloud.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec!["db/roots/".into()],
+        operations: vec![Operation::Put],
+    });
+
+    // Act
+    let flushes = ready.owner.flush_handle();
+    let refused = flushes.publish(task, &ready.memory, &deadline);
+    let attempts = ready
+        .cloud
+        .trace()
+        .iter()
+        .filter(|(_, fate)| *fate == Fate::FailBefore(Failure::Server))
+        .count();
+    ready.cloud.set_schedule(Schedule::Eager);
+    append_one(ready.worker.as_ref(), 4);
+    publish(&ready.owner)?;
+    let (selected, _) = flushes.publish(retry, &ready.memory, &deadline)?;
+
+    // Assert: nothing was selected, so neither the writer nor its private WAL
+    // was fenced, and the family could be flushed again.
+    let refused = refused.map(drop);
+    assert!(matches!(refused, Err(MidgeError::Io(_))), "{refused:?}");
+    assert_eq!(attempts, 4, "one attempt and three retries");
+    assert_eq!(selected.catalog().tables().count(), 1);
+    assert_eq!(selected.catalog().family_frontier(0)?, 3);
+    Ok(())
+}
+
+#[test]
 fn should_keep_the_writer_when_one_flush_request_fails_temporarily() -> MidgeResult<()> {
     // Arrange: a run without a fault lists the requests to fail.
     let (control, requests) = flushed(None)?;

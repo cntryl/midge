@@ -7,6 +7,7 @@ use super::{
     Writer, DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use crate::selection::invalid;
+use cntryl_midge_storage::cloud::{CloudRetryPolicy, WalUploadRetryPolicy};
 
 #[derive(Clone)]
 pub(super) struct TableHandle {
@@ -151,7 +152,7 @@ impl Writer {
         verify: impl FnOnce(&CloudSelection) -> MidgeResult<()>,
     ) -> MidgeResult<Arc<CloudSelection>> {
         self.check_table_edit(installed, deadline)?;
-        let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
+        let policy = WalUploadRetryPolicy::default();
         let mut failures = 0_u32;
         let (publication, remove_only) = loop {
             let publication = *uuid::Uuid::new_v4().as_bytes();
@@ -168,10 +169,15 @@ impl Writer {
                 Err(error) if self.fenced => return Err(self.unresolved_table_edit(&error)),
                 Err(error) => error,
             };
-            // The outputs are already uploaded. Try again, not upload again.
+            // The outputs are already uploaded, so a brief failure should not
+            // discard them. A longer one must not hold up this thread, which
+            // also publishes the WAL.
             failures = failures.saturating_add(1);
             let delay = policy.delay_after(failures);
-            if !super::super::is_temporary(&error) || deadline.remaining() <= delay {
+            if !super::super::is_temporary(&error)
+                || failures > CloudRetryPolicy::default().max_retries
+                || deadline.remaining() <= delay
+            {
                 return Err(error);
             }
             // Wait like an idle worker, which keeps renewing the lease.
