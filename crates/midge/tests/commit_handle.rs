@@ -246,7 +246,7 @@ fn should_wake_one_thread_for_each_commit_when_its_answer_is_there() {
 }
 
 #[test]
-fn should_call_back_at_once_when_the_commit_was_already_answered() {
+fn should_call_back_when_the_commit_was_already_answered() {
     // Arrange
     let engine = Engine::open(OpenOptions::in_memory().build().expect("options")).expect("open");
     let mut answered = write(&engine, 1, b"value")

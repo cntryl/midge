@@ -32,9 +32,9 @@ fn credit_once(engine: &Engine, expected: &[u8], spill: bool) -> MidgeResult<()>
                 return Err(error);
             }
             check.assert_value(RECEIPT.to_vec(), Some(expected.to_vec()))?;
-            check.commit(WriteOptions::strict())
+            check.commit(WriteOptions::strict()).map(drop)
         }
-        result => result,
+        result => result.map(drop),
     }
 }
 

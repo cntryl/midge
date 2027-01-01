@@ -86,9 +86,14 @@ enum Command {
     Backup(Box<BackupCapture>, Sender<MidgeResult<CloudBackupCut>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
     ReadFlush(Box<flush::ReadRequest>, Sender<MidgeResult<flush::Read>>),
-    Flush(Box<flush::Checked>, Sender<MidgeResult<flush::Receipt>>),
+    Flush(
+        Box<flush::Checked>,
+        tables::Turn,
+        Sender<MidgeResult<flush::Receipt>>,
+    ),
     Compact(
         Box<compaction::Staged>,
+        tables::Turn,
         Sender<MidgeResult<Arc<CloudSelection>>>,
     ),
     Reserve {
@@ -513,6 +518,9 @@ struct PendingCut {
     failures: u32,
     pressure_failures: u32,
     due: Instant,
+    /// A segment was just published and more are owed. One waiting request
+    /// goes first, so neither side can starve the other.
+    yielding: bool,
 }
 
 impl PendingCut {
@@ -528,6 +536,7 @@ impl PendingCut {
             failures: 0,
             pressure_failures: 0,
             due: Instant::now(),
+            yielding: false,
         }
     }
 }
@@ -580,11 +589,7 @@ impl Coordinator {
     fn run(mut self, requests: &Receiver<Command>) {
         let mut pending: Option<PendingCut> = None;
         let ended = loop {
-            let due = pending
-                .as_ref()
-                .map(|cut| cut.due)
-                .or_else(|| self.writer.retirement.wake());
-            let request = match self.writer.receive_until(requests, self.timeout, due) {
+            let request = match self.next_request(requests, pending.as_mut()) {
                 Ok(request) => request,
                 Err(error) => break error,
             };
@@ -633,11 +638,13 @@ impl Coordinator {
                     let result = self.writer.read_flush(&request, deadline);
                     let _ = reply.send(result);
                 }
-                Command::Flush(staged, reply) => {
+                Command::Flush(_, turn, _) if !turn.start() => {}
+                Command::Flush(staged, _, reply) => {
                     let result = self.writer.publish_flush(*staged, deadline);
                     let _ = reply.send(result);
                 }
-                Command::Compact(staged, reply) => {
+                Command::Compact(_, turn, _) if !turn.start() => {}
+                Command::Compact(staged, _, reply) => {
                     let result = self.writer.publish_compaction(&staged, deadline);
                     drop(staged);
                     let _ = reply.send(result);
@@ -670,6 +677,24 @@ impl Coordinator {
             }
         };
         self.report_loss(&ended);
+    }
+
+    /// The next request, or `None` when the pending cut or a retirement is due.
+    fn next_request(
+        &mut self,
+        requests: &Receiver<Command>,
+        pending: Option<&mut PendingCut>,
+    ) -> MidgeResult<Option<Command>> {
+        let due = match pending {
+            Some(cut) => {
+                if std::mem::take(&mut cut.yielding) {
+                    return self.writer.receive_ready(requests);
+                }
+                Some(cut.due)
+            }
+            None => self.writer.retirement.wake(),
+        };
+        self.writer.receive_until(requests, self.timeout, due)
     }
 
     fn report_loss(&mut self, ended: &MidgeError) {
@@ -717,54 +742,52 @@ impl Coordinator {
         let mut retryable_pressure = false;
         let timeout = self.timeout;
         let step_deadline = || OperationDeadline::from_budget(timeout);
-        let result = self.writer.drive_publication(
-            &pending.cut,
-            step_deadline,
-            |writer, upload, deadline| {
-                // The cut can also owe older segments, recovered from a
-                // previous process. No traced commit is in those.
-                let commits = pending
-                    .commits
-                    .iter()
-                    .find(|(segment, _)| *segment == upload.segment())
-                    .map(|(_, commits)| commits.clone());
-                let (reply, receipt) = bounded(1);
-                self.uploads
-                    .send(Body {
-                        upload,
-                        deadline: *deadline,
-                        commits,
-                        reply,
-                    })
-                    .map_err(|_| MidgeError::Fenced("cloud upload worker stopped".into()))?;
-                // This closure only writes immutable bytes. Every later
-                // attempt rechecks the exact predecessor, digest and pin.
-                // Control submission and lost authority never enter retry.
-                let staged = writer
-                    .receive_until(&receipt, self.timeout, None)?
-                    .ok_or_else(stopped)?;
-                // After successful staging the writer may submit a control
-                // mutation. A deadline there has an uncertain outcome.
-                if staged.is_ok() {
-                    pending.pressure_failures = 0;
-                    self.retrying.store(false, Ordering::Release);
-                }
-                retryable_upload = matches!(
-                    staged,
-                    Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
-                );
-                retryable_pressure = staged.as_ref().is_err_and(|error| {
-                    // Back off for a staging refusal that can fit when other
-                    // work releases memory, for as long as that takes: giving
-                    // up would stop the WAL until a restart. Writers wait or
-                    // are refused meanwhile, as in a provider outage. A body
-                    // that can never fit still surfaces.
-                    matches!(error, MidgeError::ResourceLimit(_))
-                        && !ResourceBudget::is_capacity_refusal(error)
+        let result =
+            self.writer
+                .publish_next(&pending.cut, step_deadline, |writer, upload, deadline| {
+                    // The cut can also owe older segments, recovered from a
+                    // previous process. No traced commit is in those.
+                    let commits = pending
+                        .commits
+                        .iter()
+                        .find(|(segment, _)| *segment == upload.segment())
+                        .map(|(_, commits)| commits.clone());
+                    let (reply, receipt) = bounded(1);
+                    self.uploads
+                        .send(Body {
+                            upload,
+                            deadline: *deadline,
+                            commits,
+                            reply,
+                        })
+                        .map_err(|_| MidgeError::Fenced("cloud upload worker stopped".into()))?;
+                    // This closure only writes immutable bytes. Every later
+                    // attempt rechecks the exact predecessor, digest and pin.
+                    // Control submission and lost authority never enter retry.
+                    let staged = writer
+                        .receive_until(&receipt, self.timeout, None)?
+                        .ok_or_else(stopped)?;
+                    // After successful staging the writer may submit a control
+                    // mutation. A deadline there has an uncertain outcome.
+                    if staged.is_ok() {
+                        pending.pressure_failures = 0;
+                        self.retrying.store(false, Ordering::Release);
+                    }
+                    retryable_upload = matches!(
+                        staged,
+                        Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
+                    );
+                    retryable_pressure = staged.as_ref().is_err_and(|error| {
+                        // Back off for a staging refusal that can fit when other
+                        // work releases memory, for as long as that takes: giving
+                        // up would stop the WAL until a restart. Writers wait or
+                        // are refused meanwhile, as in a provider outage. A body
+                        // that can never fit still surfaces.
+                        matches!(error, MidgeError::ResourceLimit(_))
+                            && !ResourceBudget::is_capacity_refusal(error)
+                    });
+                    staged
                 });
-                staged
-            },
-        );
         // An unresolved control change fences the writer. Otherwise nothing
         // uncertain was submitted, and the same cut can be published later.
         retryable_upload |=
@@ -786,6 +809,16 @@ impl Coordinator {
             pending.due = Instant::now() + policy.delay_after(*failures);
             return Some(pending);
         }
+        let result = match result {
+            Ok(None) => {
+                pending.failures = 0;
+                pending.due = Instant::now();
+                pending.yielding = true;
+                return Some(pending);
+            }
+            Ok(Some(barrier)) => Ok(barrier),
+            Err(error) => Err(error),
+        };
         let _ = pending.completed.send(result);
         None
     }
@@ -828,6 +861,18 @@ impl Writer {
             let _ = worker.join();
             result?.ok_or_else(stopped)?
         })
+    }
+
+    /// A request that is already waiting, without waiting for one.
+    fn receive_ready<T>(&mut self, source: &Receiver<T>) -> MidgeResult<Option<T>> {
+        self.check()?;
+        match source.try_recv() {
+            Ok(value) => Ok(Some(value)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                Err(MidgeError::Fenced("cloud worker disconnected".into()))
+            }
+        }
     }
 
     // Apply the same heartbeat policy while idle and while a body is in flight.

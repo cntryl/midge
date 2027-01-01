@@ -1301,7 +1301,7 @@ impl Transaction {
                 }
                 // Grow in steps: a run of small values says little about the
                 // size of the values after it.
-                count = (16 * count)
+                count = (4 * count)
                     .min(batch.expected_room())
                     .clamp(1, BATCH_GET_CHUNK);
             }

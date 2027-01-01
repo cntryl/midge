@@ -251,32 +251,37 @@ impl Writer {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<CacheBarrier> {
-        self.drive_publication(
-            cut,
-            || *deadline,
-            |_, upload, deadline| upload.stage(memory, deadline),
-        )
+        loop {
+            let stage = |_: &mut Self, upload: CacheUpload, limit: &_| upload.stage(memory, limit);
+            if let Some(barrier) = self.publish_next(cut, || *deadline, stage)? {
+                return Ok(barrier);
+            }
+        }
     }
 
-    /// Each upload and each control change runs under its own
-    /// `step_deadline`. A cut can owe any number of segments after an outage,
-    /// and a deadline they shared could end during a control change, whose
-    /// outcome would then be uncertain and fence the writer.
-    pub(in crate::selection::remote) fn drive_publication(
+    /// Publish one segment that `cut` still owes, or return its barrier once
+    /// none is left. A cut can owe any number of segments after an outage, so
+    /// the control worker serves other requests between them.
+    ///
+    /// The upload and the control change each run under their own
+    /// `step_deadline`. A deadline they shared could end during the control
+    /// change, whose outcome would then be uncertain and fence the writer.
+    pub(in crate::selection::remote) fn publish_next(
         &mut self,
         cut: &CacheCut,
         step_deadline: impl Fn() -> OperationDeadline,
-        mut stage: impl FnMut(&mut Self, CacheUpload, &OperationDeadline) -> MidgeResult<StagedCacheWal>,
-    ) -> MidgeResult<CacheBarrier> {
-        let mut progress = self.cache_publication(cut)?;
-        loop {
-            match progress {
-                CachePublication::Selected(barrier) => return Ok(barrier),
-                CachePublication::Stage(upload) => {
-                    let staged = stage(self, upload, &step_deadline())?;
-                    progress = self.publish_cache_upload(cut, &staged, &step_deadline())?;
-                }
+        stage: impl FnOnce(&mut Self, CacheUpload, &OperationDeadline) -> MidgeResult<StagedCacheWal>,
+    ) -> MidgeResult<Option<CacheBarrier>> {
+        let progress = match self.cache_publication(cut)? {
+            CachePublication::Stage(upload) => {
+                let staged = stage(self, upload, &step_deadline())?;
+                self.publish_cache_upload(cut, &staged, &step_deadline())?
             }
-        }
+            selected @ CachePublication::Selected(_) => selected,
+        };
+        Ok(match progress {
+            CachePublication::Selected(barrier) => Some(barrier),
+            CachePublication::Stage(_) => None,
+        })
     }
 }

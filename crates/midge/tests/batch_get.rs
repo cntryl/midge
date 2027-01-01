@@ -176,6 +176,43 @@ fn should_resume_a_bounded_batch_when_flushed_values_exceed_the_limit() -> Midge
 }
 
 #[test]
+fn should_read_little_past_the_limit_when_large_values_follow_small_ones() -> MidgeResult<()> {
+    // Arrange: each large value fills a block of its own.
+    const LARGE: usize = 64 * 1024;
+    const LIMIT: usize = 1024 * 1024;
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .memory_budget(MemoryBudget::Bytes(128 * LIMIT))
+            .build()?,
+    )?;
+    let cf = engine.get_column_family("default").unwrap();
+    let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    let keys: Vec<_> = (0..128_u8).map(|index| [index]).collect();
+    for &[index] in &keys {
+        let bytes = if index < 8 { 1 } else { LARGE };
+        writer.put(vec![index], vec![index; bytes], None)?;
+    }
+    writer.commit(WriteOptions::strict())?;
+    engine.flush_cf(&cf)?;
+    let keys: Vec<_> = keys.iter().map(<[u8; 1]>::as_slice).collect();
+    let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+    let before = engine.metrics().get_read_amp_metrics()?.blocks_read_total;
+
+    // Act
+    let page = reader.batch_get_bounded(&keys, LIMIT)?;
+
+    // Assert: 8 small values, and 15 large ones in the bytes that are left.
+    let blocks = engine.metrics().get_read_amp_metrics()?.blocks_read_total - before;
+    assert_eq!(page.len(), 8 + 15);
+    // A read counts its index page and its data page, and the group after the
+    // small values has at most 32 keys.
+    assert!(blocks <= 2 * (8 + 32), "{blocks} blocks");
+    drop(reader);
+    engine.shutdown(Duration::from_secs(5))
+}
+
+#[test]
 fn should_preserve_bounded_batch_prefix_when_keys_repeat_or_are_missing() -> MidgeResult<()> {
     // Arrange
     let engine = Engine::open(OpenOptions::in_memory().build()?)?;

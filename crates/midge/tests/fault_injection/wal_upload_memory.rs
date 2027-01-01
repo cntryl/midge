@@ -28,9 +28,18 @@ fn open(cache: &std::path::Path) -> MidgeResult<Engine> {
 }
 
 fn commit_row(engine: &Engine, family: u32, key: u32) -> MidgeResult<()> {
+    commit_row_with(engine, family, key, WriteOptions::buffered())
+}
+
+fn commit_row_with(
+    engine: &Engine,
+    family: u32,
+    key: u32,
+    options: WriteOptions,
+) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(key.to_be_bytes().to_vec(), vec![7; ROW], None)?;
-    tx.commit(WriteOptions::buffered())
+    tx.commit(options).map(drop)
 }
 
 /// Commit as a client does: a refusal for room waits for room.
@@ -126,8 +135,14 @@ impl Cloud {
         let family = engine.get_column_family("default").unwrap().id();
         commit_row(engine, family, 0)?;
         upload.recv_timeout(WAIT).expect("the first upload starts");
+        // The last segment stays open, and only a synced one survives a crash.
         for row in 1..WAITING_ROWS {
-            commit_row(engine, family, row)?;
+            commit_row_with(
+                engine,
+                family,
+                row,
+                WriteOptions::cache_synced_for_testing(),
+            )?;
         }
         Ok(release)
     }
@@ -534,5 +549,140 @@ fn should_publish_every_waiting_segment_when_together_they_outlast_one_storage_t
     let waited = CONTROL_WRITE * u32::try_from(segments).unwrap();
     assert!(waited > TIMEOUT, "only {segments} segments waited");
     commit_when_room(&engine, family, rows)?;
+    engine.shutdown(WAIT)
+}
+
+const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// An engine with something to compact in a family of its own, and `rows`
+/// waiting behind a held upload.
+fn hold_upload_before_compaction(
+    cache: &Path,
+    cloud: &Cloud,
+    rows: u32,
+) -> MidgeResult<(Engine, mpsc::SyncSender<()>)> {
+    let engine = cloud.open_with(cache, &cloud.store, SHORT_TIMEOUT)?;
+    let compacted = engine.create_column_family("compacted")?;
+    for version in 0..5_u8 {
+        let mut tx = engine.begin_tx(compacted.id(), TransactionMode::ReadWrite)?;
+        tx.put(b"key".to_vec(), vec![version], None)?;
+        tx.commit(WriteOptions::strict())?;
+        engine.flush_cf(&compacted)?;
+    }
+    let family = engine.get_column_family("default").unwrap().id();
+    let (upload, release) = hold_first_upload();
+    commit_row(&engine, family, 0)?;
+    upload.recv_timeout(WAIT).expect("the first upload starts");
+    for row in 1..rows {
+        commit_row(&engine, family, row)?;
+    }
+    Ok((engine, release))
+}
+
+fn assert_still_writable(engine: &Engine, compacted: &MidgeResult<()>) -> MidgeResult<()> {
+    assert!(
+        !matches!(
+            compacted,
+            Err(MidgeError::OutcomeUnknown(_) | MidgeError::Fenced(_))
+        ),
+        "{compacted:?}"
+    );
+    let family = engine.get_column_family("default").unwrap().id();
+    let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
+    tx.put(b"after".to_vec(), b"row".to_vec(), None)?;
+    let sequence = tx.commit(WriteOptions::buffered())?;
+    assert!(engine.wait_cloud_durable(sequence, WAIT * 3)?);
+    Ok(())
+}
+
+/// Every SST in the cache directory and in the object store.
+fn stored_tables(cache: &Path, cloud: &Cloud) -> Vec<String> {
+    let local = std::fs::read_dir(cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut tables: Vec<String> = local
+        .chain(cloud.store.keys())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
+        })
+        .collect();
+    tables.sort_unstable();
+    tables
+}
+
+#[test]
+fn should_remove_the_outputs_when_a_compaction_never_gets_its_turn() -> MidgeResult<()> {
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let cloud = Cloud::new();
+    let (mut engine, release) = hold_upload_before_compaction(cache.path(), &cloud, 1)?;
+    let before = stored_tables(cache.path(), &cloud);
+    assert!(!before.is_empty());
+
+    // Act: the first attempt is withdrawn from the queue, and the second
+    // finds the queue still full.
+    let attempts = [engine.compact_all(), engine.compact_all()];
+
+    // Assert
+    assert!(
+        matches!(
+            attempts,
+            [Err(MidgeError::Timeout(_)), Err(MidgeError::Busy(_))]
+        ),
+        "{attempts:?}"
+    );
+    assert_eq!(stored_tables(cache.path(), &cloud), before);
+    release.send(()).unwrap();
+    assert_still_writable(&engine, &attempts[1])?;
+    engine.compact_all()?;
+    engine.shutdown(WAIT)
+}
+
+#[test]
+fn should_accept_writes_when_a_compaction_times_out_behind_a_held_upload() -> MidgeResult<()> {
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let cloud = Cloud::new();
+    let (mut engine, release) = hold_upload_before_compaction(cache.path(), &cloud, 1)?;
+
+    // Act: the compaction cannot be published before its deadline.
+    let compacted = engine.compact_all();
+    release.send(()).unwrap();
+
+    // Assert
+    assert_still_writable(&engine, &compacted)?;
+    engine.shutdown(WAIT)
+}
+
+#[test]
+fn should_publish_a_compaction_when_many_segments_are_still_waiting() -> MidgeResult<()> {
+    // Arrange: the waiting segments together take much longer than a
+    // compaction may wait.
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let cloud = Cloud::new();
+    let (mut engine, release) = hold_upload_before_compaction(cache.path(), &cloud, 24)?;
+    let before = cloud.wal_uploads();
+    cloud
+        .store
+        .delay_requests("upload/wal/", Duration::from_millis(150));
+    release.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while cloud.wal_uploads() < before + 2 {
+        assert!(Instant::now() < deadline, "the second upload never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Act
+    let compacted = engine.compact_all();
+
+    // Assert
+    compacted.as_ref().expect("compact between two segments");
+    assert_still_writable(&engine, &compacted)?;
+    cloud.store.delay_requests("upload/", Duration::ZERO);
     engine.shutdown(WAIT)
 }

@@ -20,7 +20,7 @@ const AFTER_CONTROL: &str = "midge::selection::after_control_put";
 fn write(engine: &Engine, id: u32) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(id, TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict()).map(drop)
 }
 
 fn shutdown(mut engine: Engine) {

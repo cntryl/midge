@@ -27,6 +27,8 @@ enum Level {
     Strict,
     Buffered,
     BestEffort,
+    #[cfg(any(feature = "internal-testing", test))]
+    CacheSynced,
 }
 
 impl WriteOptions {
@@ -64,6 +66,15 @@ impl WriteOptions {
     #[must_use]
     pub fn best_effort() -> Self {
         Self::with_level(Level::BestEffort)
+    }
+
+    /// Sync the open segment of a cloud database's cache without uploading it,
+    /// as `cloud_async()` did before 0.13.0. Recovery still meets such caches.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cache_synced_for_testing() -> Self {
+        Self::with_level(Level::CacheSynced)
     }
 
     /// Let a commit wait for room instead of failing at once.
@@ -108,6 +119,8 @@ impl WriteOptions {
             (Level::Strict | Level::Buffered, true) => DurabilityPolicy::CloudAsync,
             (Level::Strict, false) => DurabilityPolicy::Strict,
             (Level::Buffered, false) => DurabilityPolicy::Batched,
+            #[cfg(any(feature = "internal-testing", test))]
+            (Level::CacheSynced, _) => DurabilityPolicy::Strict,
         }
     }
 }

@@ -8,7 +8,7 @@ const TTL: Duration = Duration::from_secs(1);
 fn put(engine: &Engine, key: &'static [u8]) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict()).map(drop)
 }
 
 fn options(path: &std::path::Path) -> MidgeResult<OpenOptions> {

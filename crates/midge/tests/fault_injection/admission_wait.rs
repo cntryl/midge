@@ -22,7 +22,7 @@ fn put(
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
     // Overlapping tables have to be merged; a move would free slots at once.
     tx.put(b"anchor".to_vec(), key.to_vec(), None)?;
-    tx.commit(opts)
+    tx.commit(opts).map(drop)
 }
 
 #[test]

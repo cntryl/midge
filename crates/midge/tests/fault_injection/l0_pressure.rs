@@ -164,7 +164,7 @@ fn commit_pressure_attempt(
     let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     tx.put(index.to_be_bytes().to_vec(), value.to_vec(), None)?;
     tx.put(OVERLAP_ANCHOR.to_vec(), index.to_be_bytes().to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict()).map(drop)
 }
 
 fn wait_for_compaction(engine: &Engine) {
