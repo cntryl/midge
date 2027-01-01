@@ -13,6 +13,8 @@ const EXPIRY_RETRY_MILLIS: u64 = 1_000;
 /// What the last walk found, so that a refused commit does not walk again
 /// until something changed.
 pub(super) struct LastWalk {
+    size: usize,
+    live_bytes: usize,
     horizon: u64,
     at_millis: u64,
     tombstone_bytes: usize,
@@ -80,6 +82,21 @@ impl SkipListMemtable {
         if !may_pay {
             return None;
         }
+        // The copy may have been refused for lack of memory. Until something
+        // changes, the same copy is still the right one.
+        if let Some(walk) = last.as_ref().filter(|walk| {
+            walk.dead_bytes >= share
+                && walk.size == size
+                && walk.ranges == ranges
+                && (walk.pending_bytes == 0 || walk.horizon == horizon)
+                && walk.next_expiry.is_none_or(|expiry| expiry > now_millis)
+        }) {
+            return Some(RebuildPlan {
+                horizon: walk.horizon,
+                now_millis: walk.at_millis,
+                live_bytes: walk.live_bytes,
+            });
+        }
 
         let covering = |key: &[u8]| self.max_covering_tombstone_seq(key, horizon);
         let Survey {
@@ -104,6 +121,8 @@ impl SkipListMemtable {
         }
         let dead_bytes = size.saturating_sub(live_bytes);
         *last = Some(LastWalk {
+            size,
+            live_bytes,
             horizon,
             at_millis: now_millis,
             tombstone_bytes,
@@ -287,6 +306,33 @@ mod tests {
         // Assert
         assert!(held.is_none());
         assert!(after.is_some());
+    }
+
+    #[test]
+    fn should_reuse_the_plan_when_nothing_changed_since_its_copy_was_refused() {
+        // Arrange: a mostly dead table whose first plan is never used.
+        let table = SkipListMemtable::with_version_reclamation();
+        for index in 0..100_u64 {
+            delete(&table, &format!("gone-{index:03}"), index + 1);
+        }
+        put(&table, "live", 101, None);
+        let first = table.plan_rebuild(101, 0).expect("mostly dead");
+        let walked = table.scan_nodes_visited();
+
+        // Act
+        let again = table.plan_rebuild(200, 10).expect("still mostly dead");
+        let walked_again = table.scan_nodes_visited();
+        put(&table, "newer", 201, None);
+        let after_a_write = table.plan_rebuild(201, 10).expect("still mostly dead");
+
+        // Assert: a write makes the old plan useless.
+        assert_eq!(again.live_bytes(), first.live_bytes());
+        assert_eq!(walked_again, walked);
+        assert!(after_a_write.live_bytes() > first.live_bytes());
+        assert_eq!(
+            table.rebuild(&after_a_write).size_bytes(),
+            after_a_write.live_bytes()
+        );
     }
 
     #[test]

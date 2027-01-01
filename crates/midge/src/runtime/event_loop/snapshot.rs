@@ -80,7 +80,8 @@ impl EventLoop {
         {
             Ok(charge) => charge,
             Err(error) => {
-                tracing::warn!(cf_id, %error, "no memory to rebuild the memtable");
+                // Retried on every pass while memory is short, so not a warning.
+                tracing::debug!(cf_id, %error, "no memory to rebuild the memtable");
                 return false;
             }
         };
