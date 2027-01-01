@@ -709,6 +709,9 @@ impl Journal {
         })
     }
 
+    /// Select an intent without settling it. The engine publishes a compaction
+    /// in one edit; this is what an earlier version left for recovery.
+    ///
     /// # Errors
     /// Rejects missing, reserved or cross-family inputs and reused outputs.
     pub fn prepare_compaction(

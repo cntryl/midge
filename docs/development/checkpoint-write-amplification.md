@@ -100,8 +100,11 @@ and reopened final owner snapshots must pass the same integrity checks after
 owned shutdown. Later forced costs stay outside the measured ratios.
 The engine control at `daee6bbc` uses FORMAT 11 with V6 SSTs. It and the
 FORMAT 12 candidate use `selected_root_v1` receipts.
-Each ordinary local flush must have two durable catalog stages and one
-installed checkpoint. The checkpoint histogram covers both stage attempts.
+In those receipts each ordinary local flush must have two durable catalog
+stages and one installed checkpoint. Since
+[#1566](https://github.com/cntryl/midge/issues/1566) a flush publishes once:
+`selected_root_v2` receipts must have one durable stage and one installed
+checkpoint. The checkpoint histogram covers every stage attempt.
 The historical journal-truncation receipts retain their original interpretation.
 Every report retains all nine rows and their invalid reasons. A new workflow
 attempt preserves its own run/attempt identity; do not silently replace a

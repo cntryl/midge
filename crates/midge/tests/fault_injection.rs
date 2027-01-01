@@ -2813,17 +2813,17 @@ mod failure_injection {
         let reopened_cf = default_cf(&reopened);
         assert_compaction_overlap_anchor(&reopened, &reopened_cf, 5);
         assert_compaction_batches_visible(&reopened, &reopened_cf, "checkpoint-compaction", 6, 25);
-        let layout = reopened.metrics().get_storage_layout().unwrap();
-        assert_eq!(layout.health, EngineHealth::Healthy);
         assert_eq!(read_selected_catalog(db_path).pending_count(), 0);
+        assert_eq!(manifest_sst_file_names(&reopened), inputs);
+        let layout = reopened.metrics().get_storage_layout().unwrap();
+        // The unselected outputs are kept and reported, never selected.
+        assert_eq!(layout.health, EngineHealth::Degraded);
         assert_eq!(
             layout
-                .levels
-                .iter()
-                .flat_map(|level| &level.files)
-                .map(|file| file.name.clone())
+                .obsolete_files
+                .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
-            inputs
+            outputs
         );
     }
 
@@ -5082,15 +5082,15 @@ mod chaos_compaction {
     // COMPACTION CRASH SCENARIOS
     // ============================================================================
 
-    /// Recovery rolls the exact prepared replacement forward. Until then,
-    /// every original input must remain live and physically present.
+    /// The outputs are durable, but no ROOT names them. Every original input
+    /// must stay selected, and the outputs are reported as unused files.
     #[test]
     fn should_retain_input_ssts_given_compaction_failure_before_manifest_publish() {
         // Arrange: Create engine and write enough data to trigger compaction
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
 
-        // Act: crash after outputs are durable and intented, but before manifest publish.
+        // Act: crash after the outputs are durable, before the only publication.
         let committed = run_child_crash_at_output_durable_before_publish(db_path);
         let input_names = read_compaction_input_names(db_path);
         let disk_before_reopen = sst_names_on_disk(db_path);
@@ -5105,33 +5105,33 @@ mod chaos_compaction {
             "every authoritative input must survive the pre-publication crash: inputs={input_names:?}, disk={disk_before_reopen:?}"
         );
 
-        let prepared = selected_catalog(db_path);
-        assert_eq!(prepared.pending_count(), 1);
+        let selected = selected_catalog(db_path);
+        assert_eq!(selected.pending_count(), 0);
         assert_eq!(
-            prepared
+            selected
                 .tables()
                 .map(|(_, table)| table.id().name())
                 .collect::<BTreeSet<_>>(),
             input_names
         );
-        let replacements: BTreeSet<_> = disk_before_reopen
+        let outputs: BTreeSet<_> = disk_before_reopen
             .difference(&input_names)
             .cloned()
             .collect();
-        assert!(
-            !replacements.is_empty(),
-            "missing durable compaction outputs"
-        );
+        assert!(!outputs.is_empty(), "missing durable compaction outputs");
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
         let layout = engine.metrics().get_storage_layout().unwrap();
-        assert_eq!(manifest_sst_names(&layout), replacements);
-        assert_eq!(selected_catalog(db_path).pending_count(), 0);
-        let files = sst_names_on_disk(db_path);
-        assert!(replacements.is_subset(&files));
-        for name in files.difference(&replacements) {
-            assert!(input_names.contains(name) && layout.obsolete_files.contains(name));
-        }
+        assert_eq!(manifest_sst_names(&layout), input_names);
+        assert_eq!(
+            layout
+                .obsolete_files
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            outputs
+        );
+        assert_eq!(sst_names_on_disk(db_path), disk_before_reopen);
 
         for record in &committed {
             let tx = engine

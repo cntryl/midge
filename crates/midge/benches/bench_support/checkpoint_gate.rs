@@ -90,16 +90,16 @@ fn check_persistent_operations(delta: &Snapshot, invalid: &mut Vec<String>) {
                     ));
                 }
             }
-            AccountingVersion::SelectedRootV1 if bucket.origin == Origin::OrdinaryLocalFlush => {
+            AccountingVersion::SelectedRootV2 if bucket.origin == Origin::OrdinaryLocalFlush => {
                 let flushes = counters.flush_committed_count;
                 if counters.checkpoint_complete_count != flushes {
                     invalid.push(reason("ordinary flush is missing its installed checkpoint"));
                 }
-                if u128::from(counters.snapshot_durable_count) != 2 * u128::from(flushes) {
-                    invalid.push(reason("ordinary flush requires two durable stages"));
+                if counters.snapshot_durable_count != flushes {
+                    invalid.push(reason("ordinary flush requires one durable stage"));
                 }
             }
-            AccountingVersion::SelectedRootV1 => {}
+            AccountingVersion::SelectedRootV2 => {}
         }
         let histogram_count: u128 = bucket
             .checkpoint_latency

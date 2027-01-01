@@ -282,7 +282,9 @@ pub struct Bucket {
 #[serde(rename_all = "snake_case")]
 pub enum AccountingVersion {
     JournalTruncationV1,
-    SelectedRootV1,
+    /// Each flush or compaction makes one durable catalog snapshot. Receipts
+    /// with `selected_root_v1` recorded two.
+    SelectedRootV2,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -389,7 +391,7 @@ impl Owner {
 
     #[must_use]
     pub fn selected_root() -> Self {
-        Self::with_version(AccountingVersion::SelectedRootV1)
+        Self::with_version(AccountingVersion::SelectedRootV2)
     }
 
     fn with_version(accounting_version: AccountingVersion) -> Self {

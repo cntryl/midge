@@ -337,6 +337,33 @@ fn should_reject_final_owner_when_forced_checkpoint_fails_after_valid_measured_w
 }
 
 #[test]
+fn should_require_the_stage_count_of_its_version_when_a_selected_root_receipt_is_read() {
+    // Arrange: constructed receipts of one flush, with one or two stages.
+    let receipt = |version: &str, stages: u64| {
+        let mut snapshot = policy_snapshot();
+        snapshot["accounting_version"] = json!(version);
+        let flush = &mut snapshot["buckets"][0];
+        flush["counters"]["checkpoint_attempts"] = json!(stages);
+        flush["counters"]["snapshot_durable_count"] = json!(stages);
+        flush["counters"]["checkpoint_complete_count"] = json!(1);
+        flush["checkpoint_latency"]["counts"][0] = json!(stages);
+        snapshot
+    };
+    let receipts = [
+        receipt("selected_root_v1", 2),
+        receipt("selected_root_v2", 1),
+        receipt("selected_root_v1", 1),
+        receipt("selected_root_v2", 2),
+    ];
+
+    // Act
+    let accepted = receipts.map(|receipt| accounting::persistent_integrity(&receipt).is_ok());
+
+    // Assert: stored receipts keep the rule they were recorded under.
+    assert_eq!(accepted, [true, true, false, false]);
+}
+
+#[test]
 fn should_reject_final_owner_when_persistent_publication_histogram_omits_completed_flush() {
     // Arrange: constructed counters declare one actual-shape committed flush.
     let mut final_owner = policy_snapshot();

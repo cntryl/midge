@@ -522,6 +522,8 @@ fn should_reclaim_only_exact_retired_wal_files_when_the_last_backup_cut_is_relea
                 .unwrap();
             assert_eq!(fs.metadata(&path).unwrap().len, retired.end);
         }
+
+        // Act
         drop(captured);
         drop(writer);
 
