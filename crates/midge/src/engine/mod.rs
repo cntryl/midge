@@ -272,6 +272,12 @@ impl Engine {
         }
     }
 
+    /// The largest [`Transaction::staged_bytes`](api::Transaction::staged_bytes)
+    /// that a commit is never refused for, or `None` when storage does not
+    /// limit transactions. Only cloud-backed storage does.
+    ///
+    /// A larger transaction may still commit. Limits on a single entry, and
+    /// memory or disk that other work holds, are separate from this one.
     #[must_use]
     pub fn max_transaction_bytes(&self) -> Option<usize> {
         self.transaction_memory_pool.max_transaction_bytes()

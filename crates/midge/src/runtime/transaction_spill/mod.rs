@@ -3,12 +3,14 @@
 //! Runs are key-sorted for lookup and carry a separate ordinal table. The
 //! runtime can therefore replay a spilled transaction in caller order without
 //! reconstructing its complete write set in memory.
+use super::memory::{CheckpointLimit, MemtableGrowthBound};
 use super::TransactionOp;
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError, FsPath};
 use cntryl_midge_durability::wal::encoding::TxnBatchSize;
+use cntryl_midge_durability::wal::recovery::streaming;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -68,6 +70,8 @@ pub(crate) struct TransactionMemoryPool {
     local_disk: SpillDiskBudget,
     /// Replay memory for one batch record, when recovery bounds it.
     batch_replay_limit: Option<usize>,
+    /// What recovery's checkpoint bound charges a commit, when it has one.
+    checkpoint_limit: Option<CheckpointLimit>,
 }
 
 impl TransactionMemoryPool {
@@ -96,6 +100,7 @@ impl TransactionMemoryPool {
                 reserved: AtomicU64::new(0),
             })),
             batch_replay_limit: None,
+            checkpoint_limit: None,
         }
     }
 
@@ -116,8 +121,19 @@ impl TransactionMemoryPool {
         self
     }
 
+    pub(crate) fn with_checkpoint_limit(mut self, limit: Option<CheckpointLimit>) -> Self {
+        self.checkpoint_limit = limit;
+        self
+    }
+
+    /// The largest staged size that no commit is refused for, when storage
+    /// limits transactions at all.
     pub(crate) fn max_transaction_bytes(&self) -> Option<usize> {
-        self.batch_replay_limit
+        let replay = self.batch_replay_limit?;
+        Some(
+            self.checkpoint_limit
+                .map_or(replay, |limit| replay.min(limit.max_bytes())),
+        )
     }
 
     /// Whether a transaction of this size can be logged as one WAL record.
@@ -444,6 +460,27 @@ fn batch_with(batch: TxnBatchSize, op: &TransactionOp) -> TxnBatchSize {
     }
 }
 
+/// Replay buffer bytes one operation needs when it is logged as its own record.
+pub(crate) fn pending_op_bytes(op: &TransactionOp) -> usize {
+    let (key_len, value_len, range_end_len) = match op {
+        TransactionOp::Put { key, value, .. } => (key.len(), value.len(), 0),
+        TransactionOp::Delete { key, .. } => (key.len(), 0, 0),
+        TransactionOp::DeleteRange {
+            start_key, end_key, ..
+        } => (start_key.len(), 0, end_key.len()),
+    };
+    streaming::pending_record_bytes(key_len, value_len, range_end_len)
+}
+
+/// Running sums over every staged operation, so that sizing a transaction
+/// never rereads it. An overwrite is logged too, so nothing is subtracted.
+#[derive(Debug, Default)]
+struct StagedTotals {
+    /// [`pending_op_bytes`] of each operation.
+    records: usize,
+    growth: MemtableGrowthBound,
+}
+
 /// Mutable transaction-local write set.
 #[derive(Debug)]
 pub(crate) struct TransactionWriteSet {
@@ -463,7 +500,7 @@ pub(crate) struct TransactionWriteSet {
     resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
-    naive_bytes: usize,
+    totals: StagedTotals,
     /// Whether an insert-only operation was staged. One that was then refused
     /// may set it too, which only costs a check at commit.
     insert_only: bool,
@@ -496,7 +533,7 @@ impl TransactionWriteSet {
             resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
-            naive_bytes: 0,
+            totals: StagedTotals::default(),
             insert_only: false,
             #[cfg(feature = "otel")]
             operation_bytes: 0,
@@ -529,8 +566,24 @@ impl TransactionWriteSet {
         u64::try_from(self.operation_bytes).unwrap_or(u64::MAX)
     }
 
+    /// The bytes the transaction limit counts: the larger of what replay and
+    /// the recovery checkpoint charge. Until the first spill, replay may
+    /// charge the operations as one record or as separate ones, so this is
+    /// the larger of both. A spilled transaction only has separate records.
     pub(crate) fn staged_bytes(&self) -> usize {
-        self.naive_bytes
+        if self.is_empty() {
+            return 0;
+        }
+        let mut replay =
+            streaming::pending_txn_overhead_bytes().saturating_add(self.totals.records);
+        if self.runs.is_empty() {
+            replay = replay.max(self.resident_batch.replay_bound());
+        }
+        let checkpoint = self
+            .pool
+            .checkpoint_limit
+            .map_or(0, |limit| limit.bytes(&self.totals.growth));
+        replay.max(checkpoint)
     }
 
     pub(crate) fn push(&mut self, op: TransactionOp) -> MidgeResult<()> {
@@ -564,8 +617,6 @@ impl TransactionWriteSet {
             op,
         };
         let bytes = ordinal_op.estimated_resident_bytes();
-        let naive = op_heap_bytes(&ordinal_op.op);
-        self.naive_bytes += naive;
         if self.outgrows_one_record(&ordinal_op.op) {
             if let Some(spill_root) = self.spill_root.clone() {
                 if self.resident.is_empty() {
@@ -664,7 +715,7 @@ impl TransactionWriteSet {
             self.reader_cache.get_or_insert_with(Arc::default),
         )?;
         self.runs.push(run);
-        self.record_staged_operation(bytes);
+        self.record_staged_operation(&direct[0].op, bytes);
         Ok(())
     }
 
@@ -673,11 +724,13 @@ impl TransactionWriteSet {
             index.record(&ordinal_op);
         }
         self.resident_batch = batch_with(self.resident_batch, &ordinal_op.op);
+        self.record_staged_operation(&ordinal_op.op, bytes);
         self.resident.push(ordinal_op);
-        self.record_staged_operation(bytes);
     }
 
-    fn record_staged_operation(&mut self, bytes: usize) {
+    fn record_staged_operation(&mut self, op: &TransactionOp, bytes: usize) {
+        self.totals.records = self.totals.records.saturating_add(pending_op_bytes(op));
+        self.totals.growth.add(op);
         self.next_ordinal = self.next_ordinal.saturating_add(1);
         #[cfg(feature = "otel")]
         {

@@ -91,9 +91,11 @@ fn fill(
         index += 1;
         stage(tx, kind, index, extra)
     };
-    // The first operation carries the cost of the transaction itself, and the
-    // sizes of a spilled transaction are measured after it has spilled.
-    next(tx, EXTRA)?;
+    // A few operations, until their sum exceeds the largest row. The sizes of
+    // a spilled transaction are measured after it has spilled.
+    for _ in 0..16 {
+        next(tx, EXTRA)?;
+    }
     while matches!(mode, Mode::Spilled) && !has_spill_files(directory) {
         next(tx, EXTRA)?;
     }
@@ -107,7 +109,7 @@ fn fill(
         next(tx, EXTRA)?;
     }
     for _ in 0..8 {
-        if (target - tx.staged_bytes() - cost) % slope == 0 {
+        if (target - tx.staged_bytes() - cost).is_multiple_of(slope) {
             break;
         }
         next(tx, EXTRA)?;
@@ -138,11 +140,14 @@ fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResu
 fn should_accept_a_transaction_when_its_staged_size_equals_the_limit() -> MidgeResult<()> {
     for mode in MODES {
         for kind in KINDS {
-            // Arrange and Act
-            let committed = commit_at_limit(kind, mode, false)?;
+            // Arrange
+            let case = (kind, mode);
+
+            // Act
+            let committed = commit_at_limit(case.0, case.1, false)?;
 
             // Assert
-            assert!(committed.is_ok(), "{kind:?} {mode:?}: {committed:?}");
+            assert!(committed.is_ok(), "{case:?}: {committed:?}");
         }
     }
     Ok(())
@@ -152,13 +157,16 @@ fn should_accept_a_transaction_when_its_staged_size_equals_the_limit() -> MidgeR
 fn should_refuse_a_transaction_when_its_staged_size_exceeds_the_limit() -> MidgeResult<()> {
     for mode in MODES {
         for kind in KINDS {
-            // Arrange and Act
-            let committed = commit_at_limit(kind, mode, true)?;
+            // Arrange
+            let case = (kind, mode);
+
+            // Act
+            let committed = commit_at_limit(case.0, case.1, true)?;
 
             // Assert
             assert!(
                 matches!(committed, Err(MidgeError::ResourceLimit(_))),
-                "{kind:?} {mode:?}: {committed:?}"
+                "{case:?}: {committed:?}"
             );
         }
     }
@@ -173,15 +181,14 @@ fn should_accept_a_resident_transaction_when_its_staged_size_reaches_the_replay_
     let engine = Engine::open(cloud(directory.path()).build()?)?;
     let limit = engine.max_transaction_bytes().expect("cloud has a limit");
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
-    let mut index = 0;
-    let cost = stage(&mut tx, Kind::Put, index, EXTRA)?;
-    while tx.staged_bytes() + 2 * cost < limit {
-        index += 1;
-        stage(&mut tx, Kind::Put, index, EXTRA)?;
-    }
-    let room = limit - tx.staged_bytes();
-    let growth = stage(&mut tx, Kind::Put, index + 1, EXTRA)?;
-    stage(&mut tx, Kind::Put, index + 2, EXTRA + (room - growth) / 2 - growth / 2)?;
+    fill(
+        &mut tx,
+        Kind::Put,
+        Mode::Resident,
+        directory.path(),
+        limit,
+        false,
+    )?;
 
     // Act
     let staged = tx.staged_bytes();
@@ -190,7 +197,7 @@ fn should_accept_a_resident_transaction_when_its_staged_size_reaches_the_replay_
 
     // Assert
     assert!(resident);
-    assert!(staged <= limit, "{staged} {limit}");
+    assert_eq!(staged, limit);
     assert!(committed.is_ok(), "{committed:?}");
     Ok(())
 }
