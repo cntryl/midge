@@ -248,13 +248,28 @@ pub struct WalState {
     pub(crate) appended_bytes: u64,
     /// Active prefix confirmed by the journal worker. Memory mode has none.
     pub(crate) selected: Option<cntryl_midge_durability::wal::traits::SelectedWalPrefix>,
+    /// The next segment while a seal is in flight. Appends already go there,
+    /// and `selected` still names the segment being sealed.
+    appending: Option<u64>,
     journal: Option<Box<selected_wal::SelectedJournal>>,
 }
 
 impl WalState {
     /// The segment the WAL writer appends to. An in-memory WAL has one.
     pub(crate) fn open_segment(&self) -> u64 {
-        self.selected.map_or(1, |prefix| prefix.segment_id)
+        self.appending
+            .or(self.selected.map(|prefix| prefix.segment_id))
+            .unwrap_or(1)
+    }
+
+    /// Send appends to the next segment before its seal is selected.
+    pub(crate) fn begin_segment_switch(&mut self) {
+        self.appending = Some(self.next_segment_id());
+    }
+
+    /// The selection names the segment that appends go to again.
+    pub(crate) fn finish_segment_switch(&mut self) {
+        self.appending = None;
     }
 
     pub(crate) fn next_segment_id(&self) -> u64 {

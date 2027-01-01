@@ -359,6 +359,68 @@ impl WalActor {
         Ok(())
     }
 
+    /// Seal the open segment beside later appends, which go to the next one
+    /// from here on. The seal covers every append so far. The receipt names
+    /// the start of the next segment, and the actor stays open.
+    pub(crate) fn submit_batched_seal(
+        &mut self,
+        state: &mut RuntimeState,
+    ) -> MidgeResult<(super::PendingSeal, WalSyncReceipt)> {
+        self.validate_sync_authority(state)?;
+        WalTransitionBoundary::BeforeFsync.check()?;
+        if let Err(error) = Self::sync_failure_boundary() {
+            self.fence_transition(state, error.to_string());
+            return Err(error);
+        }
+        let mut receipt = self.capture_sync_receipt(state);
+        let submitted = state
+            .wal
+            .selected
+            .zip(self.writer())
+            .ok_or_else(|| MidgeError::Fenced("no journal to seal".into()))
+            .and_then(|(selected, writer)| {
+                writer.submit_overlapped_seal(selected, self.storage_io_timeout)
+            });
+        match submitted {
+            Ok(pending) => {
+                state.wal.begin_segment_switch();
+                receipt.segment_id = state.wal.open_segment();
+                receipt.end_offset = None;
+                Ok((pending, receipt))
+            }
+            // Nothing changed: the open segment stays writable.
+            Err(error @ MidgeError::Busy(_)) => Err(error),
+            Err(error) => {
+                self.fail_sync(state, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Publish the receipt of a seal from `submit_batched_seal`.
+    pub(crate) fn finish_batched_seal(
+        &mut self,
+        state: &mut RuntimeState,
+        mut receipt: WalSyncReceipt,
+        next: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
+        elapsed: std::time::Duration,
+    ) -> MidgeResult<()> {
+        self.ensure_filesystem_wal_available(state)?;
+        if let Some(writer) = self.writer() {
+            writer.claim_overlapped_sync();
+        }
+        if receipt.pending_writes != 0 {
+            self.record_completed_sync(elapsed);
+        }
+        self.check_after_fsync(state)?;
+        receipt.end_offset = Some(next.end_offset);
+        self.record_exact_sync_boundary(state, receipt)?;
+        state.wal.finish_segment_switch();
+        self.check_sync_receipt(state, receipt)?;
+        self.apply_sync_receipt(state, receipt);
+        Ok(())
+    }
+
     fn fail_sync(&mut self, state: &mut RuntimeState, error: &MidgeError) {
         if matches!(error, MidgeError::NoSpace(_)) {
             Self::record_no_space_event(&self.counters);
@@ -368,15 +430,6 @@ impl WalActor {
             format!("WAL fsync failed: {error}"),
             Self::is_authority_failure(error),
         );
-    }
-
-    /// WAL bytes appended since the sync with this receipt was submitted.
-    pub(crate) fn bytes_appended_after(&self, receipt: &WalSyncReceipt) -> u64 {
-        self.writer().map_or(0, |writer| {
-            writer
-                .current_pos()
-                .saturating_sub(receipt.end_offset.unwrap_or(0))
-        })
     }
 
     pub(super) fn capture_sync_receipt(&self, state: &RuntimeState) -> WalSyncReceipt {

@@ -454,13 +454,15 @@ impl WalCoordinator {
 
     #[cfg(test)]
     pub(super) fn rotate(event_loop: &mut EventLoop, request_id: u64) -> HandleOutcome {
-        let result = event_loop.rotate_local_wal_transition();
+        let result = event_loop
+            .start_buffered_seal(0)
+            .and_then(|()| event_loop.settle_buffered_sync());
         let resp = result.map_or_else(
             |error| RuntimeResponse::Error {
                 request_id,
                 error: cntryl_midge_core::common::MidgeError::Internal(error.to_string()),
             },
-            |_| RuntimeResponse::Ok { request_id },
+            |()| RuntimeResponse::Ok { request_id },
         );
         event_loop.respond(request_id, resp);
         HandleOutcome::Continue

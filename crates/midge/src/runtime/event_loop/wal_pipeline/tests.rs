@@ -622,7 +622,7 @@ fn should_reject_direct_rotation_when_strict_group_owns_writer_root() -> MidgeRe
     assert!(event_loop.wal_group_in_flight());
 
     // Act: a direct transition request must not consume the parked writer.
-    let rotation = event_loop.rotate_local_wal_transition();
+    let rotation = event_loop.start_buffered_seal(0);
 
     // Assert: reject without moving or fencing the WAL, then allow it after
     // the group completion has been processed.
@@ -639,7 +639,8 @@ fn should_reject_direct_rotation_when_strict_group_owns_writer_root() -> MidgeRe
     held.release.send(()).expect("release strict group sync");
     applied_cut(&mut event_loop, &response);
     event_loop
-        .rotate_local_wal_transition()
+        .start_buffered_seal(0)
+        .and_then(|()| event_loop.settle_buffered_sync())
         .expect("retry rotation after strict group settles");
     assert_eq!(event_loop.state.wal.open_segment(), segment + 1);
     assert!(!event_loop.state.persistence_anomaly_detected());

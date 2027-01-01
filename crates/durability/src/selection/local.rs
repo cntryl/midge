@@ -191,14 +191,27 @@ impl Selector {
             return Err(MidgeError::Fenced("unresolved ROOT publication".into()));
         }
         candidate.validate_after(&self.selected)?;
-        Ok(PendingRoot {
+        Ok(self.pending(candidate))
+    }
+
+    /// `prepare` for a seal, whose history page is not written yet.
+    /// `PendingRoot::extend_history` completes and validates the successor.
+    fn prepare_seal(&self, candidate: Root) -> MidgeResult<PendingRoot> {
+        if self.fenced {
+            return Err(MidgeError::Fenced("unresolved ROOT publication".into()));
+        }
+        Ok(self.pending(candidate))
+    }
+
+    fn pending(&self, next: Root) -> PendingRoot {
+        PendingRoot {
             fs: self.fs.clone(),
             lease: self.lease.clone(),
             namespace: self.namespace,
             syncs: self.syncs.clone(),
             expected: self.selected.clone(),
-            next: candidate,
-        })
+            next,
+        }
     }
 
     /// Select the replaced ROOT. A failed or uncertain replacement fences.
@@ -226,6 +239,43 @@ struct PendingRoot {
 }
 
 impl PendingRoot {
+    /// Write the history page of the segment sealed at `end`, then sync the
+    /// directory that names it and the next segment. Returns the history's
+    /// page count. Long beside the appends that run meanwhile, so it anchors.
+    fn extend_history(&mut self, end: u64, link: super::wal::Link) -> MidgeResult<u8> {
+        let (fs, expected) = (self.fs.as_ref(), &self.expected);
+        let publication = self.next.publication;
+        let mut result = Err(invalid("WAL history extension did not run"));
+        self.lease
+            .with_anchoring_writer_epoch(
+                &self.lease.journal_holder(expected.owner),
+                expected.epoch,
+                DEFAULT_STORAGE_IO_TIMEOUT,
+                &mut || {
+                    result = (|| {
+                        if read(fs, expected.database)? != *expected {
+                            return Err(MidgeError::Fenced(
+                                "WAL rotation predecessor changed".into(),
+                            ));
+                        }
+                        let extended =
+                            super::history::extend(fs, expected, publication, end, link, None)?;
+                        fs.sync_dir(
+                            &FsPath::new("."),
+                            cntryl_midge_core::io::traits::Durability::Durable,
+                        )
+                        .map_err(FsError::into_midge)?;
+                        Ok(extended)
+                    })();
+                },
+            )
+            .map_err(|e| e.into_writer_effect_error("WAL rotation"))?;
+        let (wal, pages) = result?;
+        self.next.wal = Some(wal);
+        self.next.validate_after(&self.expected)?;
+        Ok(pages)
+    }
+
     fn replace(&self, admission: Admission) -> MidgeResult<()> {
         replace(
             &self.fs,

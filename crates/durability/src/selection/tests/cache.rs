@@ -20,6 +20,17 @@ pub(super) fn append_one(writer: &dyn WalWriter, begin: u64) {
 }
 
 pub(super) fn append_family(writer: &dyn WalWriter, family: u32, begin: u64) -> MidgeResult<()> {
+    let segment = writer.selected_prefix().unwrap().segment_id;
+    append_to(writer, segment, family, begin)
+}
+
+/// Append to `segment`, which a seal in flight has not selected yet.
+pub(super) fn append_to(
+    writer: &dyn WalWriter,
+    segment: u64,
+    family: u32,
+    begin: u64,
+) -> MidgeResult<()> {
     let prefix = writer.selected_prefix().unwrap();
     let mut txn = batch(begin, 1);
     txn.family = family;
@@ -44,7 +55,7 @@ pub(super) fn append_family(writer: &dyn WalWriter, family: u32, begin: u64) -> 
             WalAppendPrefix {
                 barrier_id: begin,
                 writer_epoch: prefix.writer_epoch,
-                segment_id: prefix.segment_id,
+                segment_id: segment,
                 first_sequence: begin,
                 last_sequence: txn.commit,
             },

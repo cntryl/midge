@@ -8828,6 +8828,29 @@ mod cloud_persistence_hardening {
         store: &SimulatedObjectStore,
         clock: &SimulatedClock,
     ) -> OpenOptions {
+        provider_builder(path, store, clock)
+            .build()
+            .expect("provider options")
+    }
+
+    /// Options for an engine whose shutdown must fail while uploads do. A
+    /// shutdown that has to succeed needs real disk time and keeps the default.
+    fn outage_options(
+        path: &Path,
+        store: &SimulatedObjectStore,
+        clock: &SimulatedClock,
+    ) -> OpenOptions {
+        provider_builder(path, store, clock)
+            .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
+            .build()
+            .expect("outage options")
+    }
+
+    fn provider_builder(
+        path: &Path,
+        store: &SimulatedObjectStore,
+        clock: &SimulatedClock,
+    ) -> cntryl_midge::OpenOptionsBuilder {
         OpenOptions::cloud(
             path,
             CloudStorageLocation::new(
@@ -8839,9 +8862,6 @@ mod cloud_persistence_hardening {
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_mins(2))
         .storage_io_timeout(Duration::from_secs(2))
-        .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
-        .build()
-        .expect("outage options")
     }
 
     fn refuse_wal_uploads(store: &SimulatedObjectStore) {
@@ -8859,7 +8879,7 @@ mod cloud_persistence_hardening {
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let cache = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).unwrap();
+        let mut engine = Engine::open(outage_options(cache.path(), &store, &clock)).unwrap();
         put_default(&engine, b"covered", b"safe", WriteOptions::cloud_strict());
         let covered = engine.cloud_durable_sequence().unwrap();
         refuse_wal_uploads(&store);
@@ -8900,7 +8920,7 @@ mod cloud_persistence_hardening {
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let cache = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(provider_options(cache.path(), &store, &clock)).unwrap();
+        let mut engine = Engine::open(outage_options(cache.path(), &store, &clock)).unwrap();
         refuse_wal_uploads(&store);
         let key = b"intact-local-cloud-async";
         let value = Bytes::from_static(b"survives-same-node-restart");

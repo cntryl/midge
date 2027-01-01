@@ -230,11 +230,8 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
-    /// Seal a fully selected segment and return the selected successor.
-    /// A timeout leaves the outcome unknown. The caller must fence the writer.
-    ///
-    /// # Errors
-    /// Refuses a stale prefix, unsynced appends or failed rotation.
+    /// Seal a fully selected segment and wait for its selected successor.
+    #[cfg(test)]
     fn rotate_selected(
         &self,
         _expected: SelectedWalPrefix,
@@ -309,7 +306,27 @@ pub trait WalWriter: Send + Sync {
         ))
     }
 
-    /// Take over the selection of an overlapped sync that completed.
+    /// Seal the open segment and select its successor. Appends move to the next
+    /// segment at once and proceed meanwhile. The seal covers every append so
+    /// far, synced or not. On return, position and tail describe the next
+    /// segment, and the writer reports the old selection until
+    /// `claim_overlapped_sync`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a writer that cannot overlap. `Busy` leaves the open segment
+    /// writable; any other failure, here or in the receipt, fences the writer.
+    fn submit_overlapped_seal(
+        &self,
+        _expected: SelectedWalPrefix,
+        _timeout: Duration,
+    ) -> MidgeResult<crossbeam::channel::Receiver<MidgeResult<SelectedWalPrefix>>> {
+        Err(MidgeError::Internal(
+            "this WAL writer cannot overlap a seal".into(),
+        ))
+    }
+
+    /// Take over the selection of an overlapped sync or seal that completed.
     fn claim_overlapped_sync(&self) {}
 
     /// Install the authority fence held around each background storage effect.

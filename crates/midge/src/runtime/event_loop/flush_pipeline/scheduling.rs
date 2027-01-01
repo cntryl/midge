@@ -1,5 +1,5 @@
 use super::{Arc, EventLoop, FlushIdentity, FlushWorkerResult, Origin};
-use crate::runtime::event_loop::coordination::PublicationTurn;
+use crate::runtime::event_loop::coordination::{ManifestPublicationOwner, PublicationTurn};
 use cntryl_midge_table::memtable::size_bound::flush_staging_bytes;
 
 impl EventLoop {
@@ -163,7 +163,9 @@ impl EventLoop {
         // compaction, but neither its publication nor a cloud task can do so.
         // Apply this check to idle wakeups as well as worker submission.
         let gate = &self.publication.publication_gate;
-        if gate.is_active() {
+        // A flush that sealed its WAL already holds the turn.
+        let owner = ManifestPublicationOwner::Flush { flush_id: id };
+        if gate.is_active() && !gate.is_owned_by(&owner) {
             let can_build = gate.owned_by_compaction()
                 && self.state.wal.cloud_owner().is_none()
                 && self.publication.flush_barrier_waiters.contains_key(&cf)
@@ -186,6 +188,17 @@ impl EventLoop {
                     self.state
                         .family_awaits_flush_for_durability(cf, flush.sequence)
                 })
+        {
+            return false;
+        }
+        // A built local flush publishes behind the WAL work in flight. Its
+        // receipt wakes the loop, which then finds this flush due.
+        if !self.shutdown.shutting_down
+            && self.buffered_sync_in_flight()
+            && self
+                .state
+                .immutable_flush_by_id(id)
+                .is_some_and(|(_, flush)| flush.local_output.is_some())
         {
             return false;
         }
@@ -251,7 +264,7 @@ impl EventLoop {
             tracing::debug!(flush_id = identity.flush_id, "ignored unowned flush result");
             return;
         }
-        let owner = crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush {
+        let owner = ManifestPublicationOwner::Flush {
             flush_id: identity.flush_id,
         };
         let local_turn = !matches!(&result, FlushWorkerResult::LocalBuilt(_));

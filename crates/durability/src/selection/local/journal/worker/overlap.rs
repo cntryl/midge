@@ -1,22 +1,56 @@
-//! Batched syncs run on a helper thread so that the worker keeps appending.
-//! One is in flight at a time, and the worker settles it before any request
-//! other than an append.
+//! Batched syncs and seals run on a helper thread so that the worker keeps
+//! appending. One is in flight at a time, and the worker settles it before any
+//! request other than an append.
 use super::{
     bounded, invalid, with_effect, Duration, Journal, JournalWriter, Log, MidgeError, MidgeResult,
-    PendingWriterEffect, Receiver, Request, SelectedWalPrefix, Sender, WalPendingSync,
+    PendingWriterEffect, Receiver, Request, SegmentTail, SelectedWalPrefix, Sender, WalPendingSync,
     WalSyncCompletion, WalSyncPrefix, Worker,
 };
-use crate::selection::local::journal::OverlappedSync;
+use crate::selection::local::journal::{OverlappedSeal, OverlappedSync};
+use crate::selection::Root;
 use crossbeam::channel::RecvError;
 use std::time::Instant;
 
-type Job = (OverlappedSync, PendingWriterEffect);
-type Done = (OverlappedSync, MidgeResult<()>);
+pub(super) enum Work {
+    Sync(OverlappedSync),
+    Seal(OverlappedSeal),
+}
 
-struct InFlight {
+impl Work {
+    fn run(&mut self) -> MidgeResult<()> {
+        match self {
+            Self::Sync(sync) => sync.run(),
+            Self::Seal(seal) => seal.run(),
+        }
+    }
+}
+
+type Job = (Box<Work>, PendingWriterEffect);
+pub(super) type Done = (Box<Work>, MidgeResult<()>);
+
+struct PendingSync {
     prefix: WalSyncPrefix,
     response: Sender<MidgeResult<WalSyncCompletion>>,
     started: Instant,
+}
+
+/// The caller that waits for the helper.
+enum InFlight {
+    Sync(PendingSync),
+    Seal {
+        /// Names metadata that only the replaced ROOT needs.
+        previous: Box<Root>,
+        response: Sender<MidgeResult<SelectedWalPrefix>>,
+    },
+}
+
+impl InFlight {
+    fn fail(self, error: MidgeError) {
+        match self {
+            Self::Sync(sync) => drop(sync.response.send(Err(error))),
+            Self::Seal { response, .. } => drop(response.send(Err(error))),
+        }
+    }
 }
 
 pub(super) struct Overlap {
@@ -35,9 +69,9 @@ impl Overlap {
             .name("midge-journal-sync".into())
             .spawn(move || {
                 gate.run(|| {
-                    for (mut sync, effect) in queued {
-                        let outcome = with_effect(effect, || sync.run());
-                        if finished.send((sync, outcome)).is_err() {
+                    for (mut work, effect) in queued {
+                        let outcome = with_effect(effect, || work.run());
+                        if finished.send((work, outcome)).is_err() {
                             break;
                         }
                     }
@@ -52,7 +86,14 @@ impl Overlap {
         })
     }
 
-    /// Where the outcome of the sync in flight will arrive.
+    fn submit(&self, work: Work, effect: PendingWriterEffect) -> MidgeResult<()> {
+        self.jobs
+            .as_ref()
+            .and_then(|jobs| jobs.send((Box::new(work), effect)).ok())
+            .ok_or_else(|| MidgeError::Fenced("WAL sync helper stopped".into()))
+    }
+
+    /// Where the outcome of the work in flight will arrive.
     pub(super) fn pending(&self) -> Option<&Receiver<Done>> {
         self.in_flight.as_ref().map(|_| &self.done)
     }
@@ -89,11 +130,11 @@ impl Worker {
             return true;
         }
         if let Some(overlap) = &mut self.overlap {
-            overlap.in_flight = Some(InFlight {
+            overlap.in_flight = Some(InFlight::Sync(PendingSync {
                 prefix,
                 response,
                 started,
-            });
+            }));
         }
         false
     }
@@ -113,11 +154,60 @@ impl Worker {
             .ok_or_else(|| invalid("sync without an append"))?;
         let sync =
             journal.begin_sync(&buffered.latest, prefix, *uuid::Uuid::new_v4().as_bytes())?;
-        overlap
-            .jobs
-            .as_ref()
-            .and_then(|jobs| jobs.send((sync, effect)).ok())
-            .ok_or_else(|| MidgeError::Fenced("WAL sync helper stopped".into()))
+        overlap.submit(Work::Sync(sync), effect)
+    }
+
+    /// Move appends to the next segment and submit the seal of the current one
+    /// to the helper. It covers every append so far, synced or not. The caller
+    /// settled any earlier work. Returns whether the worker must stop.
+    pub(super) fn seal_overlapped(
+        &mut self,
+        effect: PendingWriterEffect,
+        expected: SelectedWalPrefix,
+        switched: &Sender<MidgeResult<()>>,
+        response: Sender<MidgeResult<SelectedWalPrefix>>,
+    ) -> bool {
+        match self.submit_seal(effect, expected) {
+            Ok(previous) => {
+                if let Some(overlap) = &mut self.overlap {
+                    overlap.in_flight = Some(InFlight::Seal { previous, response });
+                }
+                let _ = switched.send(Ok(()));
+                false
+            }
+            // Nothing changed yet: the open segment stays writable.
+            Err(error @ MidgeError::Busy(_)) => {
+                let _ = switched.send(Err(error));
+                false
+            }
+            Err(error) => {
+                self.progress.lock().stopped = true;
+                let _ = switched.send(Err(error));
+                true
+            }
+        }
+    }
+
+    fn submit_seal(
+        &mut self,
+        effect: PendingWriterEffect,
+        expected: SelectedWalPrefix,
+    ) -> MidgeResult<Box<Root>> {
+        let (Log::Local(journal), Some(overlap)) = (&mut self.log, &self.overlap) else {
+            return Err(invalid("overlapped seal requires a local journal"));
+        };
+        if self.progress.lock().selected != expected {
+            return Err(invalid("seal requires the current selection"));
+        }
+        let previous = Box::new(journal.selector.selected.clone());
+        let seal = journal.begin_seal(*uuid::Uuid::new_v4().as_bytes())?;
+        self.buffered = None;
+        let mut progress = self.progress.lock();
+        progress.tail = SegmentTail::default();
+        progress.position = journal.log.prefix()?.end;
+        drop(progress);
+        overlap.submit(Work::Seal(seal), effect)?;
+        Ok(previous)
     }
 
     /// Wait for the sync in flight, if any. Returns whether it failed.
@@ -141,29 +231,65 @@ impl Worker {
         let Some(in_flight) = overlap.in_flight.take() else {
             return false;
         };
-        let result = if let Ok((sync, outcome)) = outcome {
-            journal.finish_overlap(sync, outcome)
+        let result = if let Ok((work, outcome)) = outcome {
+            match *work {
+                Work::Sync(sync) => journal.finish_overlap(sync, outcome),
+                Work::Seal(seal) => journal.finish_seal(seal, outcome),
+            }
         } else {
             journal.abandon_overlap();
             Err(MidgeError::Fenced("WAL sync helper stopped".into()))
+        };
+        if let Err(error) = result {
+            self.progress.lock().stopped = true;
+            in_flight.fail(error);
+            return true;
         }
-        .map(|()| Self::completion(journal, &in_flight));
-        let failed = result.is_err();
-        let mut progress = self.progress.lock();
-        match &result {
-            Ok((selected, _)) => progress.unclaimed = Some(*selected),
-            Err(_) => progress.stopped = true,
+        match in_flight {
+            InFlight::Sync(sync) => {
+                let (selected, completion) = Self::completion(journal, &sync);
+                self.progress.lock().unclaimed = Some(selected);
+                let _ = sync.response.send(Ok(completion));
+                false
+            }
+            InFlight::Seal { previous, response } => {
+                self.retirement.defer_metadata(journal, &previous);
+                let sealed = Self::sealed(journal);
+                let mut progress = self.progress.lock();
+                match &sealed {
+                    Ok((selected, pressure)) => {
+                        progress.unclaimed = Some(*selected);
+                        progress.pressure = *pressure;
+                    }
+                    Err(_) => progress.stopped = true,
+                }
+                drop(progress);
+                let failed = sealed.is_err();
+                let _ = response.send(sealed.map(|(selected, _)| selected));
+                failed
+            }
         }
-        drop(progress);
-        let _ = in_flight
-            .response
-            .send(result.map(|(_, completion)| completion));
-        failed
+    }
+
+    /// The selection that a finished seal published, and its history pressure.
+    fn sealed(
+        journal: &Journal,
+    ) -> MidgeResult<(SelectedWalPrefix, crate::wal::traits::HistoryPressure)> {
+        let root = &journal.selector.selected;
+        let active = root.active.ok_or_else(|| invalid("missing rotated WAL"))?;
+        let selected = SelectedWalPrefix {
+            writer_epoch: root.epoch,
+            segment_id: active.segment,
+            end_offset: active.end,
+            through: journal.selected_through,
+            sequence_limit: root.sequence_limit,
+        };
+        Ok((selected, journal.history_pressure()?))
     }
 
     fn completion(
         journal: &Journal,
-        in_flight: &InFlight,
+        in_flight: &PendingSync,
     ) -> (SelectedWalPrefix, WalSyncCompletion) {
         let prefix = in_flight.prefix;
         let selected = SelectedWalPrefix {
@@ -209,5 +335,33 @@ impl JournalWriter {
             std::sync::Arc::new(|| None),
             root,
         ))
+    }
+
+    /// Seal the open segment beside later appends. Returns once appends go to
+    /// the next segment, because the caller checks each append against this
+    /// writer's position. The receipt arrives once ROOT names that segment.
+    pub(super) fn overlapped_seal(
+        &self,
+        expected: SelectedWalPrefix,
+        timeout: Duration,
+    ) -> MidgeResult<Receiver<MidgeResult<SelectedWalPrefix>>> {
+        let (effect, root) =
+            PendingWriterEffect::admit(self.authority.read().clone(), None, timeout)?;
+        debug_assert!(
+            root.is_none(),
+            "an overlapped seal must not leave a caller root"
+        );
+        let (switched, switch) = bounded(1);
+        let (response, receiver) = bounded(1);
+        self.enqueue(Request::OverlappedSeal {
+            expected,
+            effect,
+            switched,
+            response,
+        })?;
+        switch.recv_timeout(timeout).map_err(|_| {
+            MidgeError::OutcomeUnknown("WAL segment switch did not finish".into())
+        })??;
+        Ok(receiver)
     }
 }

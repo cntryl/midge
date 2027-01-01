@@ -2,7 +2,8 @@
 //! ROOT still names only the exact prefix that the sync covered.
 use cntryl_midge::__internal::simulation::{CrashDevice, SimulatedClock};
 use cntryl_midge::{
-    Engine, MidgeResult, OpenOptions, TransactionMode, WriteOptions, WriterHandoffConfig,
+    Engine, MidgeError, MidgeResult, OpenOptions, TransactionMode, WriteOptions,
+    WriterHandoffConfig,
 };
 use crossbeam::channel::{bounded, unbounded, Receiver, Sender};
 use std::path::Path;
@@ -512,4 +513,113 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
         std::thread::sleep(Duration::from_millis(20));
     }
     commit(&engine, "after", 8, WriteOptions::sync()).expect("commit after the renewal");
+}
+
+#[test]
+fn should_acknowledge_buffered_commits_when_a_flush_holds_its_seal() {
+    // Arrange
+    let _failpoints = failpoints();
+    let database = Database::new();
+    let engine = database.open();
+    let family = engine.get_column_family("default").expect("default");
+    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+
+    let during_seal = std::thread::scope(|threads| {
+        let hold = Hold::at(ROOT_REPLACE);
+        let flush = threads.spawn(|| engine.flush_cf(&family));
+        hold.wait_until_held();
+
+        // Act
+        let acknowledged = commit_in_background(threads, &engine, &["during"]);
+        expect_acknowledged(&acknowledged, 1);
+        let image = database.power_loss(None);
+        drop(hold);
+        flush.join().expect("flush thread").expect("flush");
+        image
+    });
+    commit(&engine, "after", 8, WriteOptions::sync()).expect("strict commit after the seal");
+    let after_seal = database.power_loss(None);
+
+    // Assert
+    let keys = ["seed", "during", "after"];
+    assert_eq!(database.recovered_keys(&during_seal, &keys), ["seed"]);
+    assert_eq!(database.recovered_keys(&after_seal, &keys), keys);
+}
+
+#[test]
+fn should_report_the_seal_error_when_a_flush_loses_its_seal() {
+    // Arrange
+    const SEGMENTS_DURABLE: &str = "midge::wal::after_replacement_writer";
+    let _failpoints = failpoints();
+    let database = Database::new();
+    let mut engine = database.open();
+    let family = engine.get_column_family("default").expect("default");
+    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    fail::cfg(SEGMENTS_DURABLE, "return").expect("fail the seal");
+
+    // Act
+    let flushed = engine.flush_cf(&family);
+    let later = buffered(&engine, "later");
+    fail::remove(SEGMENTS_DURABLE);
+    let started = std::time::Instant::now();
+    let _ = engine.shutdown(WAIT);
+    let elapsed = started.elapsed();
+    drop(engine);
+
+    // Assert
+    assert!(
+        matches!(&flushed, Err(MidgeError::RecoveryFailed(_))),
+        "{flushed:?}"
+    );
+    assert!(later.is_err(), "{later:?}");
+    assert!(elapsed < WAIT, "shutdown waited for the lost seal");
+    let image = database.power_loss(None);
+    assert_eq!(
+        database.recovered_keys(&image, &["seed", "later"]),
+        ["seed"]
+    );
+}
+
+#[test]
+fn should_accept_every_commit_when_flushes_switch_segments_under_steady_writes() {
+    // Arrange: a slow switch leaves time for commits to arrive during it.
+    const SWITCH: &str = "midge::wal::before_replacement_writer";
+    let _failpoints = failpoints();
+    let database = Database::new();
+    let engine = database.open();
+    let family = engine.get_column_family("default").expect("default");
+    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    fail::cfg(SWITCH, "sleep(50)").expect("slow the switch");
+
+    // Act
+    let commits = std::thread::scope(|threads| {
+        let flushes = threads.spawn(|| {
+            (0..3).try_for_each(|round| {
+                commit(
+                    &engine,
+                    &format!("round-{round}"),
+                    8,
+                    WriteOptions::buffered(),
+                )?;
+                engine.flush_cf(&family)
+            })
+        });
+        let mut commits = Vec::new();
+        while !flushes.is_finished() {
+            let key = format!("steady-{}", commits.len());
+            commits.push((commit(&engine, &key, 8, WriteOptions::buffered()), key));
+        }
+        flushes.join().expect("flush thread").expect("flushes");
+        commits
+    });
+    fail::remove(SWITCH);
+    commit(&engine, "last", 8, WriteOptions::sync()).expect("strict commit");
+
+    // Assert
+    let keys: Vec<&str> = commits.iter().map(|(_, key)| key.as_str()).collect();
+    for (result, key) in &commits {
+        assert!(result.is_ok(), "{key}: {result:?}");
+    }
+    let image = database.power_loss(None);
+    assert_eq!(database.recovered_keys(&image, &keys), keys);
 }

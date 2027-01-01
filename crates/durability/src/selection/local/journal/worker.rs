@@ -111,6 +111,7 @@ impl Log {
         }
     }
 
+    #[cfg(test)]
     fn rotate(&mut self) -> MidgeResult<()> {
         let publication = *uuid::Uuid::new_v4().as_bytes();
         match self {
@@ -152,6 +153,7 @@ struct Progress {
 
 enum Edit {
     Reserve(u64),
+    #[cfg(test)]
     Rotate(SelectedWalPrefix),
     Barrier(SelectedWalPrefix),
 }
@@ -188,6 +190,12 @@ enum Request {
         prefix: WalSyncPrefix,
         effect: PendingWriterEffect,
         response: Sender<MidgeResult<WalSyncCompletion>>,
+    },
+    OverlappedSeal {
+        expected: SelectedWalPrefix,
+        effect: PendingWriterEffect,
+        switched: Sender<MidgeResult<()>>,
+        response: Sender<MidgeResult<SelectedWalPrefix>>,
     },
 }
 
@@ -343,6 +351,7 @@ impl Worker {
         })
     }
 
+    #[cfg(test)]
     fn rotate(
         &mut self,
         expected: SelectedWalPrefix,
@@ -470,6 +479,7 @@ impl Worker {
             } => {
                 let result = match edit {
                     Edit::Reserve(through) => self.reserve(through, effect),
+                    #[cfg(test)]
                     Edit::Rotate(expected) => self.rotate(expected, effect),
                     Edit::Barrier(expected) => self.idle_barrier(expected, effect),
                 };
@@ -509,6 +519,12 @@ impl Worker {
                 effect,
                 response,
             } => self.sync_overlapped(effect, prefix, response),
+            Request::OverlappedSeal {
+                expected,
+                effect,
+                switched,
+                response,
+            } => self.seal_overlapped(effect, expected, &switched, response),
         }
     }
 }
@@ -787,6 +803,14 @@ impl WalWriter for JournalWriter {
         self.overlapped_sync(prefix, timeout)
     }
 
+    fn submit_overlapped_seal(
+        &self,
+        expected: SelectedWalPrefix,
+        timeout: Duration,
+    ) -> MidgeResult<Receiver<MidgeResult<SelectedWalPrefix>>> {
+        self.overlapped_seal(expected, timeout)
+    }
+
     fn claim_overlapped_sync(&self) {
         let mut progress = self.progress.lock();
         if let Some(selected) = progress.unclaimed.take() {
@@ -818,6 +842,7 @@ impl WalWriter for JournalWriter {
         Some(self.edit(Edit::Reserve(through), timeout))
     }
 
+    #[cfg(test)]
     fn rotate_selected(
         &self,
         expected: SelectedWalPrefix,

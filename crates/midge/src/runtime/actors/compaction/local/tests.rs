@@ -214,7 +214,11 @@ fn should_keep_wal_progress_when_the_catalog_is_unchanged_during_compaction() ->
     let task = candidate(&catalog, &budget)?;
     let proof = task.outputs[0].clone();
     let before = writer.selected_prefix().unwrap();
-    let rotated = writer.rotate_selected(before, TIMEOUT).unwrap()?;
+    let rotated = writer
+        .submit_overlapped_seal(before, TIMEOUT)?
+        .recv_timeout(TIMEOUT)
+        .expect("seal receipt")?;
+    writer.claim_overlapped_sync();
     assert!(rotated.segment_id > before.segment_id);
 
     // Act

@@ -21,6 +21,8 @@ use cntryl_midge_table::{
 mod coverage;
 mod inherited;
 mod restart;
+#[cfg(feature = "failpoints")]
+mod seal;
 mod worker;
 
 fn write_candidate(device: &CrashDevice, table: Identity) -> TableId {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::read_snapshot::table_fixture::publish_table;
-use crate::runtime::wal_transition::{WalSealTicket, WalSyncTicket};
+use crate::runtime::wal_transition::WalSyncTicket;
 #[cfg(feature = "failpoints")]
 use crate::runtime::wal_transition_boundary::WalTransitionBoundary;
 use crate::runtime::RuntimeState;
@@ -29,14 +29,6 @@ macro_rules! forward_selection {
             timeout: std::time::Duration,
         ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>> {
             self.inner.reserve_sequences(through, timeout)
-        }
-
-        fn rotate_selected(
-            &self,
-            expected: cntryl_midge_durability::wal::traits::SelectedWalPrefix,
-            timeout: std::time::Duration,
-        ) -> Option<MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>> {
-            self.inner.rotate_selected(expected, timeout)
         }
 
         fn supports_sequenced_submission(&self) -> bool {
@@ -84,15 +76,13 @@ macro_rules! forward_submission {
 #[cfg(feature = "failpoints")]
 static FAILPOINT_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn seal_ticket_for_test(actor: &WalActor, state: &RuntimeState) -> WalSealTicket {
-    let segment_id = state.wal.open_segment();
-    WalSealTicket::for_test(
-        segment_id,
-        segment_id
-            .checked_add(1)
-            .expect("test segment has successor"),
-        actor.open_segment_max_sequence(),
-    )
+/// Seal the open segment and wait until the journal selects the next one.
+fn seal_open_segment(actor: &mut WalActor, state: &mut RuntimeState) -> MidgeResult<()> {
+    let (pending, receipt) = actor.submit_batched_seal(state)?;
+    let next = pending
+        .recv_timeout(cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT)
+        .expect("seal receipt")?;
+    actor.finish_batched_seal(state, receipt, next, Duration::ZERO)
 }
 
 #[test]
@@ -351,36 +341,6 @@ impl cntryl_midge_durability::wal::WalWriter for FsyncFailingWriter {
     fn tail(&self) -> cntryl_midge_durability::wal::format::SegmentTail {
         self.inner.tail()
     }
-}
-
-#[test]
-fn should_fence_rotation_when_seal_ticket_disagrees_with_actor_state() -> MidgeResult<()> {
-    // Arrange
-    let temp = tempfile::tempdir()?;
-    let mut state = RuntimeState::new(temp.path().to_path_buf(), false);
-    let mut wal_actor = WalActor::open(
-        &state,
-        DurabilityPolicy::Strict,
-        BatchConfig::default(),
-        1,
-        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
-    )?;
-    let segment_id = state.wal.open_segment();
-    let mismatched_ticket = WalSealTicket::for_test(segment_id, segment_id + 1, 99);
-
-    // Act
-    let error = wal_actor
-        .rotate(&mut state, &mismatched_ticket)
-        .expect_err("ticket that disagrees with the actor must not rotate");
-
-    // Assert
-    assert!(matches!(error, MidgeError::Internal(message) if message.contains("disagrees")));
-    assert!(wal_actor.is_fenced());
-    assert_eq!(state.wal.open_segment(), segment_id);
-    assert_eq!(Some(state.wal.open_segment()), Some(segment_id));
-    assert!(segment_file(temp.path(), segment_id).exists());
-    assert!(!segment_file(temp.path(), segment_id + 1).exists());
-    Ok(())
 }
 
 #[test]
@@ -817,8 +777,8 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
 
     // Act
     let first = submit_selected_group(&mut actor, &mut state, 1, b"first")?;
-    let seal = seal_ticket_for_test(&actor, &state);
-    let rotated = actor.rotate(&mut state, &seal)?;
+    seal_open_segment(&mut actor, &mut state)?;
+    let sealed = state.wal.selected.expect("selected journal");
     let second = submit_selected_group(&mut actor, &mut state, 2, b"second")?;
     drop(actor);
     device.power_loss_with(|d| d.options - 1);
@@ -826,8 +786,8 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
     let table = &recovered.memtables[&0];
 
     // Assert
-    assert_eq!(rotated.max_sequence(), first);
-    assert_eq!(state.wal.open_segment(), rotated.next_segment());
+    assert_eq!(sealed.through, first);
+    assert_eq!(state.wal.open_segment(), sealed.segment_id);
     assert_eq!(state.wal.frontiers.last_synced(), second);
     assert_eq!(table.get_at_seq(b"first", first)?, Some(b"value".to_vec()));
     assert_eq!(table.get_at_seq(b"second", first)?, None);
@@ -838,10 +798,7 @@ fn should_publish_strict_groups_across_a_journal_worker_rotation() -> MidgeResul
     assert_eq!(recovered.through, second);
     assert_eq!(recovered.root.generation, 5);
     assert!(recovered.root.sequence_limit >= second);
-    assert_eq!(
-        recovered.root.active.unwrap().segment,
-        rotated.next_segment()
-    );
+    assert_eq!(recovered.root.active.unwrap().segment, sealed.segment_id);
     drop(recovered);
     assert_eq!(memory.used(), 0);
     Ok(())
@@ -1693,10 +1650,9 @@ fn should_rotate_to_lex_sortable_wal_segment_name() -> MidgeResult<()> {
         1,
         cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
     )?;
-    let ticket = seal_ticket_for_test(&wal_actor, &state);
 
     // Act
-    wal_actor.rotate(&mut state, &ticket)?;
+    seal_open_segment(&mut wal_actor, &mut state)?;
 
     // Assert
     assert!(
@@ -2811,8 +2767,7 @@ fn should_retain_physical_writer_validity_after_rotation() -> MidgeResult<()> {
         .activate(1, Instant::now() + Duration::from_mins(1))
         .unwrap();
     actor.set_lease_validity(Some(Arc::clone(&validity)));
-    let ticket = seal_ticket_for_test(&actor, &state);
-    actor.rotate(&mut state, &ticket)?;
+    seal_open_segment(&mut actor, &mut state)?;
     let prepared = prepare_put_transaction(
         &mut actor,
         &mut state,
@@ -2855,13 +2810,12 @@ fn should_preserve_open_segment_when_validity_expired_before_rotation() -> Midge
         .activate(1, Instant::now() + Duration::from_mins(1))
         .unwrap();
     actor.set_lease_validity(Some(Arc::clone(&validity)));
-    let ticket = seal_ticket_for_test(&actor, &state);
     let active = segment_file(temp.path(), 1);
     let before = std::fs::read(&active)?;
     validity.expire_for_test();
 
     // Act
-    let result = actor.rotate(&mut state, &ticket);
+    let result = seal_open_segment(&mut actor, &mut state);
 
     // Assert
     assert!(matches!(result, Err(MidgeError::Fenced(_))), "{result:?}");
