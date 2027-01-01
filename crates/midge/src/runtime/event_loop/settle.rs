@@ -162,13 +162,13 @@ impl EventLoop {
         self.settle.0.borrow_mut().open.insert(request_id, families);
     }
 
-    /// Call after a commit was answered by any route.
     /// The commit passed admission, so later ones no longer wait behind it.
     pub(super) fn commit_admitted(&self, request_id: u64) {
         self.parked.admitted(request_id);
         self.submission_order.end(request_id);
     }
 
+    /// Call after a commit was answered by any route.
     pub(super) fn finish_commit(&self, request_id: u64) {
         self.parked.forget(request_id);
         self.submission_order.end(request_id);
