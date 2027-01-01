@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn should_switch_segments_and_stay_ready_when_a_local_seal_settles() {
+    fn should_select_the_next_segment_when_a_local_seal_settles() {
         // Arrange
         let mut event_loop = create_test_local_event_loop().expect("create local event loop");
         let next_segment_id = event_loop.state.wal.next_segment_id();
