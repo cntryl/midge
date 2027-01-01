@@ -27,6 +27,10 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The first group of a bounded batch: one key for each 128 KiB of its limit.
+const FIRST_GROUP_KEYS: usize = 8;
+const FIRST_GROUP_VALUE: usize = 128 * 1024;
+
 /// One point read in this many, per thread, is timed for the point-read
 /// latency histogram. A memtable hit costs about 250 ns and two clock reads
 /// cost about 25 ns, so timing every read would be a 10% tax; sampling keeps
@@ -1259,7 +1263,9 @@ impl Transaction {
         let read = self.runtime_handle.read_with_authority(|| {
             let mut batch = crate::interfaces::BoundedBatch::new(max_bytes);
             let mut values: [Option<Bytes>; BATCH_GET_CHUNK] = std::array::from_fn(|_| None);
-            let mut count = 1;
+            // Each group is a round trip. The first one shows how large the
+            // values are, and must not overshoot a small limit by much.
+            let mut count = (max_bytes / FIRST_GROUP_VALUE).clamp(1, FIRST_GROUP_KEYS);
             let snapshot = self.snapshot()?;
             while batch.len() < keys.len() {
                 let unread = &keys[batch.len()..];
@@ -1272,6 +1278,12 @@ impl Transaction {
                     Err(MidgeError::Corruption(_)) if count > 1 => {
                         chunk.fill(None);
                         count = 1;
+                        continue;
+                    }
+                    // The group had larger values than those before it.
+                    Err(MidgeError::ResourceLimit(_)) if count > 1 => {
+                        chunk.fill(None);
+                        count = count.div_ceil(4);
                         continue;
                     }
                     Err(error) => return Err(error),
