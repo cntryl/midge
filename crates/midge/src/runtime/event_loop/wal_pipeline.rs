@@ -865,7 +865,7 @@ impl EventLoop {
         self.restore_wal_pipeline_message();
     }
 
-    fn restore_wal_pipeline_message(&mut self) {
+    pub(super) fn restore_wal_pipeline_message(&mut self) {
         if self.wal_group_in_flight() || self.routing.pending_msg.is_some() {
             return;
         }

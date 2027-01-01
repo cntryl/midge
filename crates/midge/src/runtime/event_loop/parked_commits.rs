@@ -156,10 +156,19 @@ impl EventLoop {
     /// `error` if it cannot wait.
     pub(super) fn park_or_refuse(&mut self, message: RuntimeMsg, error: MidgeError) {
         let request_id = message.request_id().unwrap_or_default();
-        let Some(deadline) = self.waits_until(request_id, &error) else {
+        // The durability step of an applied commit shares its request ID.
+        let commit = matches!(
+            message,
+            RuntimeMsg::ApplyTransaction { .. } | RuntimeMsg::ApplySpilledTransaction { .. }
+        );
+        let deadline = commit
+            .then(|| self.waits_until(request_id, &error))
+            .flatten();
+        let Some(deadline) = deadline else {
             self.reject_pipeline_message(message, error);
             return;
         };
+        self.keep_submission_place(request_id, &message);
         let mut commits = self.parked.0.borrow_mut();
         let retried = commits.entries.contains_key(&request_id);
         let retry_at = Instant::now()

@@ -339,6 +339,7 @@ impl EventLoop {
         }
         self.restore_publication_deferred_message();
         self.process_pending_message(msg_rx);
+        self.release_submission_turns();
         self.background_progress(Some(msg_rx));
     }
 

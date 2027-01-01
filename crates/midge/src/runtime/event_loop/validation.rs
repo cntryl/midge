@@ -353,9 +353,17 @@ impl EventLoop {
         let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
         if self.waits_for_earlier_submission(
             request.request_id,
-            request.ops.iter().map(op_cf_id).chain(asserted),
+            request.ops.iter().map(op_cf_id).chain(asserted.clone()),
         ) {
-            self.wait_for_submission_turn(request.into_message());
+            // Behind a parked commit it parks too, so its deadline is watched.
+            if let Some(error) = self.waits_behind_parked(
+                request.request_id,
+                request.ops.iter().map(op_cf_id).chain(asserted),
+            ) {
+                self.park_or_refuse(request.into_message(), error);
+            } else {
+                self.wait_for_submission_turn(request.into_message());
+            }
             return None;
         }
         let mut request = self.wait_for_family_hold(request)?;
@@ -372,12 +380,10 @@ impl EventLoop {
             .as_ref()
             .is_some_and(|proof| proof.is_current(&self.state))
         {
-            self.commit_admitted(request.request_id);
             return Some(request);
         }
         request.validation = None;
         if !self.needs_detached_validation(&request) {
-            self.commit_admitted(request.request_id);
             return Some(request);
         }
         let request_id = request.request_id;

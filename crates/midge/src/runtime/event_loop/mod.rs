@@ -813,7 +813,7 @@ impl EventLoop {
         let budget = self.routing.runtime_response_timeout;
         if let Some(confirm) = self.routing.router.confirm_after(&resp, budget) {
             // Applied, so settled; the caller hears once it is confirmed.
-            self.confirmations.push(confirm);
+            self.push_confirmation(confirm);
             self.finish_commit(request_id);
             return;
         }

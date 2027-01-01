@@ -1,9 +1,10 @@
 //! Submitted commits of one column family are admitted in the order they
 //! arrived.
 //!
-//! A submitted commit has an entry until it is admitted or answered. One that
-//! arrives while an earlier entry shares a family waits here. A commit that
-//! passed is never held again, so waiting cannot go in a circle.
+//! A submitted commit has an entry until it is admitted or answered, also
+//! while it waits for room elsewhere. One that arrives while an earlier entry
+//! shares a family waits. Commits only ever wait for earlier ones, so waiting
+//! cannot go in a circle.
 
 use super::settle::Families;
 use super::EventLoop;
@@ -11,10 +12,18 @@ use crate::runtime::RuntimeMsg;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+enum Turn {
+    /// No earlier commit was in its way. It is never held again.
+    Taken,
+    /// It was parked before its turn came, and asks again when it returns.
+    Parked,
+    /// The request itself, which waits here for an earlier one.
+    Waiting(Box<RuntimeMsg>),
+}
+
 struct Entry {
     families: Families,
-    /// The request itself, while it waits for an earlier one.
-    waiting: Option<Box<RuntimeMsg>>,
+    turn: Turn,
 }
 
 #[derive(Default)]
@@ -42,8 +51,10 @@ impl SubmissionOrder {
     /// none does, `request_id` takes its turn.
     fn must_wait(&self, request_id: u64, families: Families) -> bool {
         let mut order = self.0.borrow_mut();
-        if let Some(entry) = order.entries.get(&request_id) {
-            return entry.waiting.is_some();
+        match order.entries.get(&request_id).map(|entry| &entry.turn) {
+            Some(Turn::Taken) => return false,
+            Some(Turn::Waiting(_)) => return true,
+            Some(Turn::Parked) | None => {}
         }
         let behind = order
             .entries
@@ -52,17 +63,26 @@ impl SubmissionOrder {
         if !behind {
             let entry = Entry {
                 families,
-                waiting: None,
+                turn: Turn::Taken,
             };
             order.entries.insert(request_id, entry);
         }
         behind
     }
 
+    /// Keep the place of a commit that waits for room elsewhere.
+    fn park(&self, request_id: u64, families: Families) {
+        let mut order = self.0.borrow_mut();
+        order.entries.entry(request_id).or_insert(Entry {
+            families,
+            turn: Turn::Parked,
+        });
+    }
+
     fn keep(&self, request_id: u64, families: Families, message: RuntimeMsg) {
         let entry = Entry {
             families,
-            waiting: Some(Box::new(message)),
+            turn: Turn::Waiting(Box::new(message)),
         };
         self.0.borrow_mut().entries.insert(request_id, entry);
     }
@@ -77,7 +97,12 @@ impl SubmissionOrder {
         let mut turns = Vec::new();
         for entry in order.entries.values_mut() {
             if !earlier.iter().any(|other| other.overlaps(&entry.families)) {
-                turns.extend(entry.waiting.take().map(|message| *message));
+                if let Turn::Waiting(_) = entry.turn {
+                    let turn = std::mem::replace(&mut entry.turn, Turn::Taken);
+                    if let Turn::Waiting(message) = turn {
+                        turns.push(*message);
+                    }
+                }
             }
             earlier.push(&entry.families);
         }
@@ -105,9 +130,22 @@ impl EventLoop {
         self.submission_order.keep(request_id, families, message);
     }
 
+    /// A parked commit that was submitted keeps its place in the order.
+    pub(super) fn keep_submission_place(&self, request_id: u64, message: &RuntimeMsg) {
+        if self.routing.router.is_submitted(request_id) {
+            self.submission_order
+                .park(request_id, Families::of_message(message));
+        }
+    }
+
     /// Queue the commits whose turn has come.
     pub(super) fn release_submission_turns(&mut self) {
         let turns = self.submission_order.take_turns();
+        if turns.is_empty() {
+            return;
+        }
         self.queue_released_writes(turns.into_iter());
+        // The loop may sleep next, and a queued write does not wake it.
+        self.restore_wal_pipeline_message();
     }
 }

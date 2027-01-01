@@ -249,9 +249,17 @@ impl WalCoordinator {
         let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
         if event_loop.waits_for_earlier_submission(
             request.request_id,
-            touched_cfs.iter().copied().chain(asserted),
+            touched_cfs.iter().copied().chain(asserted.clone()),
         ) {
-            event_loop.wait_for_submission_turn(request.into_message());
+            // Behind a parked commit it parks too, so its deadline is watched.
+            if let Some(error) = event_loop.waits_behind_parked(
+                request.request_id,
+                touched_cfs.iter().copied().chain(asserted),
+            ) {
+                event_loop.park_or_refuse(request.into_message(), error);
+            } else {
+                event_loop.wait_for_submission_turn(request.into_message());
+            }
             return None;
         }
         let request = event_loop.wait_for_spilled_family_hold(request, &touched_cfs)?;
@@ -313,6 +321,7 @@ impl WalCoordinator {
         let Some(request) = event_loop.prepare_detached_validation(request) else {
             return HandleOutcome::Continue;
         };
+        event_loop.commit_admitted(request.request_id);
         let ApplyTransactionRequest {
             request_id,
             ops,

@@ -932,6 +932,7 @@ impl EventLoop {
         let Some(request) = self.prepare_detached_validation(request) else {
             return;
         };
+        self.commit_admitted(request.request_id);
         if !request.ops.is_empty() {
             if let Some(key) = self.transaction_coalescing_key(&request) {
                 if self.supports_detached_commit(key.durability_policy) {

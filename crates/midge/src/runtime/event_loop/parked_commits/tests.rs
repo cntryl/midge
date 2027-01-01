@@ -226,3 +226,194 @@ fn should_answer_every_parked_commit_when_the_writer_is_fenced() -> MidgeResult<
     }
     Ok(())
 }
+
+struct NoObserver;
+
+impl crate::runtime::CommitObserver for NoObserver {
+    fn applied(&self) {}
+    fn answered(&mut self, _: &RuntimeResponse) {}
+    fn abandoned(&mut self) {}
+}
+
+fn mark_submitted(event_loop: &EventLoop, request_id: u64) {
+    let router = &event_loop.routing.router;
+    router.set_commit(
+        request_id,
+        crate::runtime::PendingCommit::new(
+            crate::runtime::Confirmation::AtApplication,
+            router.submitted_slot(),
+            Box::new(NoObserver),
+        ),
+    );
+}
+
+fn submit_with_handle(
+    event_loop: &mut EventLoop,
+    message: RuntimeMsg,
+    admission: Option<Duration>,
+) -> Receiver<RuntimeResponse> {
+    let request_id = message.request_id().expect("request");
+    let router = &event_loop.routing.router;
+    let response = router.register(request_id, "fixture");
+    if let Some(budget) = admission {
+        router.set_admission_deadline(request_id, OperationDeadline::from_budget(budget));
+    }
+    mark_submitted(event_loop, request_id);
+    event_loop.handle_runtime_msg(message, &crossbeam::channel::never());
+    response
+}
+
+#[test]
+fn should_keep_submission_order_when_the_earlier_commit_waits_for_room() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = stalled()?;
+    let hour = Some(Duration::from_hours(1));
+    let first = submit_with_handle(&mut event_loop, write(1, b"k", None), hour);
+    assert!(first.is_empty(), "not parked");
+
+    // Act: room appears just before the next one, which does not ask to wait.
+    make_room(&mut event_loop);
+    let second = submit_with_handle(&mut event_loop, write(2, b"k", None), None);
+    let second = applied_at(&answer(&mut event_loop, &second));
+    let first = applied_at(&answer(&mut event_loop, &first));
+
+    // Assert
+    assert!(first < second, "first={first} second={second}");
+    Ok(())
+}
+
+#[test]
+fn should_keep_submission_order_when_the_earlier_commit_met_a_full_queue() -> MidgeResult<()> {
+    // Arrange: refused before its turn in the order was ever looked at.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    let router = &event_loop.routing.router;
+    let first = router.register(1, "fixture");
+    router.set_admission_deadline(1, OperationDeadline::from_budget(Duration::from_hours(1)));
+    mark_submitted(&event_loop, 1);
+    let full = MidgeError::write_stall(
+        cntryl_midge_core::common::WriteStallReason::QueueFull,
+        "fixture".into(),
+    );
+    event_loop.park_or_refuse(write(1, b"k", None), full);
+    assert!(first.is_empty(), "not parked");
+
+    // Act
+    let second = submit_with_handle(&mut event_loop, write(2, b"k", None), None);
+    let second = applied_at(&answer(&mut event_loop, &second));
+    let first = applied_at(&answer(&mut event_loop, &first));
+
+    // Assert
+    assert!(first < second, "first={first} second={second}");
+    Ok(())
+}
+
+#[test]
+fn should_answer_at_its_own_deadline_when_an_earlier_submission_waits_longer() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = stalled()?;
+    let hour = Some(Duration::from_hours(1));
+    let first = submit_with_handle(&mut event_loop, write(1, b"k", None), hour);
+
+    // Act
+    let brief = Some(Duration::from_millis(50));
+    let second = submit_with_handle(&mut event_loop, write(2, b"k", None), brief);
+    let second = answer(&mut event_loop, &second);
+
+    // Assert
+    assert!(
+        matches!(
+            &second,
+            RuntimeResponse::Error {
+                error: MidgeError::WriteStall(_),
+                ..
+            }
+        ),
+        "{second:?}"
+    );
+    assert!(first.is_empty(), "the earlier commit still waits");
+    Ok(())
+}
+
+#[test]
+fn should_start_a_plain_confirmation_when_submitted_ones_use_every_slot() -> MidgeResult<()> {
+    // Arrange
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    let mut responses = Vec::new();
+    for request_id in 1..=100 {
+        let router = &event_loop.routing.router;
+        responses.push(router.register(request_id, "fixture"));
+        if request_id < 100 {
+            mark_submitted(&event_loop, request_id);
+        }
+        event_loop.push_confirmation(RuntimeMsg::WalSync { request_id });
+    }
+
+    // Act
+    let started = std::iter::from_fn(|| event_loop.next_due_confirmation())
+        .filter_map(|message| message.request_id())
+        .collect::<Vec<_>>();
+
+    // Assert
+    assert!(started.len() < responses.len(), "the limit was not reached");
+    assert!(started.contains(&100), "{started:?}");
+    Ok(())
+}
+
+#[test]
+fn should_not_park_a_confirmation_when_the_ordered_queue_is_full() -> MidgeResult<()> {
+    // Arrange: the sync of an applied commit that had asked to wait for room.
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    let router = &event_loop.routing.router;
+    let response = router.register(1, "fixture");
+    router.set_admission_deadline(1, OperationDeadline::from_budget(Duration::from_hours(1)));
+    let full = MidgeError::write_stall(
+        cntryl_midge_core::common::WriteStallReason::QueueFull,
+        "fixture".into(),
+    );
+
+    // Act
+    event_loop.park_or_refuse(RuntimeMsg::WalSync { request_id: 1 }, full);
+
+    // Assert
+    assert!(event_loop.parked.is_empty(), "every family waits behind it");
+    assert!(matches!(
+        response.try_recv(),
+        Ok(RuntimeResponse::Error { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn should_keep_the_loop_awake_when_a_refusal_gives_the_next_submission_its_turn() -> MidgeResult<()>
+{
+    // Arrange: an idle loop with one submission behind another.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = stalled()?;
+    let hour = Some(Duration::from_hours(1));
+    let first = submit_with_handle(&mut event_loop, write(1, b"k", None), hour);
+    let second = submit_with_handle(&mut event_loop, write(2, b"k", None), None);
+    for _ in 0..4 {
+        turn(&mut event_loop);
+    }
+    assert!(first.is_empty() && second.is_empty(), "not waiting");
+    assert!(!event_loop.has_actionable_work());
+
+    // Act
+    let error = MidgeError::Timeout("fixture".into());
+    event_loop.respond(
+        1,
+        RuntimeResponse::Error {
+            request_id: 1,
+            error,
+        },
+    );
+    event_loop.release_submission_turns();
+
+    // Assert
+    assert!(event_loop.has_actionable_work(), "nothing wakes the loop");
+    answer(&mut event_loop, &second);
+    Ok(())
+}
