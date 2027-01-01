@@ -287,6 +287,11 @@ enum WalTransitionOperation {
     Rotate,
 }
 
+/// Where the selection that a batched seal publishes will arrive.
+pub(crate) type PendingSeal = crossbeam::channel::Receiver<
+    MidgeResult<cntryl_midge_durability::wal::traits::SelectedWalPrefix>,
+>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WalSyncReceipt {
     durable_sequence: u64,

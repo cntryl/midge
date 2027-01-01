@@ -513,3 +513,65 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
     }
     commit(&engine, "after", 8, WriteOptions::sync()).expect("commit after the renewal");
 }
+
+#[test]
+fn should_acknowledge_buffered_commits_when_a_flush_holds_its_seal() {
+    // Arrange
+    let _failpoints = failpoints();
+    let database = Database::new();
+    let engine = database.open();
+    let family = engine.get_column_family("default").expect("default");
+    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+
+    let during_seal = std::thread::scope(|threads| {
+        let hold = Hold::at(ROOT_REPLACE);
+        let flush = threads.spawn(|| engine.flush_cf(&family));
+        hold.wait_until_held();
+
+        // Act
+        let acknowledged = commit_in_background(threads, &engine, &["during"]);
+        expect_acknowledged(&acknowledged, 1);
+        let image = database.power_loss(None);
+        drop(hold);
+        flush.join().expect("flush thread").expect("flush");
+        image
+    });
+    commit(&engine, "after", 8, WriteOptions::sync()).expect("strict commit after the seal");
+    let after_seal = database.power_loss(None);
+
+    // Assert
+    let keys = ["seed", "during", "after"];
+    assert_eq!(database.recovered_keys(&during_seal, &keys), ["seed"]);
+    assert_eq!(database.recovered_keys(&after_seal, &keys), keys);
+}
+
+#[test]
+fn should_shut_down_promptly_when_a_flush_loses_its_seal() {
+    // Arrange
+    const SEGMENTS_DURABLE: &str = "midge::wal::after_replacement_writer";
+    let _failpoints = failpoints();
+    let database = Database::new();
+    let mut engine = database.open();
+    let family = engine.get_column_family("default").expect("default");
+    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    fail::cfg(SEGMENTS_DURABLE, "return").expect("fail the seal");
+
+    // Act
+    let flushed = engine.flush_cf(&family);
+    let later = buffered(&engine, "later");
+    fail::remove(SEGMENTS_DURABLE);
+    let started = std::time::Instant::now();
+    let _ = engine.shutdown(WAIT);
+    let elapsed = started.elapsed();
+    drop(engine);
+
+    // Assert
+    assert!(flushed.is_err(), "{flushed:?}");
+    assert!(later.is_err(), "{later:?}");
+    assert!(elapsed < WAIT, "shutdown waited for the lost seal");
+    let image = database.power_loss(None);
+    assert_eq!(
+        database.recovered_keys(&image, &["seed", "later"]),
+        ["seed"]
+    );
+}

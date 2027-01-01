@@ -6,7 +6,7 @@ use crate::runtime::{
         CloudFlushCompletion, CloudFlushReceipt, CloudFlushTask, LocalBuildCompletion,
         LocalBuildTask, LocalFlushCompletion, LocalFlushReceipt, LocalFlushTask,
     },
-    event_loop::coordination::ManifestPublicationOwner,
+    event_loop::coordination::{ManifestPublicationOwner, PublicationTurn},
 };
 use cntryl_midge_core::common::{MidgeError, MidgeResult, Severity};
 use cntryl_midge_durability::selection::{remote::CloudFlush, table::TableId};
@@ -55,8 +55,10 @@ impl EventLoop {
     }
 
     pub(super) fn await_flush_coverage(&mut self, flush_id: u64) -> bool {
-        if self.state.wal.cloud_owner().is_none()
-            || self.state.wal.pending_writes == 0
+        if self.state.wal.cloud_owner().is_none() {
+            return self.await_local_seal(flush_id);
+        }
+        if self.state.wal.pending_writes == 0
             || self
                 .state
                 .immutable_flush_by_id(flush_id)
@@ -74,6 +76,51 @@ impl EventLoop {
             Err(error) => self.fail_flush_pipeline(flush_id, &error),
         }
         true
+    }
+
+    /// Seal the WAL of a built local flush before it takes the publication
+    /// turn. The journal handles nothing but appends beside a seal, so a flush
+    /// submitted now would hold up every later commit. Rows above this cut
+    /// stay in the open segment, or steady commits would ask for another seal
+    /// each time. A full history leaves the segment open: only a flush can
+    /// make room for it. The flush takes the publication turn first, so that a
+    /// ready compaction cannot publish ahead of its waiters during the seal.
+    fn await_local_seal(&mut self, flush_id: u64) -> bool {
+        let Some(sequence) = self
+            .state
+            .immutable_flush_by_id(flush_id)
+            .filter(|(_, flush)| flush.local_output.is_some())
+            .map(|(_, flush)| flush.sequence)
+        else {
+            return false;
+        };
+        let unsealed = self
+            .actors
+            .wal_actor
+            .open_tail()
+            .first_seq
+            .is_some_and(|first| first <= sequence);
+        if !unsealed || self.actors.wal_actor.history_pressure().full {
+            return false;
+        }
+        let owner = ManifestPublicationOwner::Flush { flush_id };
+        if self.publication.publication_gate.resume(&owner) == PublicationTurn::Deferred {
+            return true;
+        }
+        let started = self.start_buffered_seal(flush_id).and_then(|()| {
+            // The shutdown drain has no later receipt to wake it.
+            if self.shutdown.shutting_down {
+                self.settle_buffered_sync()?;
+            }
+            Ok(())
+        });
+        match started {
+            Ok(()) => self.buffered_sync_in_flight(),
+            Err(error) => {
+                self.fail_flush_pipeline(flush_id, &error);
+                true
+            }
+        }
     }
 
     pub(super) fn submit_selected_flush(
@@ -103,7 +150,7 @@ impl EventLoop {
         let owner = ManifestPublicationOwner::Flush {
             flush_id: identity.flush_id,
         };
-        if !self.publication.publication_gate.try_acquire(owner) {
+        if self.publication.publication_gate.resume(&owner) == PublicationTurn::Deferred {
             return Err(MidgeError::Busy("selected publication in progress".into()));
         }
         let started = std::time::Instant::now();
@@ -147,18 +194,13 @@ impl EventLoop {
         if !self.state.local_selection()?.belongs_to(&self.state.fs) {
             return Err(MidgeError::Fenced("foreign local flush authority".into()));
         }
-        // Select earlier buffered rows through the normal coordinator so the
-        // catalog can prove the frozen source. Later appends stay independent.
-        if self.state.wal.pending_writes != 0 {
-            self.sync_current_wal()?;
-        }
-        // Seal this cut through the same transition as an ordinary rotation.
-        // A different family may still need the segment after the flush. A full
-        // history leaves the segment open: only a flush can make room for it.
-        if self.actors.wal_actor.open_tail().record_count != 0
-            && !self.actors.wal_actor.history_pressure().full
+        // `await_local_seal` sealed this cut. Select rows that a full history
+        // kept in the open segment, so the catalog can prove the frozen source.
+        // Later appends stay independent.
+        if self.state.wal.pending_writes != 0
+            && self.state.wal.frontiers.local_durable() < identity.sequence
         {
-            self.rotate_local_wal_transition()?;
+            self.sync_current_wal()?;
         }
         let task = LocalFlushTask {
             identity,
@@ -202,6 +244,7 @@ impl EventLoop {
             .length();
         let bytes = match selected {
             FlushSelection::Local(receipt) => {
+                self.settle_buffered_seal()?;
                 let budget = self.state.local_view_budget()?;
                 self.state
                     .install_local_publication(receipt.selection, &budget, &receipt.pins)?;
