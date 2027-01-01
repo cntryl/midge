@@ -16,7 +16,7 @@ use cntryl_midge_core::telemetry::{CommitLinks, CounterSink};
 use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Weak,
+    Arc, OnceLock, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -124,7 +124,11 @@ impl CloudReadLease {
     /// Refuses a stopped owner and an expired or fenced cache grant.
     pub fn check(&self) -> MidgeResult<()> {
         let owner = self.0.upgrade().ok_or_else(stopped)?;
-        owner.authority.upgrade().ok_or_else(stopped)?.check()
+        owner
+            .authority
+            .upgrade()
+            .ok_or_else(|| owner.stopped())?
+            .check()
     }
 }
 
@@ -135,6 +139,8 @@ struct Mailbox {
     namespace: Identity,
     database: Identity,
     requests: Sender<Command>,
+    /// Why the control worker ended, once it lost its authority.
+    lost: Arc<OnceLock<String>>,
 }
 
 impl Drop for CacheOwner {
@@ -320,10 +326,16 @@ fn stopped() -> MidgeError {
 }
 
 impl Mailbox {
+    fn stopped(&self) -> MidgeError {
+        match self.lost.get() {
+            Some(reason) => MidgeError::Fenced(format!("cloud control worker stopped: {reason}")),
+            None => stopped(),
+        }
+    }
+
     fn check(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<()> {
-        let cache = self
-            .authority
-            .upgrade()
+        let cache = self.authority.upgrade().ok_or_else(|| self.stopped())?;
+        let cache = Some(cache)
             .filter(|cache| epoch == self.epoch && Arc::ptr_eq(&cache.fs, fs))
             .ok_or_else(|| MidgeError::Fenced("foreign private cache".into()))?;
         cache.check()?;
@@ -343,7 +355,7 @@ impl Mailbox {
             .try_send(command(response))
             .map_err(|error| match error {
                 TrySendError::Full(_) => MidgeError::Busy("cloud control queue full".into()),
-                TrySendError::Disconnected(_) => stopped(),
+                TrySendError::Disconnected(_) => self.stopped(),
             })?;
         Ok(receipt)
     }
@@ -425,11 +437,12 @@ impl Writer {
     /// # Errors
     /// Refuses a missing worker, an expired claim or failure to start the owner.
     pub fn into_cache_owner(
-        self,
+        mut self,
         memory: ResourceBudget,
         timeout: Duration,
     ) -> MidgeResult<CacheOwner> {
         self.cache_worker(&OperationDeadline::from_budget(timeout))?;
+        self.reads_edits = true;
         let epoch = self.current.epoch;
         let authority = Arc::downgrade(
             self.cache
@@ -437,6 +450,7 @@ impl Writer {
                 .ok_or_else(|| MidgeError::Fenced("no private WAL cache".into()))?,
         );
         let (requests, receiver) = bounded(1);
+        let lost = Arc::new(OnceLock::new());
         let mailbox = Arc::new(Mailbox {
             authority,
             epoch,
@@ -444,6 +458,7 @@ impl Writer {
             namespace: self.current.namespace,
             database: self.selected.database,
             requests,
+            lost: lost.clone(),
         });
         let (uploads, work) = bounded::<Body>(1);
         let gate = cntryl_midge_core::failpoints::worker_gate();
@@ -469,6 +484,7 @@ impl Writer {
                         uploads,
                         timeout,
                         retrying: status,
+                        lost,
                     }
                     .run(&receiver);
                 });
@@ -558,18 +574,20 @@ struct Coordinator {
     uploads: Sender<Body>,
     timeout: Duration,
     retrying: Arc<AtomicBool>,
+    lost: Arc<OnceLock<String>>,
 }
 
 impl Coordinator {
     fn run(mut self, requests: &Receiver<Command>) {
         let mut pending: Option<PendingCut> = None;
-        loop {
+        let ended = loop {
             let due = pending
                 .as_ref()
                 .map(|cut| cut.due)
                 .or_else(|| self.writer.retirement.wake());
-            let Ok(request) = self.writer.receive_until(requests, self.timeout, due) else {
-                break;
+            let request = match self.writer.receive_until(requests, self.timeout, due) {
+                Ok(request) => request,
+                Err(error) => break error,
             };
             let deadline = OperationDeadline::from_budget(self.timeout);
             let Some(request) = request else {
@@ -651,11 +669,14 @@ impl Coordinator {
                     return;
                 }
             }
-        }
+        };
         // A deliberate release or handoff returned above. A disconnected
         // owner with a healthy lease needs no notification. Fence all cache
         // users before invoking the single notification for a lost grant.
         if self.writer.check().is_err() {
+            let reason = self.writer.loss.take().unwrap_or_else(|| ended.to_string());
+            ::tracing::error!(%reason, "the cloud writer lost its authority");
+            let _ = self.lost.set(reason);
             if let Some(cache) = &self.writer.cache {
                 cache.fence();
             }

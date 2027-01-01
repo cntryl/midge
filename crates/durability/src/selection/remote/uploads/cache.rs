@@ -153,6 +153,7 @@ impl Writer {
         let cut = worker.seal(deadline).inspect_err(|error| {
             if matches!(error, MidgeError::OutcomeUnknown(_)) {
                 self.fenced = true;
+                self.loss = Some(format!("private WAL seal failed: {error}"));
                 cache.fence();
             }
         })?;

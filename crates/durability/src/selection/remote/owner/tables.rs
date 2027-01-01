@@ -108,7 +108,7 @@ impl TableHandle {
             let mailbox = self.mailbox.upgrade().ok_or_else(stopped)?;
             match mailbox.requests.try_send(command) {
                 Ok(()) => break,
-                Err(TrySendError::Disconnected(_)) => return Err(stopped()),
+                Err(TrySendError::Disconnected(_)) => return Err(mailbox.stopped()),
                 // The output is already uploaded. Another command holds the
                 // only slot, so wait for it instead of discarding the work.
                 Err(TrySendError::Full(refused)) => command = refused,
@@ -199,7 +199,7 @@ impl Writer {
         publication: Identity,
         verify: impl FnOnce(&CloudSelection) -> MidgeResult<()>,
     ) -> MidgeResult<Arc<CloudSelection>> {
-        self.read_selection()
+        self.read_edit()
             .and_then(|selected| {
                 let root = selected.root();
                 if root.publication != publication
@@ -217,6 +217,7 @@ impl Writer {
 
     pub(super) fn unresolved_table_edit(&mut self, error: &MidgeError) -> MidgeError {
         self.fenced = true;
+        self.loss = Some(format!("unresolved cloud table publication: {error}"));
         if let Some(cache) = &self.cache {
             cache.fence();
         }

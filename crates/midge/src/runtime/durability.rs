@@ -177,11 +177,9 @@ impl DurabilityCoordinator {
         }
     }
 
-    /// Seal before a segment can outgrow the memory of its upload. Half of
-    /// what is left above the threshold takes the group that crosses it.
-    pub(crate) fn limit_segment_bytes(&mut self, uploadable: usize) {
-        let seal = &mut self.cloud_runtime_policy.wal_seal;
-        seal.min_segment_bytes = seal.min_segment_bytes.min((uploadable / 3 * 2).max(1));
+    /// Whether the open segment stays below its seal size with `bytes`.
+    pub(crate) fn segment_has_room(&self, bytes: usize) -> bool {
+        !self.is_cloud_async || bytes < self.cloud_runtime_policy.wal_seal.min_segment_bytes
     }
 
     /// Whether the open segment should be sealed although an earlier one is

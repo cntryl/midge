@@ -69,7 +69,7 @@ impl Writer {
                 error
             }
         })?;
-        self.read_selection().map_err(|error| {
+        self.read_edit().map_err(|error| {
             MidgeError::OutcomeUnknown(format!(
                 "cloud family edit committed but its read selection is unavailable: {error}"
             ))

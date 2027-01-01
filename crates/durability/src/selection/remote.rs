@@ -279,6 +279,11 @@ pub struct Writer {
     read_cache: Option<Arc<cntryl_midge_storage::remote_block_cache::RemoteBlockCache>>,
     read_observer: Option<Arc<dyn cntryl_midge_core::io::traits::ReadObserver>>,
     loss_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether the caller of a catalog edit also reads its selection.
+    reads_edits: bool,
+    edit_receipt: Option<reads::EditReceipt>,
+    // What fenced this writer, for the errors that follow.
+    loss: Option<String>,
     cache_generation: u64,
     // Shared with live inspections, which need the private ROOT to stay put.
     inspections: Arc<()>,
@@ -862,6 +867,9 @@ impl ControlStore {
             read_cache: None,
             read_observer: None,
             loss_hook: None,
+            reads_edits: false,
+            edit_receipt: None,
+            loss: None,
             cache_generation: 0,
             inspections: Arc::new(()),
             sequence_floor: if takeover {
@@ -962,6 +970,11 @@ impl Writer {
             }
         };
         history::check_extent(&io.wal, &candidate)?;
+        // The last point where a shortage of memory changes nothing.
+        let receipt = self
+            .reads_edits
+            .then(|| self.reserve_receipt(&candidate, &catalog))
+            .transpose()?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::cloud::after_metadata_chain_upload_before_pointer_cas"
         );
@@ -971,6 +984,7 @@ impl Writer {
             self.selected.intents.clone(),
         ];
         self.publish_verified(candidate, deadline)?;
+        self.edit_receipt = receipt;
         self.defer_owned_catalog(previous_generation, previous, versions);
         if let Some(wal) = retired {
             self.retirement.defer_wal(previous_generation, wal);
@@ -1091,7 +1105,8 @@ impl Writer {
                 &deadline,
                 |failures| pause(&deadline, failures),
             )
-            .inspect_err(|_| {
+            .inspect_err(|error| {
+                self.loss = Some(format!("control replacement failed: {error}"));
                 if let Some(cache) = &self.cache {
                     cache.fence();
                 }

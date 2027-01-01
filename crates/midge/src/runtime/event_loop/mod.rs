@@ -371,12 +371,7 @@ impl EventLoop {
             config.flush_concurrency,
         )?;
         let wal_actor = Self::open_and_configure_wal_actor(state, config, read_diagnostics)?;
-        let durability = Self::create_durability_coordinator(
-            &wal_actor,
-            &state.wal,
-            config,
-            state.memory.as_ref(),
-        );
+        let durability = Self::create_durability_coordinator(&wal_actor, &state.wal, config);
         let compaction_actor = Self::create_compaction_actor(
             config,
             state.diagnostics.grandparent_overlap_roll_counter(),
@@ -492,7 +487,6 @@ impl EventLoop {
         wal_actor: &WalActor,
         wal: &crate::runtime::state::WalState,
         config: &super::RuntimeConfig,
-        memory: Option<&crate::runtime::memory::EngineMemory>,
     ) -> DurabilityCoordinator {
         let is_cloud_async = wal_actor.is_cloud_async();
         let initial_durability_key = if is_cloud_async {
@@ -502,16 +496,12 @@ impl EventLoop {
             // coordinator at one so waiters, tickets and receipts agree.
             u64::from(wal.selected.is_some())
         };
-        let mut durability = DurabilityCoordinator::new_with_retry_policy(
+        DurabilityCoordinator::new_with_retry_policy(
             initial_durability_key,
             is_cloud_async,
             config.cloud_runtime_policy.clone(),
             config.retry_policy,
-        );
-        if let Some(memory) = memory {
-            durability.limit_segment_bytes(memory.wal_segment_limit);
-        }
-        durability
+        )
     }
 
     fn create_compaction_actor(
