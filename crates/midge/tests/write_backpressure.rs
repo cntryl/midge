@@ -528,28 +528,28 @@ fn should_keep_every_family_writable_when_an_idle_reader_outlives_a_flush() {
     const LIMIT: usize = 4 << 20;
     const ROWS: u32 = 6_000;
     let dir = tempfile::tempdir().expect("temporary directory");
-    let options = cntryl_midge::OpenOptions::local(dir.path())
+    let options = OpenOptions::local(dir.path())
         .with_memtable_size_limit(LIMIT)
         .with_memtable_flush_threshold(LIMIT)
         .build()
         .expect("valid options");
-    let engine = cntryl_midge::Engine::open(options).expect("open engine");
+    let engine = Engine::open(options).expect("open engine");
     let read = engine.create_column_family("read").expect("create family");
     let other = engine.create_column_family("other").expect("create family");
     let put = |family: u32, key: &str, value: Vec<u8>| {
         // A short stall is ordinary backpressure. Only a lasting one fails.
         loop {
             let mut tx = engine
-                .begin_tx(family, cntryl_midge::TransactionMode::ReadWrite)
+                .begin_tx(family, TransactionMode::ReadWrite)
                 .expect("begin write");
             tx.put(key.as_bytes().to_vec(), value.clone(), None)
                 .expect("stage row");
-            match tx.commit(cntryl_midge::WriteOptions::buffered()) {
+            match tx.commit(WriteOptions::buffered()) {
                 Ok(()) => return,
                 Err(error) => assert!(
-                    matches!(error, cntryl_midge::MidgeError::WriteStall(_))
+                    matches!(error, MidgeError::WriteStall(_))
                         && engine
-                            .wait_for_write_stall_clear(family, std::time::Duration::from_secs(10))
+                            .wait_for_write_stall_clear(family, Duration::from_secs(10))
                             .expect("wait for room"),
                     "family {family} stopped at {key}: {error}"
                 ),
@@ -558,7 +558,7 @@ fn should_keep_every_family_writable_when_an_idle_reader_outlives_a_flush() {
     };
     put(read.id(), "first", b"before".to_vec());
     let reader = engine
-        .begin_tx(read.id(), cntryl_midge::TransactionMode::ReadOnly)
+        .begin_tx(read.id(), TransactionMode::ReadOnly)
         .expect("begin reader");
 
     // Act: write several times the shared memtable limit.
@@ -574,4 +574,81 @@ fn should_keep_every_family_writable_when_an_idle_reader_outlives_a_flush() {
         Some(b"before".as_slice())
     );
     assert_eq!(reader.get(b"row000000").expect("read snapshot"), None);
+}
+
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Commit ten rows, then replace, delete and range-delete them around a flush
+/// and a compaction. `observe` runs on a reader opened before those changes.
+fn rows_across_a_flush(
+    observe: impl FnOnce(&cntryl_midge::Transaction, &dyn Fn()) -> Vec<Row>,
+) -> (Vec<Row>, Vec<Row>) {
+    let directory = tempfile::tempdir().unwrap();
+    let engine = Engine::open(OpenOptions::local(directory.path()).build().unwrap()).unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    let begin = |mode| engine.begin_tx(family.id(), mode).unwrap();
+    let expected: Vec<Row> = (0..10_u8)
+        .map(|row| (vec![b'k', row], vec![row; 64]))
+        .collect();
+    let mut tx = begin(TransactionMode::ReadWrite);
+    for (key, value) in &expected {
+        tx.put(key.clone(), value.clone(), None).unwrap();
+    }
+    tx.commit(WriteOptions::buffered()).unwrap();
+    let reader = begin(TransactionMode::ReadOnly);
+    let change = || {
+        let mut tx = begin(TransactionMode::ReadWrite);
+        tx.put(vec![b'k', 1], b"replaced".to_vec(), None).unwrap();
+        tx.delete(vec![b'k', 2]).unwrap();
+        tx.put(vec![b'k', 200], b"new".to_vec(), None).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
+        let mut tx = begin(TransactionMode::ReadWrite);
+        tx.delete_range(vec![b'k', 5], vec![b'k', 9]).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
+        engine.flush_cf(&family).unwrap();
+        engine.compact_all().unwrap();
+    };
+    (observe(&reader, &change), expected)
+}
+
+fn owned(row: MidgeResult<(bytes::Bytes, bytes::Bytes)>) -> Row {
+    let (key, value) = row.unwrap();
+    (key.to_vec(), value.to_vec())
+}
+
+#[test]
+fn should_keep_a_reader_on_its_snapshot_when_its_memtable_is_flushed() {
+    // Arrange
+    let query = cntryl_midge::Query::new();
+
+    // Act
+    let (seen, expected) = rows_across_a_flush(|reader, change| {
+        change();
+        for row in 0..10_u8 {
+            let value = reader.get(&[b'k', row]).unwrap();
+            assert_eq!(value.as_deref(), Some([row; 64].as_slice()), "row {row}");
+        }
+        reader.scan(&query).unwrap().map(owned).collect()
+    });
+
+    // Assert
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn should_finish_an_open_iterator_on_its_snapshot_when_its_memtable_is_flushed() {
+    // Arrange
+    let query = cntryl_midge::Query::new();
+
+    // Act: the flush lands after the iterator has returned three rows.
+    let (seen, expected) = rows_across_a_flush(|reader, change| {
+        let mut rows = reader.scan(&query).unwrap();
+        let mut seen: Vec<Row> = rows.by_ref().take(3).map(owned).collect();
+        change();
+        seen.extend(rows.map(owned));
+        seen
+    });
+
+    // Assert
+    assert_eq!(seen, expected);
 }
