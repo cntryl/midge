@@ -767,7 +767,8 @@ fn should_reject_transaction_id_exhaustion_without_reusing_identity() {
     let result = state.next_txn_id();
 
     // Assert
-    assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
+    assert!(matches!(&result, Err(MidgeError::ResourceLimit(limit))
+        if limit.reason() == cntryl_midge_core::common::ResourceLimitReason::Exhausted));
     assert_eq!(state.transaction_id_cursor_for_test(), u64::MAX);
 }
 

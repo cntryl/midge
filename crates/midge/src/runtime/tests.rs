@@ -984,8 +984,13 @@ fn should_count_preflight_queue_pressure_when_ingest_cannot_submit_its_check() {
     let rejected = handle.check_ingest_write_stall(0);
     let operator = handle.check_write_stall(0);
     // Assert
-    assert!(matches!(rejected, Err(MidgeError::WriteStall(_))));
-    assert!(matches!(operator, Err(MidgeError::WriteStall(_))));
+    for refused in [rejected, operator.map(drop)] {
+        assert!(
+            matches!(&refused, Err(MidgeError::WriteStall(stall))
+                if stall.reason() == cntryl_midge_core::common::WriteStallReason::QueueFull),
+            "{refused:?}"
+        );
+    }
     let counts = handle.diagnostics.write_admission_snapshot();
     assert_eq!(counts.queue_total, 1);
     assert_eq!(counts.ingest_hint_total, 0);
