@@ -149,6 +149,52 @@ fn should_remove_inherited_metadata_when_a_reopened_writer_publishes() {
 }
 
 #[test]
+fn should_remove_metadata_replaced_at_startup_when_a_prepared_flush_is_settled() {
+    // Arrange: the earlier writer stopped between preparing and committing.
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    drop(pending(&device));
+    let prepared = local::read(&device.fs(), DATABASE).unwrap();
+    let old = [&prepared.manifest, &prepared.intents]
+        .map(|reference| local::metadata_path(reference).unwrap().0);
+    let before = metadata(&device);
+
+    // Act
+    let (writer, _handle, _) = reopen(&device, [21; 16], &memory);
+    drop(writer);
+
+    // Assert
+    assert!(old.iter().all(|name| before.contains(name)));
+    let after = metadata(&device);
+    assert!(!old.iter().any(|name| after.contains(name)), "{after:?}");
+    device.power_loss_with(|_| 0);
+    let (catalog, _) = recovered(&device);
+    assert!(!catalog.pending([10; 16]));
+    assert_eq!(catalog.tables().next().unwrap().1.id(), FIRST_TABLE);
+}
+
+#[test]
+fn should_remove_every_replaced_metadata_file_when_startup_leaves_a_long_backlog() {
+    // Arrange
+    let device = CrashDevice::new();
+    let memory = ResourceBudget::new(2 * 1024 * 1024);
+    let mut log = journal(&device);
+    for id in 0..20_u8 {
+        log.create_family(&format!("family-{id}"), [30 + id; 16])
+            .unwrap();
+    }
+    let before = metadata(&device).len();
+
+    // Act
+    drop(log.into_writer_with_catalog(memory).unwrap());
+
+    // Assert
+    assert!(before >= 40, "{before}");
+    assert_eq!(metadata(&device).len(), 2);
+    assert_eq!(recovered(&device).0.tables().count(), 0);
+}
+
+#[test]
 fn should_delete_a_replaced_sst_on_the_next_open_when_the_writer_stopped_before_removal() {
     // Arrange: a reader still holds the input when its writer closes.
     let memory = ResourceBudget::new(2 * 1024 * 1024);

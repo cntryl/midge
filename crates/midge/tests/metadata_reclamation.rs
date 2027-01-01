@@ -109,7 +109,11 @@ fn should_bound_local_files_when_a_database_restarts_between_compactions() -> Mi
     let live: usize = layout.levels.iter().map(|level| level.file_count).sum();
     let settled = settles(|| {
         let names = files();
-        names.iter().filter(|name| name.ends_with(".sst")).count() == live
+        names
+            .iter()
+            .filter(|name| name.rsplit('.').next() == Some("sst"))
+            .count()
+            == live
             && ["WAL-", "MANIFEST-", "INTENTS-", "HISTORY-"]
                 .iter()
                 .all(|kind| starting_with(&names, kind) <= 2)

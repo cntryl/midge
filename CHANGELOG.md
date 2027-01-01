@@ -25,9 +25,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 ### Fixed
 
 - Local databases delete the SSTs, WAL and metadata of earlier writers once
-  they are replaced. Before, every restart left files behind for good. SSTs that
-  earlier versions left are deleted on the next open. Leftover WAL segments and
-  metadata files from those versions stay on disk (#1564).
+  they are replaced. Before, every restart left files behind for good. On the
+  next open they also delete SSTs that earlier versions left, if the catalog
+  still lists them (at most 1,024). Leftover WAL segments and metadata files
+  from those versions stay on disk (#1564).
 - Replaced local SSTs are hashed on a worker thread before deletion, so commits
   do not wait for it (#1564).
 - Cloud writers delete replaced roots and WAL history without waiting for a

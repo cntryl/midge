@@ -12,6 +12,10 @@ struct Candidate {
     _charge: ResourceReservation,
 }
 
+/// How many files one pass may check and remove on the journal thread. Startup
+/// and recovery checkpoints can replace many at once.
+const BATCH: usize = 8;
+
 #[derive(Default)]
 pub(super) struct Metadata {
     waiting: Vec<Candidate>,
@@ -60,6 +64,10 @@ impl Metadata {
         self.waiting.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
     pub(super) fn ready(&self, oldest: u64) -> bool {
         self.waiting.iter().any(|entry| entry.previous < oldest)
     }
@@ -67,10 +75,12 @@ impl Metadata {
     /// Called under the epoch lock after checking the exact current ROOT.
     pub(super) fn reclaim(&mut self, selector: &Selector, oldest: u64) {
         let fs = selector.fs.as_ref();
+        let mut left = BATCH;
         self.waiting.retain(|entry| {
-            if entry.previous >= oldest {
+            if left == 0 || entry.previous >= oldest {
                 return true;
             }
+            left -= 1;
             if let Ok(path) = path(&entry.reference) {
                 if matches(fs, &path, &entry.reference) {
                     let _ = fs.remove_file(&path);

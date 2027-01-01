@@ -251,8 +251,9 @@ impl Retirement {
         self.pending.shrink_to_fit();
     }
 
-    /// A closing writer waits for its own removals. No successor knows of its
-    /// WAL segments. Tables from an earlier writer can wait for the next open.
+    /// A closing writer waits for every removal that no successor can find:
+    /// WAL segments, metadata and its own tables. The catalog still lists the
+    /// tables of earlier writers, so those can wait for the next open.
     pub(super) fn finish(&mut self, journal: &Journal) {
         if journal.selector.fenced {
             return;
@@ -265,6 +266,14 @@ impl Retirement {
         let oldest = self.oldest_reader();
         if checked.is_some() {
             self.remove_ready(journal, oldest, checked.as_ref());
+        }
+        // Nothing records replaced metadata, so remove every batch now.
+        while self.metadata.ready(oldest) {
+            let waiting = self.metadata.len();
+            self.remove_ready(journal, oldest, None);
+            if self.metadata.len() == waiting {
+                return; // Authority is gone. Keep every file.
+            }
         }
         let own: Vec<File> = self
             .ready(journal, oldest)

@@ -162,7 +162,8 @@ impl Tables {
             && !views.contains(&id.name())
     }
 
-    /// The tables that no reader of this writer can still need.
+    /// The tables that no reader of this writer can still need, newest first:
+    /// an old backlog must not hold up this writer's own tables.
     pub(super) fn ready<'a>(
         &'a self,
         catalog: &'a Catalog,
@@ -171,6 +172,7 @@ impl Tables {
     ) -> impl Iterator<Item = &'a VerifiedTable> {
         self.waiting
             .iter()
+            .rev()
             .filter(move |entry| entry.previous < oldest)
             .filter_map(|entry| catalog.retired_table(entry.id))
             .filter(|table| !views.contains(&table.id().name()))
