@@ -389,7 +389,20 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
 
     held.release.send(()).unwrap();
     fixture.drain();
-    let result = response.recv_timeout(HANG_LIMIT).unwrap();
+    // Everything is settled, so the answer is already there. If it is not, say what
+    // still holds the caller instead of waiting for an answer that cannot come.
+    let result = response.try_recv().unwrap_or_else(|_| {
+        let event_loop = &fixture.event_loop;
+        panic!(
+            "compact_all got no answer: waiting={} active={} compacting={:?} deferred={} late_result={} ready_to_resume={}",
+            event_loop.state.pending_compaction_waits.len(),
+            event_loop.state.active_compactions.load(Ordering::Acquire),
+            event_loop.state.compaction.compacting_ssts,
+            event_loop.publication.publication_gate.deferred_messages_len(),
+            event_loop.publication.deferred_compaction_result.is_some(),
+            CompactionCoordinator::manual_compaction_ready_to_resume(event_loop),
+        )
+    });
     assert!(matches!(result, RuntimeResponse::Ok { request_id: id } if id == request_id));
     assert!(fixture.event_loop.state.pending_compaction_waits.is_empty());
 

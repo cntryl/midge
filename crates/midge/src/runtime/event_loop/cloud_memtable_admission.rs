@@ -129,7 +129,7 @@ impl EventLoop {
             .wal_actor
             .storage_budget()
             .expect("cloud staging storage")
-            .admit_write_flush_headroom(required, || {
+            .admit_write_flush_headroom(required, wal_bytes_bound(growth), || {
                 self.actors
                     .wal_actor
                     .reclaimable_cloud_wal_bytes(&self.state)
@@ -226,6 +226,16 @@ impl EventLoop {
         }
         failure.map_or(Ok(count), Err)
     }
+}
+
+/// Bytes the WAL record of these writes can take. The staging growth counts
+/// each value twice and each key several times, so half of it covers them and
+/// their framing.
+fn wal_bytes_bound(growth: &HashMap<u32, usize>) -> u64 {
+    const RECORD_BYTES: u64 = 512;
+    growth.values().fold(RECORD_BYTES, |total, &bytes| {
+        total.saturating_add(u64::try_from(bytes / 2).unwrap_or(u64::MAX))
+    })
 }
 
 fn add_operation_growth(growth: &mut HashMap<u32, usize>, op: &TransactionOp) {

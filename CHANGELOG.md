@@ -43,6 +43,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - In-memory databases free the memory of deleted, range-deleted and expired
   keys. Under memtable pressure they copy the live rows into a new memtable, so
   writes no longer stall for good with almost nothing live (#1588).
+- A cloud write stall for local disk space is reported clear only when the
+  refused commit fits in full, its WAL record included. Before, a retry could be
+  refused again (#1596).
 - A cloud read no longer downloads a range again when the local disk cache
   already holds it in several neighbouring pieces, such as a batch over pages
   that were read one at a time (#1589).

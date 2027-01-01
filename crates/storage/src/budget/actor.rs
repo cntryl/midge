@@ -213,13 +213,14 @@ impl StorageBudgetActor {
     pub(crate) fn admit_write_flush_headroom(
         &mut self,
         bytes: u64,
+        wal_bytes: u64,
         reclaimable_wal: impl FnOnce() -> u64,
     ) -> Result<(), ReservationResult> {
         self.set_flush_headroom(bytes).map_err(|error| {
             self.classify_write_capacity(
                 WriteCapacity {
                     flush_headroom: bytes,
-                    wal_bytes: 0,
+                    wal_bytes,
                 },
                 error,
                 reclaimable_wal,
@@ -750,7 +751,7 @@ mod tests {
         let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
         actor.enable_ephemeral_sst_cache(1_000);
         let compaction = actor.reserve_compaction_staging_with_token(900).unwrap();
-        let waiting = actor.admit_write_flush_headroom(300, || 0);
+        let waiting = actor.admit_write_flush_headroom(300, 0, || 0);
 
         // Act
         let stalled = actor.write_capacity_stalled(|| Some(0));
@@ -761,7 +762,29 @@ mod tests {
         assert_eq!(waiting, Err(ReservationResult::WaitForCloudUpload));
         assert!(stalled);
         assert!(!stalled_after_compaction);
-        assert_eq!(actor.admit_write_flush_headroom(300, || 0), Ok(()));
+        assert_eq!(actor.admit_write_flush_headroom(300, 0, || 0), Ok(()));
+    }
+
+    #[test]
+    fn should_keep_waiting_when_staging_fits_but_the_same_writes_wal_does_not() {
+        // Arrange: retired WAL files hold nearly all of the disk budget.
+        let mut actor = StorageBudgetActor::new(StorageBudgetPolicy::new(1_000));
+        actor.enable_ephemeral_sst_cache(1_000);
+        actor.admit_local_wal_bytes(950).unwrap();
+        let waiting = actor.admit_write_flush_headroom(300, 200, || 950);
+
+        // Act: the files go one by one.
+        actor.release_local_wal_bytes(300);
+        let stalled_with_room_for_staging = actor.write_capacity_stalled(|| Some(650));
+        actor.release_local_wal_bytes(200);
+        let stalled_with_room_for_both = actor.write_capacity_stalled(|| Some(450));
+
+        // Assert: the retry after the wait is admitted in full.
+        assert_eq!(waiting, Err(ReservationResult::WaitForCloudUpload));
+        assert!(stalled_with_room_for_staging);
+        assert!(!stalled_with_room_for_both);
+        assert_eq!(actor.admit_write_flush_headroom(300, 200, || 450), Ok(()));
+        assert_eq!(actor.admit_write_wal(200, || 450), Ok(()));
     }
 
     #[test]
