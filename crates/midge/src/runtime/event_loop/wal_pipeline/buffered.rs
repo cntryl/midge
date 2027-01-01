@@ -208,7 +208,9 @@ impl EventLoop {
         }
     }
 
-    /// Commit the sync in flight if it has finished, or fence when it is late.
+    /// Commit the work in flight if it has finished, or fence when it is late.
+    /// A built flush waits for a moment without any, so it goes next. Under
+    /// steady writes the following sync would otherwise always start first.
     pub(in crate::runtime::event_loop) fn progress_buffered_sync(&mut self) {
         let Some(sync) = &self.pipeline.wal_commits.buffered_sync else {
             return;
@@ -223,6 +225,7 @@ impl EventLoop {
         if let Err(error) = self.finish_buffered_sync(completion) {
             tracing::warn!(%error, "failed to sync batched WAL");
         }
+        self.schedule_next_flush_worker();
     }
 
     /// Wait for the sync in flight and commit it.
