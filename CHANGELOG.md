@@ -9,6 +9,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+## [0.13.0]
+
 ### Added
 
 - `Transaction::submit` hands a commit to the engine and returns a
@@ -142,15 +144,30 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Cloud flush publication has its own storage budget, and an SST above the
   upload limit is no longer built in full first (#1561).
 - A strict cloud commit no longer downloads the segment that it uploaded.
+- An empty `strict()` commit on cloud storage waits until every earlier logged
+  commit is uploaded. Before, it returned at once (#1591).
 - Finished SSTs and retired WAL segments are hashed on worker threads (#1551).
 - A commit is not refused for memory that only its own snapshot holds (#1536).
 - Point reads, commits and SST writes make fewer allocations (#1489).
 - A commit with conflict checks, assertions or inserts no longer waits for the
   publication turn of a running flush or compaction (#1587). Like any commit, it
   can still wait while a cloud catalog write is slow.
-- Cloud WAL seals can complete while a flush verifies its frozen rows (#1549).
-- Whole-object cloud uploads use bounded SST partitions so a large memtable
-  can flush within the upload budget (#1546).
+
+### Known risks
+
+- On local storage, WAL appends are about ten times slower while a sync runs.
+- Opening a local database reads every SST in full, so a large one opens slowly.
+- A cloud writer that crashes between an upload and its publication can leave an
+  unused object in the bucket. Midge keeps what it cannot prove unused.
+
+### Rollback
+
+- The database and SST formats are unchanged. After a clean shutdown, 0.12.1
+  opens the same storage, and 0.13.0 opens it again. The application must go back
+  to the 0.12.1 API.
+- Rolling back restores exposure to the bugs fixed here, above all cloud writes
+  that stop after a slow upload (#1601) and in-memory databases that stop
+  accepting writes (#1588). Keep a verified backup.
 
 ## [0.12.1]
 
@@ -167,6 +184,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Local flushes verify the selected WAL outside the journal queue, index
   frozen versions to avoid repeatedly walking a hot key's history, and reuse
   verified sealed WAL coverage at publication (#1545).
+- Cloud WAL seals can complete while a flush verifies its frozen rows (#1549).
+- Whole-object cloud uploads use bounded SST partitions so a large memtable
+  can flush within the upload budget (#1546).
 
 ### Rollback
 
@@ -1650,6 +1670,7 @@ points under "Changed" before you upgrade.
   to the capabilities and qualification conditions in the support matrix; API,
   operational, and on-disk compatibility may change in a future 0.x minor release.
 
+[0.13.0]: https://github.com/cntryl/midge/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/cntryl/midge/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/cntryl/midge/compare/v0.11.10...v0.12.0
 [0.11.10]: https://github.com/cntryl/midge/compare/v0.11.9...v0.11.10
