@@ -39,6 +39,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Buffered local commits continue while a flush syncs and seals its WAL. They go
   to the next WAL segment, under the same 4 MiB limit as during a batched sync
   (#1566).
+- A small local flush no longer gets much slower as the database grows. Flushes
+  read retained WAL segments again once more than about 350 had built up, and
+  every catalog edit encoded each table entry several times (#1576).
 - `batch_get_bounded` combines storage reads of neighbouring keys as `batch_get`
   does, instead of reading one key at a time (#1567).
 - Cloud writers delete replaced roots and WAL history without waiting for a
