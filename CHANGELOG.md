@@ -21,6 +21,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   restored from the failed copy (#1564).
 - Shutdown can wait for a running cloud flush for about twice
   `storage_io_timeout`, within the caller's own budget (#1561).
+- Update `lz4_flex` to 1.0 and refresh the locked dependencies, including Tokio,
+  `reqwest` and `thiserror`. The on-disk format is unchanged: both `lz4_flex`
+  versions read each other's blocks.
 
 ### Fixed
 
