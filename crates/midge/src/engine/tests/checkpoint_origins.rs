@@ -152,11 +152,11 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
         verify_rows(&reopened);
         reopened.shutdown(Duration::from_secs(30)).unwrap();
 
-        // Assert: each rewrite persists a prepare and commit snapshot, with
-        // one installed checkpoint and separate credit for rewritten SSTs.
+        // Assert: each rewrite persists and installs one snapshot, with
+        // separate credit for rewritten SSTs.
         assert_eq!(
             measured.accounting_version,
-            AccountingVersion::SelectedRootV1
+            AccountingVersion::SelectedRootV2
         );
         let mut verdict = checkpoint_gate::evaluate(&measured, 2);
         assert!(verdict.valid, "{:?}", verdict.invalid_reasons);
@@ -173,7 +173,7 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
         assert!(forced.compaction_committed_sst_bytes > 0);
         assert_eq!(
             forced.snapshot_durable_count,
-            2 * forced.compaction_committed_count
+            forced.compaction_committed_count
         );
         assert!(forced.snapshot_durable_bytes > 0);
         assert!(forced.issued_bytes[2] > 0);
@@ -234,11 +234,11 @@ fn should_reject_the_accounting_window_when_a_durably_staged_flush_cannot_select
         write_rows(&engine, 0, 32);
         let handle = engine.checkpoint_metrics();
         let before = handle.snapshot();
-        // The local WAL barrier and the flush prepare precede the commit rename.
+        // The local WAL barrier precedes the only rename of the flush.
         let fault = device.inject(Fault {
             op: FaultOp::Rename,
             path: "ROOT.tmp".into(),
-            nth: 3,
+            nth: 2,
             effect: FaultEffect::Before,
             error: FaultError::Io,
         });
@@ -259,14 +259,14 @@ fn should_reject_the_accounting_window_when_a_durably_staged_flush_cannot_select
         let counters = &measured
             .bucket(Origin::OrdinaryLocalFlush, Medium::Persistent)
             .counters;
-        assert_eq!(counters.snapshot_durable_count, 2);
+        assert_eq!(counters.snapshot_durable_count, 1);
         assert_eq!(counters.operation_failures, 1);
         assert_eq!(counters.checkpoint_complete_count, 0);
         assert_eq!(counters.flush_committed_count, 0);
         assert!(verdict
             .invalid_reasons
             .iter()
-            .any(|reason| reason.contains("requires two durable stages")));
+            .any(|reason| reason.contains("requires one durable stage")));
         assert!(verdict
             .invalid_reasons
             .iter()

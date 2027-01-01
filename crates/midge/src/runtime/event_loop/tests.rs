@@ -1886,10 +1886,8 @@ pub(super) fn publish_test_table(
             .publish(current.root(), id, edit, timeout)
             .expect("publish table");
         assert_eq!(outcome, CatalogOutcome::Published);
-        id
     };
-    let intent = publish(CatalogEdit::PrepareFlush { built, through });
-    publish(CatalogEdit::CommitIntent(intent));
+    publish(CatalogEdit::Flush { built, through });
     for target in 1..=level {
         publish(CatalogEdit::Promote {
             inputs: vec![table.table],

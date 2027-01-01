@@ -153,6 +153,38 @@ fn should_preserve_the_pending_flush_when_selection_fails_after_metadata_sync() 
 }
 
 #[test]
+fn should_sync_an_unproven_output_when_one_edit_stages_and_selects_it() {
+    // Arrange
+    let device = CrashDevice::new();
+    let mut log = journal(&device);
+    log.append(batch(1, 1), [Ok([row(2)])]).unwrap();
+    log.sync_group([9; 16]).unwrap();
+    let before = local::read(&device.fs(), DATABASE).unwrap();
+    let table = write_candidate(&device, [11; 16])
+        .verify_flush(&device.fs(), &frozen(), 3, &ResourceBudget::new(512 * 1024))
+        .and_then(crate::selection::table::FrozenFlush::into_verified)
+        .unwrap();
+    let fault = device.inject(Fault {
+        op: FaultOp::Sync,
+        path: table.id().name(),
+        nth: 1,
+        effect: FaultEffect::Before,
+        error: FaultError::Io,
+    });
+
+    // Act
+    let result = log.edit_catalog([10; 16], |catalog| {
+        catalog.stage([10; 16], vec![], 0, Some(3), vec![table])?;
+        catalog.settle_staged([10; 16], &before)
+    });
+
+    // Assert: ROOT never names a table whose bytes may not be on disk.
+    assert!(device.fired(fault));
+    assert!(result.is_err());
+    assert_eq!(local::read(&device.fs(), DATABASE).unwrap(), before);
+}
+
+#[test]
 fn should_keep_compaction_inputs_live_until_the_replacement_is_durable() {
     // Arrange
     let device = CrashDevice::new();

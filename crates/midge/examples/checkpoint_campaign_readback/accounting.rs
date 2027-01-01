@@ -37,11 +37,14 @@ const COUNTERS: [&str; 19] = [
     "compaction_committed_sst_bytes",
 ];
 
-fn uses_selected_root(snapshot: &Value) -> Result<bool> {
+/// Durable catalog stages that each ordinary flush records, or `None` for
+/// receipts from before selected roots.
+fn selected_root_stages(snapshot: &Value) -> Result<Option<u128>> {
     match snapshot.get("accounting_version") {
-        None => Ok(false), // Historical journal-truncation receipts did not carry a version.
-        Some(version) if version == "journal_truncation_v1" => Ok(false),
-        Some(version) if version == "selected_root_v1" => Ok(true),
+        None => Ok(None), // Historical journal-truncation receipts did not carry a version.
+        Some(version) if version == "journal_truncation_v1" => Ok(None),
+        Some(version) if version == "selected_root_v1" => Ok(Some(2)),
+        Some(version) if version == "selected_root_v2" => Ok(Some(1)),
         Some(_) => Err("unknown accounting version".into()),
     }
 }
@@ -63,7 +66,7 @@ fn u64_array(value: &Value, expected: usize) -> Result<Vec<u64>> {
 }
 
 fn shape(snapshot: &Value) -> Result<()> {
-    uses_selected_root(snapshot)?;
+    selected_root_stages(snapshot)?;
     require(
         number(snapshot, "owner_id")? > 0,
         "missing accounting owner",
@@ -194,7 +197,7 @@ pub fn p95(counts: &Value) -> Result<Option<(u64, u64)>> {
 /// This inspects later forced costs without adding them to measured ratios.
 pub fn persistent_integrity(snapshot: &Value) -> Result<()> {
     shape(snapshot)?;
-    let selected_root = uses_selected_root(snapshot)?;
+    let stages = selected_root_stages(snapshot)?;
     for bucket in array(snapshot, "buckets")? {
         if bucket["medium"] != "persistent" {
             continue;
@@ -217,11 +220,11 @@ pub fn persistent_integrity(snapshot: &Value) -> Result<()> {
         )?;
         let installed = number(values, "checkpoint_complete_count")?;
         let flushes = u128::from(number(values, "flush_committed_count")?);
-        if selected_root {
+        if let Some(stages) = stages {
             if bucket["origin"] == "ordinary_local_flush" {
                 require(
-                    u128::from(installed) == flushes && u128::from(durable) == 2 * flushes,
-                    "ordinary flush accounting requires one installed checkpoint and two durable stages",
+                    u128::from(installed) == flushes && u128::from(durable) == stages * flushes,
+                    "ordinary flush accounting requires one installed checkpoint and its durable stages",
                 )?;
             }
         } else {
@@ -332,7 +335,7 @@ pub fn qualify(directory: &Path, cell: Cell) -> Result<Value> {
             .all(|bucket| bucket["active_operations"] == 0),
         "post-shutdown metadata remains active",
     )?;
-    let completed = if uses_selected_root(&computed)? {
+    let completed = if selected_root_stages(&computed)?.is_some() {
         let compaction = &computed["buckets"][10]["counters"];
         number(compaction, "compaction_committed_count")?
     } else {

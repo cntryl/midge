@@ -1741,75 +1741,6 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_recover_best_effort_rows_when_a_prepared_flush_cannot_commit() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let directory = TempDir::new().unwrap();
-        let path = directory.path();
-        let mut engine = open_local_engine(path);
-        let cf = default_cf(&engine);
-        for index in 0..12 {
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .unwrap();
-            tx.put(
-                format!("checkpoint-{index}").into_bytes(),
-                vec![index],
-                None,
-            )
-            .unwrap();
-            tx.commit(WriteOptions::best_effort()).unwrap();
-        }
-        let scenario = fail::FailScenario::setup();
-        let hook = "midge::flush_worker::inject_no_space_on_commit";
-        fail::cfg(hook, "return").unwrap();
-
-        // Act
-        let error = engine
-            .flush_cf(&cf)
-            .expect_err("selected preparation requires reconciliation");
-        fail::remove(hook);
-        scenario.teardown();
-
-        // Assert
-        assert!(matches!(error, MidgeError::OutcomeUnknown(_)), "{error}");
-        assert_no_space_like(&error);
-        let staged = table_names_in(path);
-        assert_eq!(staged.len(), 1);
-        assert!(manifest_sst_file_names(&engine).is_empty());
-        let _ = engine.shutdown(std::time::Duration::from_secs(5));
-        drop(engine);
-        let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
-        clock.advance(std::time::Duration::from_mins(5));
-        let reopened = Engine::open(
-            OpenOptions::local(path)
-                .lease_clock_for_testing(std::sync::Arc::new(clock))
-                .background_compaction(false)
-                .build()
-                .unwrap(),
-        )
-        .unwrap();
-        let recovered = reopened.metrics().get_recovery_metrics().unwrap();
-        assert_eq!(recovered.intent_log_entries_replayed, 1);
-        assert_eq!(manifest_sst_file_names(&reopened), staged);
-        let cf = default_cf(&reopened);
-        for index in 0..12 {
-            assert_visible(
-                &reopened,
-                &cf,
-                format!("checkpoint-{index}").as_bytes(),
-                &[index],
-            );
-        }
-        assert_eq!(
-            reopened.metrics().get_runtime_metrics().unwrap().health,
-            EngineHealth::Healthy
-        );
-    }
-
-    #[test]
     fn should_preserve_compacted_input_state_when_compaction_output_hits_no_space() {
         // Arrange
         let _guard = failpoint_test_lock()
@@ -2154,9 +2085,8 @@ mod failure_injection {
         );
         let inputs = plant_foreign_tables(db_path);
         let scenario = fail::FailScenario::setup();
-        // Prepare succeeds. The next ROOT publishes the outputs, and the
-        // writer never learns that it did.
-        fail::cfg("midge::selection::after_root_replace", "1*off->return").unwrap();
+        // ROOT publishes the outputs, and the writer never learns that it did.
+        fail::cfg("midge::selection::after_root_replace", "return").unwrap();
 
         // Act
         engine
@@ -2194,84 +2124,6 @@ mod failure_injection {
             EngineHealth::Healthy
         );
         shutdown_engine(reopened);
-    }
-
-    #[test]
-    fn should_fence_followup_compaction_when_intent_clear_save_fails() {
-        // Arrange
-        let _guard = failpoint_test_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path();
-        let engine = open_local_engine_with_target(db_path, 64);
-        let cf = default_cf(&engine);
-        for batch in 0..4 {
-            let key = format!("clear-save-{batch}");
-            let mut tx = engine
-                .begin_tx(cf.id(), TransactionMode::ReadWrite)
-                .expect("begin compaction seed");
-            tx.put(key.into_bytes(), b"value".to_vec(), None)
-                .expect("put compaction seed");
-            tx.commit(WriteOptions::best_effort())
-                .expect("commit compaction seed");
-            engine.flush_cf(&cf).expect("flush compaction seed");
-        }
-        let scenario = fail::FailScenario::setup();
-        let inputs = manifest_sst_file_names(&engine);
-        // Prepare succeeds. The next ROOT would both publish the outputs
-        // and remove the intent. A failed rename must do neither.
-        fail::cfg("midge::selection::before_root_replace", "1*off->return").unwrap();
-
-        // Act
-        engine
-            .compact_all()
-            .expect_err("compact_all must report the intent-clear failure");
-        let pending = read_selected_catalog(db_path);
-        assert_eq!(pending.pending_count(), 1);
-        assert_eq!(
-            pending
-                .tables()
-                .map(|(_, table)| table.id().name())
-                .collect::<std::collections::BTreeSet<_>>(),
-            inputs
-        );
-        let staged: std::collections::BTreeSet<_> = table_names_in(db_path)
-            .difference(&inputs)
-            .cloned()
-            .collect();
-        assert!(staged.len() > 1, "intent must cover multiple outputs");
-        fail::remove("midge::selection::before_root_replace");
-        scenario.teardown();
-        let followup = engine.compact_all();
-
-        // Assert
-        assert!(matches!(followup, Err(MidgeError::Fenced(_))));
-        shutdown_fenced_compaction(engine);
-        let reopened = open_local_engine_with_target(db_path, 64);
-        let recovered = read_selected_catalog(db_path);
-        assert_eq!(recovered.pending_count(), 0);
-        assert_eq!(
-            recovered
-                .tables()
-                .filter(|(level, _)| *level == 1)
-                .map(|(_, table)| table.id().name())
-                .collect::<std::collections::BTreeSet<_>>(),
-            staged
-        );
-        let reopened_cf = default_cf(&reopened);
-        for batch in 0..4 {
-            let key = format!("clear-save-{batch}");
-            assert_visible(&reopened, &reopened_cf, key.as_bytes(), b"value");
-        }
-        assert_eq!(
-            reopened
-                .metrics()
-                .get_runtime_metrics()
-                .expect("reopened metrics")
-                .health,
-            EngineHealth::Healthy
-        );
     }
 
     #[test]
@@ -2917,8 +2769,7 @@ mod failure_injection {
     }
 
     #[test]
-    fn should_recover_compaction_from_manifest_checkpoint_save_failure_after_batch_journal_success()
-    {
+    fn should_keep_every_input_when_root_is_not_replaced_for_a_partitioned_compaction() {
         // Arrange
         let _guard = failpoint_test_lock()
             .lock()
@@ -2932,36 +2783,18 @@ mod failure_injection {
         let original = selected_local_root(db_path);
         assert_eq!(inputs.len(), 6);
 
-        // Act: persist a multi-page prepared batch, then reject its commit
-        // while the second ROOT is staged, before the atomic rename.
+        // Act: every output is durable, but ROOT never selects them.
         let scenario = fail::FailScenario::setup();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let path = db_path.to_path_buf();
-        let boundary = "slice7::after_compaction_output_durable_before_manifest_publish";
-        fail::cfg_callback(boundary, move || {
-            sender.send(selected_local_root(&path)).unwrap();
-            fail::cfg("midge::selection::before_root_replace", "1*return->off").unwrap();
-        })
-        .unwrap();
-        let error = engine
-            .compact_all()
-            .expect_err("required commit rename failed");
-        fail::remove(boundary);
+        fail::cfg("midge::selection::before_root_replace", "1*return->off").unwrap();
+        let error = engine.compact_all().expect_err("required ROOT failed");
         fail::remove("midge::selection::before_root_replace");
         scenario.teardown();
-        let prepared = receiver.try_recv().expect("observed a prepared selection");
 
         // Assert
-        assert!(matches!(error, MidgeError::OutcomeUnknown(_)), "{error}");
-        assert!(prepared.generation > original.generation);
-        assert_ne!(prepared.intents, original.intents);
-        assert!(
-            prepared.intents.length > 4096,
-            "partition evidence must cross a page"
-        );
-        assert_eq!(selected_local_root(db_path), prepared);
+        assert_no_space_like(&error);
+        assert_eq!(selected_local_root(db_path), original);
         let cut = read_selected_catalog(db_path);
-        assert_eq!(cut.pending_count(), 1);
+        assert_eq!(cut.pending_count(), 0);
         assert!(cut
             .tables()
             .all(|(level, table)| level == 0 && inputs.contains(&table.id().name())));
@@ -2980,16 +2813,15 @@ mod failure_injection {
         let reopened_cf = default_cf(&reopened);
         assert_compaction_overlap_anchor(&reopened, &reopened_cf, 5);
         assert_compaction_batches_visible(&reopened, &reopened_cf, "checkpoint-compaction", 6, 25);
-        let layout = reopened.metrics().get_storage_layout().unwrap();
-        assert_eq!(layout.health, EngineHealth::Healthy);
         assert_eq!(read_selected_catalog(db_path).pending_count(), 0);
+        assert_eq!(manifest_sst_file_names(&reopened), inputs);
+        let layout = reopened.metrics().get_storage_layout().unwrap();
+        // The unselected outputs are kept and reported, never selected.
+        assert_eq!(layout.health, EngineHealth::Degraded);
         assert_eq!(
             layout
-                .levels
-                .iter()
-                .filter(|level| level.level == 1)
-                .flat_map(|level| &level.files)
-                .map(|file| file.name.clone())
+                .obsolete_files
+                .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
             outputs
         );
@@ -5250,15 +5082,15 @@ mod chaos_compaction {
     // COMPACTION CRASH SCENARIOS
     // ============================================================================
 
-    /// Recovery rolls the exact prepared replacement forward. Until then,
-    /// every original input must remain live and physically present.
+    /// The outputs are durable, but no ROOT names them. Every original input
+    /// must stay selected, and the outputs are reported as unused files.
     #[test]
     fn should_retain_input_ssts_given_compaction_failure_before_manifest_publish() {
         // Arrange: Create engine and write enough data to trigger compaction
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
 
-        // Act: crash after outputs are durable and intented, but before manifest publish.
+        // Act: crash after the outputs are durable, before the only publication.
         let committed = run_child_crash_at_output_durable_before_publish(db_path);
         let input_names = read_compaction_input_names(db_path);
         let disk_before_reopen = sst_names_on_disk(db_path);
@@ -5273,33 +5105,33 @@ mod chaos_compaction {
             "every authoritative input must survive the pre-publication crash: inputs={input_names:?}, disk={disk_before_reopen:?}"
         );
 
-        let prepared = selected_catalog(db_path);
-        assert_eq!(prepared.pending_count(), 1);
+        let selected = selected_catalog(db_path);
+        assert_eq!(selected.pending_count(), 0);
         assert_eq!(
-            prepared
+            selected
                 .tables()
                 .map(|(_, table)| table.id().name())
                 .collect::<BTreeSet<_>>(),
             input_names
         );
-        let replacements: BTreeSet<_> = disk_before_reopen
+        let outputs: BTreeSet<_> = disk_before_reopen
             .difference(&input_names)
             .cloned()
             .collect();
-        assert!(
-            !replacements.is_empty(),
-            "missing durable compaction outputs"
-        );
+        assert!(!outputs.is_empty(), "missing durable compaction outputs");
         let engine = open_local_engine(db_path);
         let default_cf = default_cf(&engine);
         let layout = engine.metrics().get_storage_layout().unwrap();
-        assert_eq!(manifest_sst_names(&layout), replacements);
-        assert_eq!(selected_catalog(db_path).pending_count(), 0);
-        let files = sst_names_on_disk(db_path);
-        assert!(replacements.is_subset(&files));
-        for name in files.difference(&replacements) {
-            assert!(input_names.contains(name) && layout.obsolete_files.contains(name));
-        }
+        assert_eq!(manifest_sst_names(&layout), input_names);
+        assert_eq!(
+            layout
+                .obsolete_files
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            outputs
+        );
+        assert_eq!(sst_names_on_disk(db_path), disk_before_reopen);
 
         for record in &committed {
             let tx = engine

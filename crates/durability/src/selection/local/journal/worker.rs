@@ -201,7 +201,6 @@ struct Worker {
     retirement: super::retirement::Retirement,
     buffered: Option<BufferedAppends>,
     flush_check: std::sync::Weak<catalog::FlushCheck>,
-    flush_retirement: Option<catalog::PendingFlushRetirement>,
     progress: Arc<Mutex<Progress>>,
     /// Absent for a cloud cache, which syncs on this thread.
     overlap: Option<overlap::Overlap>,
@@ -587,7 +586,6 @@ fn start_journal_worker(mut log: Log, memory: ResourceBudget) -> MidgeResult<Jou
         retirement,
         buffered: None,
         flush_check: std::sync::Weak::new(),
-        flush_retirement: None,
         progress: progress.clone(),
     };
     // The WAL actor awaits an append while its overlapped sync is queued, and

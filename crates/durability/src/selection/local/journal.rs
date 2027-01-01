@@ -566,14 +566,13 @@ impl Journal {
         publication: Identity,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
-        self.publish_catalog(self.proposal(publication)?, false, None, &[], None, edit)
+        self.publish_catalog(self.proposal(publication)?, None, &[], None, edit)
     }
 
     fn publish_catalog<T>(
         &mut self,
         mut candidate: Root,
-        retire_covered: bool,
-        verified_retirement: Option<&super::history::FlushRetirement>,
+        retirement: Option<&super::history::FlushRetirement>,
         proven: &[DurableTable],
         operation: Option<&Operation>,
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
@@ -627,16 +626,10 @@ impl Journal {
             .map_err(|e| e.into_writer_effect_error("metadata staging"))?;
         result?;
         selector.fenced = false;
-        // The staged catalog is immutable and validated. Compute coverage
-        // from it before the one ROOT replacement that commits this flush.
-        if retire_covered && candidate.wal.is_some() {
-            let checkpoint = match verified_retirement {
-                Some(proof) => proof.checkpoint(fs, &candidate, &mut selector.history)?,
-                None => {
-                    super::history::checkpoint(fs, &candidate, &catalog, &mut selector.history)?
-                }
-            };
-            if let Some(checkpoint) = checkpoint {
+        // The staged catalog is immutable and validated. Apply its proven
+        // coverage before the one ROOT replacement that commits this flush.
+        if let Some(proof) = retirement.filter(|_| candidate.wal.is_some()) {
+            if let Some(checkpoint) = proof.checkpoint(fs, &candidate, &mut selector.history)? {
                 self.stage_checkpoint(checkpoint, &mut candidate)?;
             }
         }
@@ -668,40 +661,57 @@ impl Journal {
     /// # Errors
     /// Rejects incomplete WAL coverage, split transactions and inconsistent output.
     pub fn prepare_flush(&mut self, id: Identity, flush: FrozenFlush<'_>) -> MidgeResult<()> {
-        self.prepare_flush_at(self.proposal(id)?, flush, None)
-    }
-
-    fn prepare_flush_at(
-        &mut self,
-        candidate: Root,
-        flush: FrozenFlush<'_>,
-        operation: Option<&Operation>,
-    ) -> MidgeResult<()> {
         super::history::check_flush(
             self.selector.fs.as_ref(),
-            &candidate,
+            &self.proposal(id)?,
             &self.catalog,
             &flush,
             &mut super::history::VerifiedSegments::new(&self.edit_memory),
         )?;
         let through = flush.through();
-        self.prepare_checked_flush(candidate, through, flush.into_verified()?, &[], operation)
-    }
-
-    fn prepare_checked_flush(
-        &mut self,
-        candidate: Root,
-        through: u64,
-        table: VerifiedTable,
-        proven: &[DurableTable],
-        operation: Option<&Operation>,
-    ) -> MidgeResult<()> {
-        let id = candidate.publication;
-        self.publish_catalog(candidate, false, None, proven, operation, |catalog| {
+        let table = flush.into_verified()?;
+        self.edit_catalog(id, |catalog| {
             catalog.stage(id, vec![], 0, Some(through), vec![table])
         })
     }
 
+    /// Select a checked flush and retire the WAL that it makes redundant.
+    fn publish_flush(
+        &mut self,
+        candidate: Root,
+        through: u64,
+        table: VerifiedTable,
+        retirement: &super::history::FlushRetirement,
+        proven: &[DurableTable],
+        operation: Option<&Operation>,
+    ) -> MidgeResult<()> {
+        let (id, replaced) = (candidate.publication, self.selector.selected.clone());
+        self.publish_catalog(candidate, Some(retirement), proven, operation, |catalog| {
+            catalog.stage(id, vec![], 0, Some(through), vec![table])?;
+            catalog.settle_staged(id, &replaced)
+        })
+    }
+
+    /// Replace the inputs of a compaction with its checked outputs.
+    fn publish_compaction(
+        &mut self,
+        candidate: Root,
+        inputs: Vec<Identity>,
+        level: u32,
+        outputs: Vec<VerifiedTable>,
+        proven: &[DurableTable],
+        operation: Option<&Operation>,
+    ) -> MidgeResult<()> {
+        let (id, replaced) = (candidate.publication, self.selector.selected.clone());
+        self.publish_catalog(candidate, None, proven, operation, |catalog| {
+            catalog.stage(id, inputs, level, None, outputs)?;
+            catalog.settle_staged(id, &replaced)
+        })
+    }
+
+    /// Select an intent without settling it. The engine publishes a compaction
+    /// in one edit; this is what an earlier version left for recovery.
+    ///
     /// # Errors
     /// Rejects missing, reserved or cross-family inputs and reused outputs.
     pub fn prepare_compaction(
@@ -711,20 +721,7 @@ impl Journal {
         level: u32,
         outputs: Vec<VerifiedTable>,
     ) -> MidgeResult<()> {
-        self.prepare_compaction_at(self.proposal(id)?, inputs, level, outputs, &[], None)
-    }
-
-    fn prepare_compaction_at(
-        &mut self,
-        candidate: Root,
-        inputs: Vec<Identity>,
-        level: u32,
-        outputs: Vec<VerifiedTable>,
-        proven: &[DurableTable],
-        operation: Option<&Operation>,
-    ) -> MidgeResult<()> {
-        let id = candidate.publication;
-        self.publish_catalog(candidate, false, None, proven, operation, |catalog| {
+        self.edit_catalog(id, |catalog| {
             catalog.stage(id, inputs, level, None, outputs)
         })
     }

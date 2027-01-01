@@ -338,8 +338,8 @@ impl LocalPublication {
         cntryl_midge_core::failpoints::fail_point!(
             "slice6::after_compaction_update_before_manifest_persist"
         );
-        let intent = *uuid::Uuid::new_v4().as_bytes();
-        let (prepared, pins) = self.prepare(intent, &inputs).inspect_err(|error| {
+        let publication = *uuid::Uuid::new_v4().as_bytes();
+        let (outcome, pins) = self.publish(publication, &inputs).inspect_err(|error| {
             // A refusal may leave physical candidates. Only the same live
             // journal can prove they never acquired a publication reference.
             if matches!(
@@ -353,25 +353,26 @@ impl LocalPublication {
                 }
             }
         })?;
-        self.commit(intent, prepared, &inputs)
+        self.receipt(publication, outcome, &inputs)
             .map(|cut| (cut, pins))
             .map_err(|error| {
-                MidgeError::OutcomeUnknown(format!(
-                    "prepared local compaction requires reconciliation: {error}"
-                ))
+                MidgeError::OutcomeUnknown(format!("missing local compaction receipt: {error}"))
             })
     }
 
-    fn prepare(
+    fn publish(
         &self,
-        intent: Identity,
+        publication: Identity,
         inputs: &[Identity],
     ) -> MidgeResult<(CatalogOutcome, Vec<DurableTable>)> {
         let pins = self.catalog.make_durable(&self.outputs)?;
-        let prepared = self.catalog.publish_proven(
+        cntryl_midge_core::failpoints::fail_point!(
+            "slice7::after_compaction_output_durable_before_manifest_publish"
+        );
+        let outcome = self.catalog.publish_proven(
             self.installed.root(),
-            intent,
-            CatalogEdit::PrepareCompaction {
+            publication,
+            CatalogEdit::Compact {
                 inputs: inputs.to_vec(),
                 level: self.token.target_level,
                 outputs: self.outputs.clone(),
@@ -380,7 +381,7 @@ impl LocalPublication {
             self.deadline.remaining(),
             None,
         )?;
-        Ok((prepared, pins))
+        Ok((outcome, pins))
     }
 
     fn promote(&self, inputs: &[Identity]) -> MidgeResult<LocalSelection> {
@@ -429,38 +430,18 @@ impl LocalPublication {
             })
     }
 
-    fn commit(
+    fn receipt(
         &self,
-        intent: Identity,
-        prepared: CatalogOutcome,
+        publication: Identity,
+        outcome: CatalogOutcome,
         inputs: &[Identity],
     ) -> MidgeResult<LocalSelection> {
-        let pending = self.catalog.selected(self.deadline.remaining())?;
-        if prepared != CatalogOutcome::Published
-            || pending.root().manifest.id != intent
-            || pending.root().intents.id != intent
-            || !pending.catalog().pending(intent)
-        {
-            return Err(MidgeError::Fenced("local compaction intent changed".into()));
-        }
-        cntryl_midge_core::failpoints::fail_point!(
-            "slice7::after_compaction_output_durable_before_manifest_publish"
-        );
-        let publication = *uuid::Uuid::new_v4().as_bytes();
-        let committed = self.catalog.publish(
-            pending.root(),
-            publication,
-            CatalogEdit::CommitIntent(intent),
-            self.deadline.remaining(),
-        )?;
-        drop(pending);
         let selected = self.catalog.selected(self.deadline.remaining())?;
         let catalog = selected.catalog();
         let family = self.token.cf_id;
-        if committed != CatalogOutcome::Published
+        if outcome != CatalogOutcome::Published
             || selected.root().manifest.id != publication
             || selected.root().intents.id != publication
-            || catalog.pending(intent)
             || catalog.family_frontier(family)?
                 != self.installed.catalog().family_frontier(family)?
             || !inputs.iter().all(|input| catalog.retired(*input))
