@@ -54,6 +54,11 @@ impl CacheUpload {
         deadline: &OperationDeadline,
     ) -> MidgeResult<StagedCacheWal> {
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::before_wal_upload");
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::inject_fail_wal_upload", |_| {
+            Err(MidgeError::Io(std::io::Error::other(
+                "cloud WAL upload failed",
+            )))
+        });
         let (wal, resident) = self.plan.stage_prefix(
             self.fs.as_ref(),
             self.prefix,
