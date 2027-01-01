@@ -40,6 +40,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - In-memory databases free the memory of deleted, range-deleted and expired
   keys. Under memtable pressure they copy the live rows into a new memtable, so
   writes no longer stall for good with almost nothing live (#1588).
+- A cloud read no longer downloads a range again when the local disk cache
+  already holds it in several neighbouring pieces, such as a batch over pages
+  that were read one at a time (#1589).
+- Builds with `cloud-common` but no provider feature compile again, including
+  `--features telemetry` without default features. Opening a cloud store there
+  fails with the error naming the provider feature to enable (#1590).
 - Local databases delete the SSTs, WAL and metadata of earlier writers once
   they are replaced. Before, every restart left files behind for good. On the
   next open they also delete SSTs that earlier versions left, if the catalog

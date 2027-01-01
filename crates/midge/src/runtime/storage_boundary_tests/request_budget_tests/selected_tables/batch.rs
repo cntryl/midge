@@ -530,3 +530,119 @@ fn should_withhold_a_bounded_batch_when_its_first_fetch_loses_authority() -> Mid
     ));
     Ok(())
 }
+
+/// Four neighbouring data pages of one remote table behind a local disk cache,
+/// read without the memory cache so only the disk cache can spare a request.
+struct PagesOnDisk {
+    fixture: Fixture,
+    view: RemoteView,
+}
+
+/// A key in each of the first three data pages.
+const PAGE_KEYS: [u32; 3] = [0, 3, 6];
+
+impl PagesOnDisk {
+    fn new() -> Self {
+        let fixture = Fixture::new(Dialect::GcsXml);
+        let cache_fs =
+            Arc::new(cntryl_midge_core::io::RealFs::new(fixture.directory.path()).unwrap());
+        let cache = Arc::new(RemoteBlockCache::open(cache_fs, 4 * 1024 * 1024).unwrap());
+        let view = remote_view(&fixture).with_block_cache(cache);
+        Self { fixture, view }
+    }
+
+    fn reader(&self) -> Reader<'_> {
+        self.view
+            .reader(ResourceBudget::new(4 * 1024 * 1024).into())
+            .unwrap()
+            .without_cache()
+    }
+
+    fn cache_one_at_a_time(reader: &Reader<'_>, keys: &[u32]) {
+        for key in keys {
+            reader.raw_state_at(&key.to_be_bytes(), 1).unwrap();
+        }
+    }
+
+    /// The `(offset, bytes)` of each provider range request `read` makes.
+    fn requests<T>(&self, read: impl FnOnce() -> T) -> (T, Vec<(u64, u64)>) {
+        self.fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+        let result = read();
+        let trace = self.fixture.state.lock().unwrap().range_trace.take();
+        let requests = trace
+            .unwrap()
+            .transfers
+            .iter()
+            .map(|read| (read.start, read.requested_bytes))
+            .collect();
+        (result, requests)
+    }
+}
+
+fn assert_page_rows(states: &[KeyState]) {
+    assert_eq!(states.len(), PAGE_KEYS.len());
+    assert!(states.iter().all(
+        |state| matches!(state, KeyState::Value(bytes, 1, ..) if bytes.as_ref() == [1; 1024])
+    ));
+}
+
+#[test]
+fn should_make_no_provider_request_when_a_batch_covers_pages_cached_one_at_a_time(
+) -> MidgeResult<()> {
+    // Arrange
+    let pages = PagesOnDisk::new();
+    let reader = pages.reader();
+    PagesOnDisk::cache_one_at_a_time(&reader, &PAGE_KEYS);
+
+    // Act
+    let (states, requests) = pages.requests(|| batch(&reader, &PAGE_KEYS));
+
+    // Assert
+    assert_page_rows(&states?);
+    assert_eq!(requests, []);
+    Ok(())
+}
+
+#[test]
+fn should_download_the_range_when_one_neighbouring_entry_is_missing() -> MidgeResult<()> {
+    // Arrange: the middle page was never read.
+    let pages = PagesOnDisk::new();
+    let reader = pages.reader();
+    let frames = point_frames(&reader);
+    PagesOnDisk::cache_one_at_a_time(&reader, &[PAGE_KEYS[0], PAGE_KEYS[2]]);
+
+    // Act
+    let (states, requests) = pages.requests(|| batch(&reader, &PAGE_KEYS));
+
+    // Assert
+    assert_page_rows(&states?);
+    let whole = frames[..3].iter().map(|frame| frame.size).sum();
+    assert_eq!(requests, [(frames[0].offset, whole)]);
+    Ok(())
+}
+
+#[test]
+fn should_fall_back_to_the_provider_when_a_joined_entry_is_corrupt() -> MidgeResult<()> {
+    // Arrange: damage the middle page's entry on local disk.
+    let pages = PagesOnDisk::new();
+    let reader = pages.reader();
+    let frames = point_frames(&reader);
+    PagesOnDisk::cache_one_at_a_time(&reader, &PAGE_KEYS);
+    let suffix = format!("-{:016x}-{:x}.blk", frames[1].offset, frames[1].size);
+    let entry = std::fs::read_dir(pages.fixture.directory.path().join("sst-cache"))?
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_str().unwrap().ends_with(&suffix))
+        .unwrap();
+    let mut bytes = std::fs::read(&entry)?;
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&entry, bytes)?;
+
+    // Act
+    let (states, requests) = pages.requests(|| batch(&reader, &PAGE_KEYS));
+
+    // Assert
+    assert_page_rows(&states?);
+    let whole = frames[..3].iter().map(|frame| frame.size).sum();
+    assert_eq!(requests, [(frames[0].offset, whole)]);
+    Ok(())
+}

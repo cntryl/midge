@@ -104,7 +104,15 @@ pub use s3::contract_test_backend as s3_contract_backend;
 #[doc(hidden)]
 pub use s3_resolver::try_resolve as resolve_s3_for_test;
 
-#[cfg(all(test, feature = "cloud-common"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "cloud-aws",
+        feature = "cloud-azure",
+        feature = "cloud-gcp",
+        feature = "cloud-oci"
+    )
+))]
 pub(crate) mod test_support {
     use crate::cloud::{CloudBackend, CloudEvent, CloudOutcome};
     use std::io::{ErrorKind, Read, Write};
@@ -441,7 +449,7 @@ use crate::config::{GcsApiStyle, GcsCredentialSource};
 pub(crate) fn build_cloud_backend(
     provider: &CloudProviderConfig,
 ) -> MidgeResult<Arc<dyn CloudBackend>> {
-    build_cloud_backend_with_workers(provider, crate::cloud::executor::DEFAULT_EXECUTOR_WORKERS)
+    build_cloud_backend_with_workers(provider, crate::cloud::DEFAULT_EXECUTOR_WORKERS)
 }
 
 #[cfg(feature = "cloud-common")]

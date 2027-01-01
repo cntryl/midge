@@ -120,7 +120,13 @@ impl CloudError {
     /// precondition: providers also use 409/412 for leases, retention policy,
     /// snapshots, and other failures. Provider adapters must inspect their
     /// structured error code before constructing [`Self::PreconditionFailed`].
-    #[cfg(any(test, feature = "cloud-common"))]
+    #[cfg(any(
+        test,
+        feature = "cloud-aws",
+        feature = "cloud-azure",
+        feature = "cloud-gcp",
+        feature = "cloud-oci"
+    ))]
     #[must_use]
     pub(crate) fn from_http_status(status: u16, detail: impl std::fmt::Display) -> Self {
         match status {
