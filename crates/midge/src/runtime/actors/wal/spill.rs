@@ -38,29 +38,15 @@ impl WalActor {
 
     /// Replay buffer bytes a split-marker transaction needs, charged with the
     /// same accounting streaming replay uses.
-    fn spilled_replay_bytes(
+    pub(super) fn spilled_replay_bytes(
         source: &crate::runtime::transaction_spill::TransactionOpSource,
         memory: Option<&cntryl_midge_core::common::resource_budget::ResourceBudget>,
     ) -> MidgeResult<usize> {
         let mut replay_bytes =
             cntryl_midge_durability::wal::recovery::streaming::pending_txn_overhead_bytes();
         source.for_each_bounded(memory, |_, op| {
-            let (key_len, value_len, range_end_len) = match &op {
-                crate::runtime::TransactionOp::Put { key, value, .. } => {
-                    (key.len(), value.len(), 0)
-                }
-                crate::runtime::TransactionOp::Delete { key, .. } => (key.len(), 0, 0),
-                crate::runtime::TransactionOp::DeleteRange {
-                    start_key, end_key, ..
-                } => (start_key.len(), 0, end_key.len()),
-            };
-            replay_bytes = replay_bytes.saturating_add(
-                cntryl_midge_durability::wal::recovery::streaming::pending_record_bytes(
-                    key_len,
-                    value_len,
-                    range_end_len,
-                ),
-            );
+            replay_bytes = replay_bytes
+                .saturating_add(crate::runtime::transaction_spill::pending_op_bytes(&op));
             Ok(())
         })?;
         Ok(replay_bytes)

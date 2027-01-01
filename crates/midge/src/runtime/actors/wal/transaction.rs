@@ -750,7 +750,7 @@ impl WalActor {
         ))
     }
 
-    fn build_transaction_batch_unit(
+    pub(super) fn build_transaction_batch_unit(
         &self,
         sequence_plan: &TxnSequencePlan,
         apply_ops: &[TransactionApplyOp],

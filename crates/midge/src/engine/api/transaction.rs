@@ -462,6 +462,20 @@ impl Transaction {
         }
     }
 
+    /// The size of the staged writes, as
+    /// [`Engine::max_transaction_bytes`](crate::Engine::max_transaction_bytes)
+    /// counts it. A transaction whose staged size is within that limit is
+    /// never refused for its size.
+    ///
+    /// Every staged operation counts, including one that overwrites an earlier
+    /// one. Assertions are not written to the WAL and do not count. The value
+    /// is a bound, not a number of key and value bytes, and it can fall when
+    /// the transaction spills to disk.
+    #[must_use]
+    pub fn staged_bytes(&self) -> usize {
+        self.write_set.staged_bytes()
+    }
+
     /// Add a put (upsert) to the transaction's write set
     ///
     /// # Errors

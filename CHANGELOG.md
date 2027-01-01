@@ -9,6 +9,12 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Added
+
+- `Transaction::staged_bytes()` and `Engine::max_transaction_bytes()`. A
+  transaction within the limit is never refused for its size, so a bulk writer
+  can split its work before a commit fails (#1585).
+
 ### Changed
 
 - Buffered local commits continue while a batched WAL sync runs (#1554). Until
