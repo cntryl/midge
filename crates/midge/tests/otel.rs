@@ -703,7 +703,6 @@ mod upload_links {
         let returned = SystemTime::now();
         let uploads_at_return = named(&trace, "midge.cloud.upload").len();
         wait_until_durable(&engine, sequence)?;
-        // The family's next flush holds this commit span until shutdown.
         engine.shutdown(WAIT)?;
 
         // Assert
@@ -728,10 +727,9 @@ mod upload_links {
         let directory = tempfile::tempdir()?;
         let engine = open_sealing_on_demand(directory.path())?;
 
-        // Act: the later commit takes over the family's flush link, which
-        // holds the latest commit span in every storage mode.
-        tracing::info_span!("host.request").in_scope(|| commit_async(&engine, b"first"))?;
-        let sequence = commit_async(&engine, b"second")?;
+        // Act
+        let sequence =
+            tracing::info_span!("host.request").in_scope(|| commit_async(&engine, b"first"))?;
         wait_for("the caller's spans", || {
             !named(&trace, "host.request").is_empty()
         });

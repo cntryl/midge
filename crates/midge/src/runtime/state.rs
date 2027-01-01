@@ -131,7 +131,8 @@ pub(crate) struct FlushRuntimeMetrics {
     pub write_stall_ns_total: u64,
     pub write_stall_ns_max: u64,
     pub write_stall_started_at: Option<Instant>,
-    /// Most recent operation that can trigger a flush of each active family.
+    /// Most recent operation that can trigger a flush of each active family,
+    /// kept without its span so that the span still closes.
     #[cfg(feature = "otel")]
     callers: HashMap<u32, cntryl_midge_core::telemetry::CallerSpan>,
     /// The open `midge.write.stall` span and its reason, while stalled.
@@ -152,11 +153,13 @@ impl FlushRuntimeMetrics {
     fn note_caller(&mut self, caller: cntryl_midge_core::telemetry::CallerSpan) {
         if let Some(cf_id) = caller.family() {
             if caller.is_captured() {
-                self.callers.insert(cf_id, caller);
+                self.callers.insert(cf_id, caller.upload_origin());
             } else {
                 self.callers.remove(&cf_id);
             }
         }
+        // Release the span now, so that it closes.
+        drop(caller);
     }
 
     #[cfg(feature = "otel")]
