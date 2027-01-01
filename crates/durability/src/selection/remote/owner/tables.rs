@@ -8,10 +8,23 @@ use super::{
 };
 use crate::selection::invalid;
 use cntryl_midge_storage::cloud::{CloudRetryPolicy, WalUploadRetryPolicy};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub(super) struct TableHandle {
     mailbox: Weak<Mailbox>,
+}
+
+/// Taken once, by the worker that starts a queued edit or by the caller that
+/// gives up on it. An edit withdrawn in time was certainly not published, so
+/// its caller need not treat the outcome as uncertain.
+#[derive(Clone, Default)]
+pub(super) struct Turn(Arc<AtomicBool>);
+
+impl Turn {
+    pub(super) fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 
 impl CacheOwner {
@@ -84,11 +97,21 @@ impl TableHandle {
     pub(super) fn submit<T>(
         &self,
         deadline: &OperationDeadline,
-        command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
+        command: impl FnOnce(Turn, Sender<MidgeResult<T>>) -> Command,
     ) -> MidgeResult<T> {
-        self.request(deadline, command, || {
-            MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
-        })
+        let turn = Turn::default();
+        let queued = turn.clone();
+        self.request(
+            deadline,
+            |reply| command(queued, reply),
+            || {
+                if turn.take() {
+                    MidgeError::Timeout("cloud table publication never got its turn".into())
+                } else {
+                    MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
+                }
+            },
+        )
     }
 
     pub(super) fn request<T>(

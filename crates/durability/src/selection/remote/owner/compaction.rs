@@ -100,8 +100,9 @@ impl CloudCompactionHandle {
             "midge::compaction::output::{}",
             staged.family
         ));
-        self.control
-            .submit(deadline, |reply| Command::Compact(Box::new(staged), reply))
+        self.control.submit(deadline, |turn, reply| {
+            Command::Compact(Box::new(staged), turn, reply)
+        })
     }
 }
 

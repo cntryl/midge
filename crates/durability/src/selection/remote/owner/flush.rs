@@ -181,8 +181,8 @@ impl CloudFlushHandle {
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
         }
-        let receipt = self.control.submit(&publication, |reply| {
-            Command::Flush(Box::new(checked), reply)
+        let receipt = self.control.submit(&publication, |turn, reply| {
+            Command::Flush(Box::new(checked), turn, reply)
         })?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::flush_worker::after_control_metadata_publication"
