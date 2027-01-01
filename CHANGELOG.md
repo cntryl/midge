@@ -36,6 +36,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   failure before that change no longer stops the writer (#1565).
 - A local flush or compaction replaces ROOT once instead of twice, which removes
   a round of disk syncs from each (#1566).
+- `batch_get_bounded` combines storage reads of neighbouring keys as `batch_get`
+  does, instead of reading one key at a time (#1567).
 - Cloud writers delete replaced roots and WAL history without waiting for a
   flush, and delete what an earlier writer left behind (#1547, #1548).
 - Cloud flush publication has its own storage budget, and an SST above the

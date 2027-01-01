@@ -417,6 +417,96 @@ fn should_leave_a_suffix_unread_when_a_bounded_batch_fills() -> MidgeResult<()> 
 }
 
 #[test]
+fn should_combine_provider_reads_when_a_bounded_batch_reads_neighbouring_keys() -> MidgeResult<()> {
+    // Arrange: every row fills a page of its own, and each read starts cold.
+    let keys: Vec<u8> = (0..30).collect();
+    let cold_read = |bounded: bool| -> MidgeResult<_> {
+        let fixture = Fixture::new(Dialect::GcsXml);
+        let engine = cloud_engine(&fixture, SimulatedClock::new())?;
+        flush_points(&engine, &keys, 1)?;
+        let keys: Vec<_> = keys.chunks(1).collect();
+        let tx = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+        fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+        let values = if bounded {
+            tx.batch_get_bounded(&keys, usize::MAX)?
+        } else {
+            tx.batch_get(&keys)?
+        };
+        let trace = fixture.state.lock().unwrap().range_trace.take().unwrap();
+        Ok((values, trace.transfers.len()))
+    };
+
+    // Act
+    let (expected, whole) = cold_read(false)?;
+    let (values, bounded) = cold_read(true)?;
+
+    // Assert: groups of 1, 4 and 16 rows come before the last one.
+    assert_eq!(values, expected);
+    assert!(whole < 10, "{whole} requests for the whole batch");
+    assert!(bounded <= whole + 3, "{bounded} against {whole} requests");
+    Ok(())
+}
+
+#[test]
+fn should_read_no_row_past_the_limit_when_values_have_one_size() -> MidgeResult<()> {
+    // Arrange
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let engine = cloud_engine(&fixture, SimulatedClock::new())?;
+    flush_points(&engine, b"abcdefgh", 1)?;
+    let keys: Vec<_> = b"abcdefgh".chunks(1).collect();
+    let tx = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+
+    // Act
+    let prefix = tx.batch_get_bounded(&keys, 5 * (crate::config::SST_BLOCK_SIZE + 1))?;
+
+    // Assert: the row after the prefix still has to come from the provider.
+    assert_eq!(prefix.len(), 5);
+    fixture.state.lock().unwrap().range_trace = Some(RangeTrace::default());
+    assert!(tx.get(b"f")?.is_some());
+    let trace = fixture.state.lock().unwrap().range_trace.take().unwrap();
+    assert_eq!(trace.transfers.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn should_return_the_prefix_when_a_damaged_row_lies_past_the_limit() -> MidgeResult<()> {
+    // Arrange: after a tiny first value, the next group reaches past `b`.
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let engine = cloud_engine(&fixture, SimulatedClock::new())?;
+    let cf = engine.get_column_family("default").unwrap();
+    let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+    writer.put(b"a".to_vec(), vec![1], None)?;
+    writer.put(b"b".to_vec(), vec![2; 100], None)?;
+    writer.commit(WriteOptions::cloud_strict())?;
+    engine.flush_cf(&cf)?;
+    let intact = sst_paths(&fixture);
+    flush_points(&engine, b"c", 3)?;
+    let damaged = sst_paths(&fixture)
+        .into_iter()
+        .find(|path| !intact.contains(path))
+        .unwrap();
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(&damaged)
+        .unwrap()
+        .0[1000] ^= 1;
+    let tx = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+    let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+
+    // Act
+    let prefix = tx.batch_get_bounded(&keys, 101)?;
+    let rest = tx.batch_get_bounded(&keys[2..], 101);
+
+    // Assert
+    assert_eq!(prefix, [Some(vec![1].into()), Some(vec![2; 100].into())]);
+    assert!(matches!(rest, Err(MidgeError::Corruption(_))), "{rest:?}");
+    Ok(())
+}
+
+#[test]
 fn should_withhold_a_bounded_batch_when_its_first_fetch_loses_authority() -> MidgeResult<()> {
     // Arrange
     let fixture = Fixture::new(Dialect::GcsXml);
