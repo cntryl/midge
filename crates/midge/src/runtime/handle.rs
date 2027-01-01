@@ -149,10 +149,10 @@ impl RuntimeHandle {
         &self,
         snapshot_id: u64,
         sequence: u64,
-        pinned_sst_names: std::sync::Arc<std::collections::HashSet<String>>,
+        reader: &std::sync::Arc<crate::runtime::read_snapshot::SnapshotCell>,
     ) -> bool {
         self.snapshot_pins
-            .register_while_acquired(snapshot_id, sequence, pinned_sst_names)
+            .register_reader_while_acquired(snapshot_id, sequence, reader)
     }
 
     pub(crate) fn unregister_snapshot_pin(&self, snapshot_id: u64) -> bool {

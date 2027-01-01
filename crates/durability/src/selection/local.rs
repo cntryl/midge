@@ -28,7 +28,7 @@ pub use inspect::{
 use journal::Restart;
 pub use journal::{
     segment_path, AppendedGroup, CacheJournal, CatalogEdit, CatalogHandle, CatalogOutcome, Journal,
-    LocalReplay, LocalSelection,
+    LocalReplay, LocalSelection, ViewProtector,
 };
 pub(super) use journal::{CacheClaim, CacheHandle, CacheReservation, PreparedCache};
 #[cfg(any(test, feature = "internal-testing"))]

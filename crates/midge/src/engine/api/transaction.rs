@@ -11,7 +11,7 @@ use super::{Query, ScanIterator};
 use crate::engine::api::write_options::effective_wal_durability_policy;
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
-use crate::runtime::read_snapshot::{SnapshotScan, BATCH_GET_CHUNK};
+use crate::runtime::read_snapshot::{SnapshotCell, SnapshotScan, BATCH_GET_CHUNK};
 use crate::runtime::transaction_spill::{
     IntentEntry, IntentKeyScan, IntentLookup, TransactionMemoryPool, TransactionWriteSet,
 };
@@ -67,8 +67,10 @@ pub struct Transaction {
     memory_pool: Arc<TransactionMemoryPool>,
     /// Start sequence number (snapshot point)
     start_sequence: u64,
-    /// Immutable snapshot for direct read execution (bypasses event loop)
-    read_snapshot: Option<Arc<crate::runtime::ReadSnapshot>>,
+    /// Immutable snapshot for direct read execution (bypasses event loop).
+    /// A flush can replace it with one that shows the same rows, so each read
+    /// or scan loads it once.
+    read_snapshot: Option<Arc<SnapshotCell>>,
     /// True when opened against cloud-backed storage.
     cloud_mode: bool,
     #[cfg(feature = "otel")]
@@ -204,7 +206,7 @@ pub(crate) struct TransactionInit {
     pub(crate) cf_id: ColumnFamilyId,
     pub(crate) mode: TransactionMode,
     pub(crate) start_sequence: u64,
-    pub(crate) read_snapshot: Option<Arc<crate::runtime::ReadSnapshot>>,
+    pub(crate) read_snapshot: Option<Arc<SnapshotCell>>,
     pub(crate) cloud_mode: bool,
     pub(crate) root: Arc<dyn cntryl_midge_core::io::Fs>,
     pub(crate) memory_mode: bool,
@@ -246,7 +248,7 @@ impl SourceAdvance {
 }
 
 enum ScanSource<'a> {
-    Memtable(SingleSourceRows<'a>),
+    Memtable(SingleSourceRows),
     Iterator(ScanIterator<'a>),
 }
 
@@ -907,9 +909,7 @@ impl Transaction {
     }
 
     fn validate_assertions(&self) -> MidgeResult<()> {
-        let snapshot = self.read_snapshot.as_ref().ok_or_else(|| {
-            MidgeError::Internal("read snapshot not available - this is a bug".to_string())
-        })?;
+        let snapshot = self.snapshot()?;
         for (key, expected) in &self.assertions {
             let actual = snapshot.get_bytes(key, self.start_sequence)?;
             if actual.as_deref() != expected.as_deref() {
@@ -954,6 +954,8 @@ impl Transaction {
     }
 
     pub(crate) fn unregister_snapshot(&mut self) {
+        // Release the sources first, so the registry sees what is left alive.
+        self.read_snapshot = None;
         let _ = self.snapshot_pin.unregister(&self.runtime_handle);
     }
 
@@ -1046,14 +1048,19 @@ impl Transaction {
         }
 
         // Execute directly against snapshot (bypasses event loop)
-        self.point_read_snapshot()?
-            .get_bytes(key, self.start_sequence)
+        self.snapshot()?.get_bytes(key, self.start_sequence)
     }
 
-    fn point_read_snapshot(&self) -> MidgeResult<&crate::runtime::ReadSnapshot> {
-        self.read_snapshot.as_deref().ok_or_else(|| {
+    #[cfg(test)]
+    pub(crate) fn current_snapshot(&self) -> Arc<crate::runtime::ReadSnapshot> {
+        Arc::clone(&self.snapshot().expect("transaction snapshot"))
+    }
+
+    fn snapshot(&self) -> MidgeResult<arc_swap::Guard<Arc<crate::runtime::ReadSnapshot>>> {
+        let cell = self.read_snapshot.as_ref().ok_or_else(|| {
             MidgeError::Internal("read snapshot not available - this is a bug".to_string())
-        })
+        })?;
+        Ok(cell.load())
     }
 
     /// Read multiple keys at this transaction's snapshot, including its own writes.
@@ -1075,11 +1082,12 @@ impl Transaction {
         self.runtime_handle.read_with_authority(|| {
             let mut result = crate::interfaces::batch_result_buffer(keys.len())?;
             result.resize_with(keys.len(), || None);
+            let snapshot = self.snapshot()?;
             for (chunk, output) in keys
                 .chunks(BATCH_GET_CHUNK)
                 .zip(result.chunks_mut(BATCH_GET_CHUNK))
             {
-                self.batch_get_chunk(chunk, output)?;
+                self.batch_get_chunk(&snapshot, chunk, output)?;
             }
             Ok(result)
         })
@@ -1114,11 +1122,12 @@ impl Transaction {
             let mut batch = crate::interfaces::BoundedBatch::new(max_bytes);
             let mut values: [Option<Bytes>; BATCH_GET_CHUNK] = std::array::from_fn(|_| None);
             let mut count = 1;
+            let snapshot = self.snapshot()?;
             while batch.len() < keys.len() {
                 let unread = &keys[batch.len()..];
                 count = count.min(unread.len());
                 let chunk = &mut values[..count];
-                match self.batch_get_chunk(&unread[..count], chunk) {
+                match self.batch_get_chunk(&snapshot, &unread[..count], chunk) {
                     Ok(()) => (),
                     // The damaged row may lie past the limit. Only a row that
                     // the result needs can fail the call.
@@ -1144,12 +1153,15 @@ impl Transaction {
         })
     }
 
-    fn batch_get_chunk(&self, keys: &[&[u8]], output: &mut [Option<Bytes>]) -> MidgeResult<()> {
+    fn batch_get_chunk(
+        &self,
+        snapshot: &crate::runtime::ReadSnapshot,
+        keys: &[&[u8]],
+        output: &mut [Option<Bytes>],
+    ) -> MidgeResult<()> {
         let has_intents = !self.write_set.is_empty();
         if !has_intents && keys.is_sorted_by(|left, right| left < right) {
-            return self
-                .point_read_snapshot()?
-                .batch_get_bytes(keys, self.start_sequence, output);
+            return snapshot.batch_get_bytes(keys, self.start_sequence, output);
         }
         let mut slots = [0; BATCH_GET_CHUNK];
         let slots = &mut slots[..keys.len()];
@@ -1180,7 +1192,7 @@ impl Transaction {
         }
         if count != 0 {
             let mut values: [Option<Bytes>; BATCH_GET_CHUNK] = std::array::from_fn(|_| None);
-            self.point_read_snapshot()?.batch_get_bytes(
+            snapshot.batch_get_bytes(
                 &unresolved[..count],
                 self.start_sequence,
                 &mut values[..count],
@@ -1293,9 +1305,7 @@ impl Transaction {
                 ));
             }
         }
-        let snapshot = self.read_snapshot.as_ref().ok_or_else(|| {
-            MidgeError::Internal("read snapshot not available - this is a bug".to_string())
-        })?;
+        let snapshot = self.snapshot()?;
         let start = query.effective_start();
         let end = query.effective_end();
         let reverse = query.direction == super::iterator::Direction::Reverse;

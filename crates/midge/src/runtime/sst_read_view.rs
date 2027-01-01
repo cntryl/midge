@@ -404,6 +404,11 @@ impl SstReadView {
         RangeCandidates { l0, levels }
     }
 
+    /// The installed table `name` with the handle that serves it.
+    pub(crate) fn selected_table(&self, name: &str) -> Option<super::read_snapshot::SelectedTable> {
+        self.selected.as_ref()?.table(name)
+    }
+
     pub(crate) fn pinned_sst_names(&self) -> Arc<HashSet<String>> {
         Arc::clone(&self.pinned_sst_names)
     }

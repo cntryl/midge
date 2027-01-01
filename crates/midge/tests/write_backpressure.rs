@@ -555,3 +555,377 @@ fn should_settle_when_writes_are_stalled() -> MidgeResult<()> {
     assert!(!engine.wait_for_write_stall_clear(family.id(), Duration::from_millis(10))?);
     engine.shutdown(Duration::from_secs(10))
 }
+
+#[test]
+fn should_keep_every_family_writable_when_an_idle_reader_outlives_a_flush() {
+    // Arrange
+    let directory = tempfile::tempdir().expect("temporary directory");
+    // Act
+    // Assert: the fixture writes past the limit and checks the old rows.
+    verify_idle_reader_keeps_writes_open(
+        OpenOptions::local(directory.path()),
+        WriteOptions::buffered(),
+        4 << 20,
+    );
+}
+
+#[test]
+fn should_keep_every_family_writable_when_an_idle_cloud_reader_outlives_a_flush() {
+    // Arrange
+    let directory = tempfile::tempdir().expect("temporary directory");
+    // Act
+    // Assert: as above, with tables held as cloud objects.
+    verify_idle_reader_keeps_writes_open(
+        OpenOptions::cloud_simulated(directory.path(), "bucket", "idle-reader")
+            .local_storage_budget(256 * 1024 * 1024),
+        WriteOptions::cloud_async(),
+        512 << 10,
+    );
+}
+
+fn verify_idle_reader_keeps_writes_open(
+    options: cntryl_midge::OpenOptionsBuilder,
+    write_options: WriteOptions,
+    limit: usize,
+) {
+    // Arrange: the reader captures a memtable that later writes will flush.
+    // Three limits' worth of rows is past the shared hard limit of two.
+    let rows = u32::try_from(3 * limit / 2_000).expect("row count");
+    let options = options
+        .with_memtable_size_limit(limit)
+        .with_memtable_flush_threshold(limit)
+        .build()
+        .expect("valid options");
+    let engine = Engine::open(options).expect("open engine");
+    let read = engine.create_column_family("read").expect("create family");
+    let other = engine.create_column_family("other").expect("create family");
+    let put = |family: u32, key: &str, value: Vec<u8>| {
+        // A short stall is ordinary backpressure. Only a lasting one fails.
+        loop {
+            let mut tx = engine
+                .begin_tx(family, TransactionMode::ReadWrite)
+                .expect("begin write");
+            tx.put(key.as_bytes().to_vec(), value.clone(), None)
+                .expect("stage row");
+            match tx.commit(write_options) {
+                Ok(()) => return,
+                Err(error) => assert!(
+                    matches!(error, MidgeError::WriteStall(_))
+                        && engine
+                            .wait_for_write_stall_clear(family, Duration::from_secs(10))
+                            .expect("wait for room"),
+                    "family {family} stopped at {key}: {error}"
+                ),
+            }
+        }
+    };
+    put(read.id(), "first", b"before".to_vec());
+    let reader = engine
+        .begin_tx(read.id(), TransactionMode::ReadOnly)
+        .expect("begin reader");
+
+    // Act: write several times the shared memtable limit.
+    for row in 0..rows {
+        put(read.id(), &format!("row{row:06}"), vec![7; 4_000]);
+    }
+    put(read.id(), "first", b"after".to_vec());
+    put(other.id(), "row", b"value".to_vec());
+
+    // Assert: the reader still sees exactly what it started with.
+    assert_eq!(
+        reader.get(b"first").expect("read snapshot").as_deref(),
+        Some(b"before".as_slice())
+    );
+    assert_eq!(reader.get(b"row000000").expect("read snapshot"), None);
+}
+
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Commit ten rows, then replace, delete and range-delete them around a flush
+/// and a compaction. `observe` runs on a reader opened before those changes.
+fn rows_across_a_flush(
+    observe: impl FnOnce(&cntryl_midge::Transaction, &dyn Fn()) -> Vec<Row>,
+) -> (Vec<Row>, Vec<Row>) {
+    let directory = tempfile::tempdir().unwrap();
+    let engine = Engine::open(OpenOptions::local(directory.path()).build().unwrap()).unwrap();
+    let family = engine.get_column_family("default").unwrap();
+    let begin = |mode| engine.begin_tx(family.id(), mode).unwrap();
+    let expected: Vec<Row> = (0..10_u8)
+        .map(|row| (vec![b'k', row], vec![row; 64]))
+        .collect();
+    let mut tx = begin(TransactionMode::ReadWrite);
+    for (key, value) in &expected {
+        tx.put(key.clone(), value.clone(), None).unwrap();
+    }
+    tx.commit(WriteOptions::buffered()).unwrap();
+    let reader = begin(TransactionMode::ReadOnly);
+    let change = || {
+        let mut tx = begin(TransactionMode::ReadWrite);
+        tx.put(vec![b'k', 1], b"replaced".to_vec(), None).unwrap();
+        tx.delete(vec![b'k', 2]).unwrap();
+        tx.put(vec![b'k', 200], b"new".to_vec(), None).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
+        let mut tx = begin(TransactionMode::ReadWrite);
+        tx.delete_range(vec![b'k', 5], vec![b'k', 9]).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
+        engine.flush_cf(&family).unwrap();
+        engine.compact_all().unwrap();
+    };
+    (observe(&reader, &change), expected)
+}
+
+fn owned(row: MidgeResult<(bytes::Bytes, bytes::Bytes)>) -> Row {
+    let (key, value) = row.unwrap();
+    (key.to_vec(), value.to_vec())
+}
+
+#[test]
+fn should_keep_a_reader_on_its_snapshot_when_its_memtable_is_flushed() {
+    // Arrange
+    let query = cntryl_midge::Query::new();
+
+    // Act
+    let (seen, expected) = rows_across_a_flush(|reader, change| {
+        change();
+        for row in 0..10_u8 {
+            let value = reader.get(&[b'k', row]).unwrap();
+            assert_eq!(value.as_deref(), Some([row; 64].as_slice()), "row {row}");
+        }
+        reader.scan(&query).unwrap().map(owned).collect()
+    });
+
+    // Assert
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn should_finish_an_open_iterator_on_its_snapshot_when_its_memtable_is_flushed() {
+    // Arrange
+    let query = cntryl_midge::Query::new();
+
+    // Act: the flush lands after the iterator has returned three rows.
+    let (seen, expected) = rows_across_a_flush(|reader, change| {
+        let mut rows = reader.scan(&query).unwrap();
+        let mut seen: Vec<Row> = rows.by_ref().take(3).map(owned).collect();
+        change();
+        seen.extend(rows.map(owned));
+        seen
+    });
+
+    // Assert
+    assert_eq!(seen, expected);
+}
+
+fn retired_memtable_bytes(engine: &Engine) -> usize {
+    engine
+        .metrics()
+        .get_runtime_metrics()
+        .expect("runtime metrics")
+        .retired_memtable_bytes
+}
+
+fn all_rows(reader: &cntryl_midge::Transaction) -> Vec<Row> {
+    reader
+        .scan(&cntryl_midge::Query::new())
+        .expect("scan")
+        .map(owned)
+        .collect()
+}
+
+#[test]
+fn should_keep_other_readers_exact_when_one_flush_replaces_several_snapshots() -> MidgeResult<()> {
+    // Arrange: readers between commits share one memtable, some of them share
+    // one set of sources, and one of them also holds an older table.
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").unwrap();
+    let begin = |mode| engine.begin_tx(family.id(), mode);
+    let commit = |apply: &dyn Fn(&mut cntryl_midge::Transaction) -> MidgeResult<()>| {
+        let mut tx = begin(TransactionMode::ReadWrite)?;
+        apply(&mut tx)?;
+        tx.commit(WriteOptions::buffered())
+    };
+    let mut readers = Vec::new();
+    let mut observe = || -> MidgeResult<()> {
+        for _ in 0..2 {
+            let reader = begin(TransactionMode::ReadOnly)?;
+            let rows = all_rows(&reader);
+            readers.push((reader, rows));
+        }
+        Ok(())
+    };
+    observe()?;
+    commit(&|tx| {
+        tx.put(b"a".to_vec(), b"old".to_vec(), None)?;
+        tx.put(b"b".to_vec(), b"flushed".to_vec(), None)
+    })?;
+    engine.flush_cf(&family)?;
+    observe()?;
+    commit(&|tx| {
+        tx.put(b"a".to_vec(), b"new".to_vec(), None)?;
+        tx.put(b"c".to_vec(), b"one".to_vec(), None)?;
+        tx.put(b"d".to_vec(), b"two".to_vec(), None)
+    })?;
+    observe()?;
+    commit(&|tx| tx.delete(b"b".to_vec()))?;
+    observe()?;
+    commit(&|tx| tx.delete_range(b"c".to_vec(), b"e".to_vec()))?;
+    observe()?;
+    commit(&|tx| tx.put(b"c".to_vec(), b"again".to_vec(), None))?;
+
+    // Act
+    engine.flush_cf(&family)?;
+
+    // Assert
+    assert_eq!(retired_memtable_bytes(&engine), 0);
+    for (index, (reader, expected)) in readers.iter().enumerate() {
+        assert_eq!(&all_rows(reader), expected, "scan of reader {index}");
+        for key in [b"a", b"b", b"c", b"d"] {
+            let value = expected
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_slice());
+            assert_eq!(reader.get(key)?.as_deref(), value, "reader {index}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ManualClock(std::sync::atomic::AtomicU64);
+
+impl cntryl_midge::Clock for ManualClock {
+    fn now_millis(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[test]
+fn should_keep_an_expired_row_visible_when_compaction_runs_after_the_switch() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let clock = std::sync::Arc::new(ManualClock(10_000.into()));
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .ttl_clock(clock.clone())
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").unwrap();
+    let put = |key: &[u8], ttl| {
+        let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        tx.put(key.to_vec(), b"value".to_vec(), ttl)?;
+        tx.commit(WriteOptions::buffered())
+    };
+    put(b"expiring", Some(5))?;
+    let reader = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+
+    // Act: switch the reader first, then expire the row and compact it away.
+    engine.flush_cf(&family)?;
+    let retained = retired_memtable_bytes(&engine);
+    clock.0.store(60_000, std::sync::atomic::Ordering::Release);
+    put(b"other", None)?;
+    engine.flush_cf(&family)?;
+    engine.compact_all()?;
+
+    // Assert
+    assert_eq!(retained, 0);
+    assert_eq!(
+        reader.get(b"expiring")?.as_deref(),
+        Some(b"value".as_slice())
+    );
+    assert_eq!(all_rows(&reader).len(), 1);
+    let current = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    assert_eq!(current.get(b"expiring")?, None);
+    Ok(())
+}
+
+fn table_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut files = std::collections::BTreeSet::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("read database directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "sst") {
+                files.insert(path);
+            }
+        }
+    }
+    files
+}
+
+/// Reclamation runs on its own thread and reports nothing, so watch the file.
+fn wait_until_removed(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while path.exists() {
+        assert!(Instant::now() < deadline, "{} remains", path.display());
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn should_keep_the_new_table_when_compaction_retires_it_under_a_switched_reader() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .build()?,
+    )?;
+    let family = engine.get_column_family("default").unwrap();
+    // Both tables hold "mine", so compaction has to rewrite them.
+    let put = |keys: &[&[u8]], value: &[u8]| {
+        let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        for key in keys {
+            tx.put(key.to_vec(), value.to_vec(), None)?;
+        }
+        tx.commit(WriteOptions::buffered())
+    };
+    put(&[b"mine"], b"older")?;
+    engine.flush_cf(&family)?;
+    let older = table_files(directory.path());
+    put(&[b"mine"], b"value")?;
+    let reader = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    engine.flush_cf(&family)?;
+    let retained = retired_memtable_bytes(&engine);
+    let switched: Vec<_> = table_files(directory.path())
+        .difference(&older)
+        .cloned()
+        .collect();
+    put(&[b"later", b"mine"], b"newer")?;
+    engine.flush_cf(&family)?;
+    let later: Vec<_> = table_files(directory.path())
+        .into_iter()
+        .filter(|table| !older.contains(table) && !switched.contains(table))
+        .collect();
+
+    // Act: compaction replaces every table. The one that no reader holds
+    // disappears, which shows that reclamation has run.
+    engine.compact_all()?;
+    assert_eq!((older.len(), switched.len(), later.len()), (1, 1, 1));
+    wait_until_removed(&later[0]);
+
+    // Assert
+    let mine = &switched[0];
+    let older = older.iter().next().expect("first table");
+    assert_eq!(retained, 0);
+    assert!(mine.exists(), "the switched reader's new table was deleted");
+    assert!(
+        older.exists(),
+        "the switched reader's old table was deleted"
+    );
+    assert_eq!(reader.get(b"mine")?.as_deref(), Some(b"value".as_slice()));
+    assert_eq!(reader.get(b"later")?, None);
+    assert_eq!(all_rows(&reader).len(), 1);
+    drop(reader);
+    wait_until_removed(mine);
+    wait_until_removed(older);
+    Ok(())
+}

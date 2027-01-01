@@ -24,7 +24,7 @@ mod cache;
 pub(in crate::selection) use cache::CacheHandle;
 mod catalog;
 mod overlap;
-pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
+pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, ViewProtector};
 
 impl Journal {
     /// Attach this writer's physical WAL syncs to its engine's counters.

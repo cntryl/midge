@@ -101,14 +101,14 @@ struct TombstoneIndexCache {
 }
 
 /// A scan whose visible rows need no merge or range coverage checks.
-pub struct SingleSourceRows<'a> {
+pub struct SingleSourceRows {
     cursor: skiplist::cursor::VisibleCursor,
     read_time_millis: u64,
     // Retain the table's memory charge for as long as the cursor is live.
-    _table: &'a SkipListMemtable,
+    _table: Arc<SkipListMemtable>,
 }
 
-impl SingleSourceRows<'_> {
+impl SingleSourceRows {
     /// Borrow the stable key and retain just the value. The caller may run
     /// arbitrary code or trigger reclamation after the version guard drops.
     fn next_for_fold(&mut self) -> Option<(&[u8], Bytes)> {
@@ -163,7 +163,7 @@ impl SingleSourceRows<'_> {
     }
 }
 
-impl Iterator for SingleSourceRows<'_> {
+impl Iterator for SingleSourceRows {
     type Item = (Bytes, Bytes);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -554,13 +554,13 @@ impl SkipListMemtable {
     /// The caller must keep the published snapshot sequence pinned while
     /// iterating so reclamation retains all versions visible to the reader.
     pub fn single_source_rows(
-        &self,
+        self: &Arc<Self>,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
         snapshot_seq: u64,
         read_time_millis: u64,
         reverse: bool,
-    ) -> Option<SingleSourceRows<'_>> {
+    ) -> Option<SingleSourceRows> {
         if self
             .range_tombstone_count
             .load(std::sync::atomic::Ordering::Acquire)
@@ -573,7 +573,7 @@ impl SkipListMemtable {
                 .skiplist
                 .visible_cursor(start, end, snapshot_seq, reverse),
             read_time_millis,
-            _table: self,
+            _table: Arc::clone(self),
         })
     }
 
@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn should_allow_reclamation_while_a_fold_uses_the_selected_row() {
         // Arrange
-        let table = SkipListMemtable::with_version_reclamation();
+        let table = Arc::new(SkipListMemtable::with_version_reclamation());
         table
             .put_with_seq(b"k".to_vec(), b"old".to_vec(), 1, None)
             .unwrap();

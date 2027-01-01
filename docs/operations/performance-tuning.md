@@ -55,8 +55,10 @@ reservations for read and decode workspace. On Linux, use the process cgroup's
 
 `Engine::metrics().get_runtime_metrics()` reports current and peak reservations
 under `memory_budget`, including pending writes, memtables, WAL and flush
-workspace, and compaction. Retired memtable bytes remain visible while snapshots
-hold old generations. SST values can retain a decoded block after cache eviction.
+workspace, and compaction. A flush moves open transactions from its memtable to
+the new table. Retired memtable bytes remain visible while an open iterator, a
+dropped column family, or a transaction that could not be moved holds an old
+generation. SST values can retain a decoded block after cache eviction.
 Dropping a completed scan or an unused snapshot releases the work it still owns.
 Consume large scans incrementally to release each row's backing buffer as you go.
 Collecting or retaining rows can reach the read allowance and return a resource
