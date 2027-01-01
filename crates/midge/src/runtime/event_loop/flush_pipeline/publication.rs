@@ -69,22 +69,22 @@ impl EventLoop {
         Ok(())
     }
 
-    /// Replace a flushed memtable with its table in the readers that hold it,
+    /// Replace a flushed memtable with its tables in the readers that hold it,
     /// so an idle reader does not keep it charged. On any failure the readers
     /// keep the memtable.
     ///
     /// Call this only once no new capture can reach `memtable`.
-    fn move_readers_to_table(
+    fn move_readers_to_tables(
         &self,
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         memtable: &Arc<cntryl_midge_table::memtable::SkipListMemtable>,
-        name: &str,
+        names: &[String],
     ) {
         // Nothing else holds it, so nothing can hand it out again.
         if Arc::strong_count(memtable) == 1 {
             return;
         }
-        match self.state.flush_switch(cf_id, memtable, name) {
+        match self.state.flush_switch(cf_id, memtable, names) {
             Ok(switch) => self.state.snapshot_pins.switch_readers(switch),
             Err(error) => {
                 tracing::warn!(%error, cf_id, "readers keep a flushed memtable");
@@ -95,7 +95,7 @@ impl EventLoop {
     pub(super) fn settle_installed_flush(
         &mut self,
         identity: FlushIdentity,
-        name: &str,
+        names: &[String],
         size_bytes: u64,
     ) {
         let Some((cf_id, flush)) = self.state.immutable_flush_by_id(identity.flush_id) else {
@@ -145,12 +145,13 @@ impl EventLoop {
         self.publish_snapshot();
         // Before the waiters wake: they look at what readers still hold.
         if completed.is_some() {
-            self.move_readers_to_table(cf_id, &frozen, name);
+            self.move_readers_to_tables(cf_id, &frozen, names);
         }
         drop(frozen);
         self.refresh_write_stall_timing();
         self.wake_write_stall_waiters();
         self.complete_flush_waiters(cf_id);
+        let name = names.last().map_or("", String::as_str);
         #[cfg(feature = "otel")]
         flush_origin.in_scope(|| self.schedule_compaction_after_flush_publication(name));
         #[cfg(not(feature = "otel"))]

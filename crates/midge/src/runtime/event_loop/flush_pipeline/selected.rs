@@ -229,10 +229,15 @@ impl EventLoop {
         selected: FlushSelection,
     ) -> MidgeResult<TableId> {
         self.validate_flush_completion(identity)?;
-        let (catalog, output) = match &selected {
-            FlushSelection::Local(receipt) => (receipt.selection.catalog(), receipt.table),
-            FlushSelection::Cloud(receipt) => (receipt.selected().catalog(), receipt.table_id()),
+        let (catalog, outputs) = match &selected {
+            FlushSelection::Local(receipt) => (receipt.selection.catalog(), vec![receipt.table]),
+            FlushSelection::Cloud(receipt) => {
+                (receipt.selected().catalog(), receipt.tables().to_vec())
+            }
         };
+        let output = *outputs
+            .last()
+            .ok_or_else(|| MidgeError::Fenced("flush without an output".into()))?;
         if output.family != identity.cf_id
             || catalog.family_frontier(identity.cf_id)? != identity.sequence
         {
@@ -268,7 +273,8 @@ impl EventLoop {
             }
         };
         self.record_published_flush(identity.flush_id, bytes);
-        self.settle_installed_flush(identity, &output.name(), bytes);
+        let names: Vec<String> = outputs.iter().map(|table| table.name()).collect();
+        self.settle_installed_flush(identity, &names, bytes);
         Ok(output)
     }
 

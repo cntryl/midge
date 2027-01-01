@@ -288,9 +288,9 @@ impl SelectedTables {
 
     /// The tables of `previous` and `added`, served by the handles that both
     /// already hold. Nothing is read: a reader opens on its first lookup.
-    pub(crate) fn with_table(
+    pub(crate) fn with_tables(
         previous: &SstReadView,
-        added: &SelectedTable,
+        added: &[SelectedTable],
         budget: &ResourceBudget,
         pools: Option<&crate::runtime::memory::EngineMemory>,
     ) -> MidgeResult<Arc<SstReadView>> {
@@ -302,9 +302,14 @@ impl SelectedTables {
         let base = old.map_or(size_of::<Self>() + size_of::<SstReadView>(), |old| {
             old.index.bytes()
         });
-        let index = budget.reserve(base.saturating_add(added.index_bytes), "switched SST index")?;
-        let (readers, memory) = Self::reader_cache(old_files.len() + 1, budget, pools);
-        let mut files = Vec::with_capacity(old_files.len() + 1);
+        let index = budget.reserve(
+            added
+                .iter()
+                .fold(base, |bytes, table| bytes.saturating_add(table.index_bytes)),
+            "switched SST index",
+        )?;
+        let (readers, memory) = Self::reader_cache(old_files.len() + added.len(), budget, pools);
+        let mut files = Vec::with_capacity(old_files.len() + added.len());
         for file in old_files {
             let pin = old
                 .and_then(|old| old.readers.pin(&file.name))
@@ -312,15 +317,19 @@ impl SelectedTables {
             readers.retain(file.name.clone(), pin);
             files.push(Arc::clone(file));
         }
-        if let Err(slot) = files.binary_search_by(|file| file.name.cmp(&added.file.name)) {
-            readers.retain(added.file.name.clone(), added.pin.clone());
-            files.insert(slot, Arc::clone(&added.file));
+        let mut through = old.map_or(0, |old| old.through);
+        for table in added {
+            through = through.max(table.file.sst_seq);
+            if let Err(slot) = files.binary_search_by(|file| file.name.cmp(&table.file.name)) {
+                readers.retain(table.file.name.clone(), table.pin.clone());
+                files.insert(slot, Arc::clone(&table.file));
+            }
         }
         Ok(Self {
             readers,
             memory,
             files: files.into_boxed_slice(),
-            through: old.map_or(0, |old| old.through).max(added.file.sst_seq),
+            through,
             index,
         }
         .into_view())
