@@ -580,6 +580,52 @@ fn assert_still_writable(engine: &Engine, compacted: &MidgeResult<()>) -> MidgeR
     Ok(())
 }
 
+/// Every SST in the cache directory and in the object store.
+fn stored_tables(cache: &Path, cloud: &Cloud) -> Vec<String> {
+    let local = std::fs::read_dir(cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut tables: Vec<String> = local
+        .chain(cloud.store.keys())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("sst"))
+        })
+        .collect();
+    tables.sort_unstable();
+    tables
+}
+
+#[test]
+fn should_remove_the_outputs_when_a_compaction_never_gets_its_turn() -> MidgeResult<()> {
+    // Arrange
+    let _scenario = fail::FailScenario::setup();
+    let cache = tempfile::tempdir()?;
+    let cloud = Cloud::new();
+    let (mut engine, release) = hold_upload_before_compaction(cache.path(), &cloud, 1)?;
+    let before = stored_tables(cache.path(), &cloud);
+    assert!(!before.is_empty());
+
+    // Act: the first attempt is withdrawn from the queue, and the second
+    // finds the queue still full.
+    let attempts = [engine.compact_all(), engine.compact_all()];
+
+    // Assert
+    assert!(
+        matches!(
+            attempts,
+            [Err(MidgeError::Timeout(_)), Err(MidgeError::Busy(_))]
+        ),
+        "{attempts:?}"
+    );
+    assert_eq!(stored_tables(cache.path(), &cloud), before);
+    release.send(()).unwrap();
+    assert_still_writable(&engine, &attempts[1])?;
+    engine.compact_all()?;
+    engine.shutdown(WAIT)
+}
+
 #[test]
 fn should_accept_writes_when_a_compaction_times_out_behind_a_held_upload() -> MidgeResult<()> {
     // Arrange

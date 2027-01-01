@@ -2,8 +2,9 @@
 //! the verified generation into a selected table.
 use super::super::{cache::PrivateFlushRead, history::CheckedWal, retirement::Cut, ControlStore};
 use super::{
-    tables::TableHandle, Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult,
-    OperationDeadline, ResourceBudget, Writer,
+    tables::{discard_withdrawn, TableHandle, Turn},
+    Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult, OperationDeadline,
+    ResourceBudget, Writer,
 };
 use crate::selection::{
     cache_authority::FamilyPin,
@@ -177,13 +178,24 @@ impl CloudFlushHandle {
         staged.deadline = on_staged();
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
         let publication = staged.deadline;
+        let installed = staged.installed.clone();
         let checked = self.check_staged(staged, memory, &publication)?;
         if let Some(scope) = &self.scope {
             scope.check("recovery checkpoint publication")?;
         }
-        let receipt = self.control.submit(&publication, |turn, reply| {
-            Command::Flush(Box::new(checked), turn, reply)
-        })?;
+        // The proofs' charge covers this copy. A retry builds new outputs.
+        let outputs = checked.outputs.clone();
+        let turn = Turn::default();
+        let receipt = self
+            .control
+            .submit(&publication, &turn, |turn, reply| {
+                Command::Flush(Box::new(checked), turn, reply)
+            })
+            .inspect_err(|_| {
+                if turn.withdraw() {
+                    discard_withdrawn(&installed, &outputs);
+                }
+            })?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::flush_worker::after_control_metadata_publication"
         );

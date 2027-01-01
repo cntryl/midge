@@ -638,12 +638,12 @@ impl Coordinator {
                     let result = self.writer.read_flush(&request, deadline);
                     let _ = reply.send(result);
                 }
-                Command::Flush(_, turn, _) if !turn.take() => {}
+                Command::Flush(_, turn, _) if !turn.start() => {}
                 Command::Flush(staged, _, reply) => {
                     let result = self.writer.publish_flush(*staged, deadline);
                     let _ = reply.send(result);
                 }
-                Command::Compact(_, turn, _) if !turn.take() => {}
+                Command::Compact(_, turn, _) if !turn.start() => {}
                 Command::Compact(staged, _, reply) => {
                     let result = self.writer.publish_compaction(&staged, deadline);
                     drop(staged);
