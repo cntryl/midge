@@ -137,7 +137,7 @@ fn should_exclude_rejected_write_when_stop_interrupts_retry() {
             retry_write_stall_observed(engine, family.id(), &stop, || {
                 attempts += 1;
                 stop.store(true, Ordering::Release);
-                Err(cntryl_midge::MidgeError::write_stall(
+                Err::<(), _>(cntryl_midge::MidgeError::write_stall(
                     cntryl_midge::WriteStallReason::Deferred,
                     "constructed rejection".into(),
                 ))
