@@ -867,7 +867,7 @@ mod tests {
         let router = ResponseRouter::new();
         let receiver = router.register(22, "ApplyTransaction");
         let commit = PendingCommit::new(
-            Confirmation::AtApplication,
+            crate::runtime::Confirmation::AtApplication,
             router.submitted_slot(),
             Box::new(Nothing),
         );
