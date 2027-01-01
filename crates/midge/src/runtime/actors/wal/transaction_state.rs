@@ -209,6 +209,7 @@ impl WalActor {
                     if !checked_keys.insert(dedupe_key) {
                         continue;
                     }
+                    state.ensure_conflict_history(*cf_id, start_sequence)?;
 
                     if let Some(latest_seq) = Self::latest_key_sequence(snapshots, *cf_id, key)? {
                         if latest_seq > start_sequence {
@@ -239,6 +240,7 @@ impl WalActor {
                     start_key,
                     end_key,
                 } => {
+                    state.ensure_conflict_history(*cf_id, start_sequence)?;
                     if let Some(latest_seq) = Self::any_range_sequence_after(
                         snapshots,
                         *cf_id,
@@ -306,6 +308,8 @@ impl WalActor {
                     assertion.cf_id
                 )));
             }
+
+            state.ensure_conflict_history(assertion.cf_id, start_sequence)?;
 
             if let Some(latest_seq) =
                 Self::latest_key_sequence(snapshots, assertion.cf_id, &assertion.key)?

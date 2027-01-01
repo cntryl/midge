@@ -62,6 +62,14 @@ Consume large scans incrementally to release each row's backing buffer as you go
 Collecting or retaining rows can reach the read allowance and return a resource
 limit.
 
+An in-memory database never flushes. Under memtable pressure it first drops
+superseded versions. If that is not enough and at least a quarter of a memtable
+is deleted, range-deleted or expired, it copies the rest into a new memtable.
+The copy runs on the runtime thread, so commits wait for it, and it needs room
+for both tables at once. A key deleted after the oldest open transaction began
+is kept until that transaction ends. Readers that still hold the old memtable
+keep it charged as retired, so long-lived readers can still stall writes.
+
 On persistent engines, transactions can batch spill writes while the resident
 transaction pool is occupied. Midge charges staging, run ownership, and reader
 buffers to the engine memory ledger. `local_storage_budget` bounds temporary

@@ -182,6 +182,9 @@ pub struct ColumnFamilyState {
     pub memtable: Arc<SkipListMemtable>,
     /// Last mutation visible to this runtime. Validation receipts never survive a restart.
     pub(crate) applied_revision: u64,
+    /// History at or below this sequence was dropped from the memtable, so a
+    /// transaction that started before it can no longer be checked.
+    pub(crate) reclaimed_floor: u64,
     /// Immutable memtables waiting to be flushed
     pub immutable_memtables: Vec<Arc<SkipListMemtable>>,
     /// Publication state for each immutable created by the flush actor.
@@ -217,6 +220,7 @@ impl ColumnFamilyState {
         Self {
             memtable: Arc::new(memtable),
             applied_revision: 0,
+            reclaimed_floor: 0,
             immutable_memtables: Vec::new(),
             immutable_flushes: Vec::new(),
             active_memtable_started_in_segment: 1,
@@ -1085,6 +1089,24 @@ impl RuntimeState {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
     ) -> Option<&mut ColumnFamilyState> {
         self.column_families.get_mut(&cf_id)
+    }
+
+    /// Refuse a conflict check that needs dropped history. Only a commit whose
+    /// caller already gave up, and so released its snapshot, can be that old.
+    pub(crate) fn ensure_conflict_history(
+        &self,
+        cf_id: u32,
+        start_sequence: u64,
+    ) -> MidgeResult<()> {
+        match self.get_cf(cf_id) {
+            Some(family) if start_sequence < family.reclaimed_floor => {
+                Err(MidgeError::WriteConflict(format!(
+                    "cannot check cf {cf_id} for conflicts: tx start {start_sequence} precedes reclaimed history at {}",
+                    family.reclaimed_floor
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn record_applied_transaction(&mut self, cf_id: u32, sequence: u64) {

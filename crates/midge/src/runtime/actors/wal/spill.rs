@@ -489,6 +489,10 @@ impl WalActor {
         op: &crate::runtime::TransactionOp,
         start_sequence: u64,
     ) -> MidgeResult<()> {
+        state.ensure_conflict_history(
+            crate::runtime::transaction_spill::op_cf_id(op),
+            start_sequence,
+        )?;
         match op {
             crate::runtime::TransactionOp::Put { cf_id, key, .. }
             | crate::runtime::TransactionOp::Delete { cf_id, key } => {

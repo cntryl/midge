@@ -1063,3 +1063,21 @@ fn commit_put(
     let results = actor.append_prepared_transactions(state, vec![prepared])?;
     Ok(results[0].last_sequence)
 }
+
+#[test]
+fn should_refuse_a_conflict_check_when_its_transaction_predates_reclaimed_history() {
+    // Arrange: only a commit whose caller gave up can be older than the floor.
+    let mut state = RuntimeState::new(PathBuf::from("reclaimed-floor"), true);
+    state.get_cf_mut(0).unwrap().reclaimed_floor = 10;
+
+    // Act
+    let abandoned = state.ensure_conflict_history(0, 9);
+    let pinned = state.ensure_conflict_history(0, 10);
+
+    // Assert
+    assert!(matches!(
+        abandoned,
+        Err(cntryl_midge_core::MidgeError::WriteConflict(_))
+    ));
+    assert!(pinned.is_ok());
+}
