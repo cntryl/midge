@@ -104,7 +104,7 @@ impl Cloud {
                 .object_store_for_testing(Arc::new(process.clone()))
                 .lease_clock_for_testing(Arc::new(self.clock.clone()))
                 .lease_ttl(Duration::from_mins(10))
-                .storage_io_timeout(storage_io_timeout)
+                .storage_io_timeout_for_testing(storage_io_timeout)
                 .shutdown_cloud_drain_timeout_for_testing(WAIT)
                 .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
                 .build()?,

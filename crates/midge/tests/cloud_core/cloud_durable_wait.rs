@@ -43,7 +43,7 @@ fn provider_builder(
     .object_store_for_testing(Arc::new(store.process()))
     .lease_clock_for_testing(Arc::new(clock.clone()))
     .lease_ttl(LEASE_TTL)
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
 }
 
 /// Every WAL object write lands only when the test lands it; everything else
@@ -90,7 +90,7 @@ fn should_return_buffered_commits_when_remote_publication_is_delayed() {
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let options = provider_builder(cache.path(), &store, &clock)
-        .transaction_memory_pool_size(8 * 1024)
+        .transaction_memory_pool_size_for_testing(8 * 1024)
         .build()
         .expect("provider options");
     let engine = Engine::open(options).expect("open");
@@ -125,7 +125,7 @@ fn should_keep_caller_chosen_acknowledgment_boundaries_when_cloud_transactions_m
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let options = provider_builder(cache.path(), &store, &clock)
-        .cloud_write_policy(CloudWritePolicy {
+        .cloud_write_policy_for_testing(CloudWritePolicy {
             wal_seal_max_flush_delay: Duration::from_mins(10),
             ..CloudWritePolicy::default()
         })
@@ -197,8 +197,8 @@ fn should_publish_buffered_cloud_spilled_writes_when_the_background_seal_is_due(
     let store = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let options = provider_builder(cache.path(), &store, &clock)
-        .transaction_memory_pool_size(8 * 1024)
-        .cloud_write_policy(CloudWritePolicy {
+        .transaction_memory_pool_size_for_testing(8 * 1024)
+        .cloud_write_policy_for_testing(CloudWritePolicy {
             wal_seal_max_pending_writes: 1,
             ..CloudWritePolicy::default()
         })
@@ -454,7 +454,7 @@ fn should_reject_cloud_frontier_queries_given_local_storage_when_called() {
     let dir = tempfile::tempdir().expect("dir");
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options"),
     )
@@ -481,7 +481,7 @@ fn should_return_increasing_assigned_sequences_given_local_writes_when_committed
     let dir = tempfile::tempdir().expect("dir");
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options"),
     )

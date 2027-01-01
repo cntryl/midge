@@ -33,10 +33,10 @@ fn settle_a_held_commit(payload: Payload, caller: Caller) -> MidgeResult<()> {
         Caller::GivesUp => Duration::from_secs(1),
     };
     let options = OpenOptions::local(directory.path())
-        .transaction_memory_pool_size(8 * 1024)
-        .background_compaction(false)
-        .storage_io_timeout(Duration::from_millis(900))
-        .runtime_response_timeout(response_timeout)
+        .transaction_memory_pool_size_for_testing(8 * 1024)
+        .background_compaction_for_testing(false)
+        .storage_io_timeout_for_testing(Duration::from_millis(900))
+        .runtime_response_timeout_for_testing(response_timeout)
         .build()?;
     let mut engine = Engine::open(options)?;
     let family = default_cf(&engine);

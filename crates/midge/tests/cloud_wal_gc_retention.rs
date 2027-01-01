@@ -15,7 +15,7 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "gc-retention")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .with_memtable_size_limit(1024 * 1024)
         .build()
         .unwrap();
@@ -67,7 +67,7 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
 
 fn options(root: &std::path::Path) -> cntryl_midge::OpenOptions {
     OpenOptions::cloud_simulated(root, "bucket", "gc-retention")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .with_memtable_size_limit(1024 * 1024)
         .build()
         .unwrap()
@@ -403,7 +403,7 @@ fn current_proof_options(
     .object_store_for_testing(std::sync::Arc::new(store.process()))
     .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
     .lease_ttl(Duration::from_secs(18))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .unwrap()
 }

@@ -43,8 +43,8 @@ fn should_keep_commit_cost_when_an_oversized_write_was_refused_in_memory_mode() 
     let options = OpenOptions::in_memory()
         .memory_budget(crate::MemoryBudget::Bytes(512 * 1024 * 1024))
         .with_memtable_size_limit(32 * 1024 * 1024)
-        .with_memtable_flush_threshold(32 * 1024 * 1024)
-        .transaction_memory_pool_size(300 * 1024 * 1024)
+        .memtable_flush_threshold_for_testing(32 * 1024 * 1024)
+        .transaction_memory_pool_size_for_testing(300 * 1024 * 1024)
         .build()?;
     let engine = Engine::open(options)?;
     commit_keys(&engine, 0, 20, KEYS / 20)?;

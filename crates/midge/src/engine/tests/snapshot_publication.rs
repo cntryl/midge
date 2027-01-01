@@ -66,7 +66,7 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let cf_id = engine.create_column_family("ordered")?.id();
@@ -118,7 +118,7 @@ fn should_preserve_the_recovered_floor_when_a_live_family_misses_the_cache() -> 
     // Arrange
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut writer = Engine::open(options.clone())?;
     let cf_id = writer.create_column_family("recovered")?.id();
@@ -297,7 +297,7 @@ fn should_allocate_one_read_snapshot_when_committing_one_of_one_hundred_families
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let mut families = vec![engine
@@ -365,7 +365,7 @@ fn should_capture_only_the_live_generation_during_family_recreation() -> MidgeRe
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let old_family = engine.create_column_family("racing-generation")?;
@@ -442,7 +442,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let old_family = engine.create_column_family("recreated")?;
@@ -490,7 +490,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
 fn local_engine(directory: &tempfile::TempDir) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )
 }

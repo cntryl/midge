@@ -131,7 +131,7 @@ fn hot_key_flush_case(ctx: &mut StressContext, rewrites: u32) {
         let directory = tempfile::tempdir().expect("hot-key workspace");
         let options = OpenOptions::local(directory.path())
             .with_memtable_size_limit(MEMTABLE)
-            .with_memtable_flush_threshold(MEMTABLE)
+            .memtable_flush_threshold_for_testing(MEMTABLE)
             .build()
             .expect("hot-key options");
         let mut engine = Engine::open(options).expect("open hot-key engine");

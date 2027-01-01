@@ -413,12 +413,12 @@ fn should_preserve_snapshot_isolation_when_spill_pressure_is_released() {
         .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
         .local_storage_budget(LOCAL_STORAGE_BYTES)
         .with_memtable_size_limit(256 * 1024)
-        .with_memtable_flush_threshold(256 * 1024)
-        .transaction_memory_pool_size(TRANSACTION_POOL_BYTES)
+        .memtable_flush_threshold_for_testing(256 * 1024)
+        .transaction_memory_pool_size_for_testing(TRANSACTION_POOL_BYTES)
         .ttl_clock(clock.clone())
-        .background_compaction(false)
-        .storage_io_timeout(Duration::from_secs(2))
-        .runtime_response_timeout(Duration::from_secs(10))
+        .background_compaction_for_testing(false)
+        .storage_io_timeout_for_testing(Duration::from_secs(2))
+        .runtime_response_timeout_for_testing(Duration::from_secs(10))
         .build()
         .unwrap();
     let engine = Engine::open(options.clone()).unwrap();

@@ -21,7 +21,7 @@ fn options(path: &Path, store: &SimulatedObjectStore) -> MidgeResult<OpenOptions
         ),
     )
     .object_store_for_testing(Arc::new(store.process()))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
 }
 

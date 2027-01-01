@@ -126,7 +126,7 @@ fn should_reject_scan_given_start_above_end_when_queried() {
     let directory = tempfile::tempdir().expect("database directory");
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options"),
     )
@@ -225,7 +225,7 @@ fn should_match_sequence_ordered_model_given_concurrent_writers_when_reads_obser
     let engine = Arc::new(
         Engine::open(
             OpenOptions::local(directory.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .ttl_clock(Arc::clone(&ttl_clock) as Arc<dyn Clock>)
                 .filesystem_for_testing(root)
                 .build()

@@ -16,7 +16,7 @@ const KEYS: usize = 12;
 fn options(named: &Path, device: &CrashDevice) -> OpenOptions {
     let root: Arc<dyn Fs> = Arc::new(device.fs());
     OpenOptions::local(named)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(root)
         .build()
         .expect("options")

@@ -25,7 +25,7 @@ fn options(cache: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -
     .object_store_for_testing(Arc::new(store.process()))
     .lease_clock_for_testing(Arc::new(clock.clone()))
     .lease_ttl(Duration::from_secs(60))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .expect("provider options")
 }

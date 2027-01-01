@@ -7,7 +7,7 @@ fn should_preserve_local_data_when_timed_startup_completes() {
     let directory = tempfile::tempdir().unwrap();
     let options = || {
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .open_timeout(Duration::from_secs(5))
             .build()
             .unwrap()

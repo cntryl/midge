@@ -203,7 +203,7 @@ impl Campaign {
             .config
             .mode
             .open_builder(self.named.path(), &self.view)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(self.config.lease_ttl())
             .lease_clock_for_testing(Arc::new(self.clock.clone()))
             .filesystem_for_testing(root);
@@ -211,7 +211,7 @@ impl Campaign {
         let builder = builder.fast_cloud_retries_for_testing();
         #[cfg(feature = "failpoints")]
         let builder = if self.publication.is_some() {
-            builder.compaction_concurrency(2)
+            builder.compaction_concurrency_for_testing(2)
         } else {
             builder
         };

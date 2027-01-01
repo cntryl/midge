@@ -1959,8 +1959,8 @@ const PARTIAL_SPILL_CHILD: &str = "MIDGE_PARTIAL_SPILL_FLUSH_CHILD";
 #[cfg(feature = "failpoints")]
 fn partial_spill_options(path: &std::path::Path) -> crate::OpenOptions {
     crate::OpenOptions::local(path)
-        .transaction_memory_pool_size(1024)
-        .background_compaction(false)
+        .transaction_memory_pool_size_for_testing(1024)
+        .background_compaction_for_testing(false)
         .build()
         .expect("partial spill options")
 }
@@ -2189,9 +2189,9 @@ fn should_exit_after_rejecting_writes_beside_large_partly_applied_family_in_chil
     };
     let path = PathBuf::from(path);
     let options = crate::OpenOptions::local(&path)
-        .transaction_memory_pool_size(1024)
-        .with_memtable_flush_threshold(PARTIAL_SPILL_STALL_THRESHOLD)
-        .background_compaction(false)
+        .transaction_memory_pool_size_for_testing(1024)
+        .memtable_flush_threshold_for_testing(PARTIAL_SPILL_STALL_THRESHOLD)
+        .background_compaction_for_testing(false)
         .build()
         .expect("stall options");
     let mut engine = crate::Engine::open(options).expect("open spill writer");

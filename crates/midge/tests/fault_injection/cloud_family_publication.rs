@@ -37,9 +37,9 @@ fn should_publish_cloud_family_catalog_when_committed_ddl_response_times_out() {
     for drop_family in [false, true] {
         let temp = tempfile::tempdir().expect("temp dir");
         let options = OpenOptions::cloud_simulated(temp.path(), "ddl-timeout", "catalog/")
-            .background_compaction(false)
-            .storage_io_timeout(Duration::from_millis(900))
-            .runtime_response_timeout(Duration::from_secs(1))
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(Duration::from_secs(1))
             .build()
             .expect("cloud options");
         let engine = Engine::open(options.clone()).expect("open cloud engine");

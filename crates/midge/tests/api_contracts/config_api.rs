@@ -122,7 +122,7 @@ fn should_reject_transaction_pool_given_override_exceeds_total_budget() {
     // Act
     let error = OpenOptions::in_memory()
         .memory_budget(MemoryBudget::Bytes(1024))
-        .transaction_memory_pool_size(1025)
+        .transaction_memory_pool_size_for_testing(1025)
         .build()
         .expect_err("oversized pool must fail");
 
@@ -137,7 +137,7 @@ fn should_preserve_storage_io_timeout_given_valid_override() {
 
     // Act
     let opts = OpenOptions::in_memory()
-        .storage_io_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
         .build()
         .expect("build options");
 
@@ -152,7 +152,7 @@ fn should_preserve_runtime_response_timeout_given_valid_override() {
 
     // Act
     let opts = OpenOptions::in_memory()
-        .runtime_response_timeout(timeout)
+        .runtime_response_timeout_for_testing(timeout)
         .build()
         .expect("build options");
 
@@ -167,7 +167,7 @@ fn should_derive_runtime_response_timeout_above_storage_timeout_when_not_overrid
 
     // Act
     let opts = OpenOptions::in_memory()
-        .storage_io_timeout(storage_timeout)
+        .storage_io_timeout_for_testing(storage_timeout)
         .build()
         .expect("derive coherent runtime deadline");
 
@@ -182,8 +182,8 @@ fn should_reject_runtime_response_timeout_when_not_above_storage_timeout() {
 
     // Act
     let error = OpenOptions::in_memory()
-        .storage_io_timeout(timeout)
-        .runtime_response_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
+        .runtime_response_timeout_for_testing(timeout)
         .build()
         .expect_err("runtime response timeout must enclose storage I/O");
 
@@ -202,7 +202,7 @@ fn should_reject_zero_storage_io_timeout_when_building() {
 
     // Act
     let error = OpenOptions::in_memory()
-        .storage_io_timeout(Duration::ZERO)
+        .storage_io_timeout_for_testing(Duration::ZERO)
         .build()
         .expect_err("zero timeout must fail");
 
@@ -217,7 +217,7 @@ fn should_reject_sub_millisecond_storage_io_timeout_when_building() {
 
     // Act
     let error = OpenOptions::in_memory()
-        .storage_io_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
         .build()
         .expect_err("sub-millisecond timeout cannot be represented by cloud providers");
 
@@ -568,7 +568,7 @@ fn should_clone_options_preserving_all_settings_given_configured_opts_when_cloni
     let original = OpenOptions::in_memory()
         .goal(Goal::Throughput)
         .workload(WorkloadProfile::WriteHeavy)
-        .runtime_response_timeout(Duration::from_secs(45))
+        .runtime_response_timeout_for_testing(Duration::from_secs(45))
         .build()
         .expect("build options");
 

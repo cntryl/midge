@@ -11,8 +11,8 @@ fn should_resume_admission_when_the_l0_publisher_is_released() -> MidgeResult<()
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
         .memory_budget(cntryl_midge::MemoryBudget::Bytes(64 * 1024 * 1024))
-        .compaction_concurrency(1)
-        .background_compaction(true)
+        .compaction_concurrency_for_testing(1)
+        .background_compaction_for_testing(true)
         .build()?;
     let trigger = options.l0_compaction_trigger();
     let mut engine = Engine::open(options)?;
@@ -86,7 +86,7 @@ fn should_reject_before_wal_when_l0_pressure_recovery_is_held() {
     let dir = tempfile::tempdir().unwrap();
     let options = || {
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap()
     };

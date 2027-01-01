@@ -21,7 +21,7 @@ fn should_keep_the_same_verified_table_when_reopening_populated_format_eleven() 
     // Arrange
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let family = engine.get_column_family("default").unwrap();

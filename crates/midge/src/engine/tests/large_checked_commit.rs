@@ -12,7 +12,7 @@ fn open(directory: &std::path::Path, transaction_pool: Option<usize>) -> MidgeRe
     let mut options =
         OpenOptions::local(directory).memory_budget(crate::MemoryBudget::Bytes(512 * 1024 * 1024));
     if let Some(bytes) = transaction_pool {
-        options = options.transaction_memory_pool_size(bytes);
+        options = options.transaction_memory_pool_size_for_testing(bytes);
     }
     Engine::open(options.build()?)
 }

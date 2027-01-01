@@ -182,9 +182,9 @@ impl RetryFixture {
                 inner: objects.process(),
                 gate: Arc::clone(&gate),
             }))
-            .background_compaction(false)
-            .storage_io_timeout(storage_io)
-            .runtime_response_timeout(runtime_response);
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(storage_io)
+            .runtime_response_timeout_for_testing(runtime_response);
         if let Some(cache) = &cache {
             builder = builder.filesystem_for_testing(Arc::new(cache.fs()));
         }

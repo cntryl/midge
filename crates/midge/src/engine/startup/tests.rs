@@ -432,7 +432,7 @@ fn should_fail_closed_when_shared_lease_authority_is_deleted() -> MidgeResult<()
     // Arrange
     let dir = tempfile::tempdir()?;
     let options = crate::OpenOptions::cloud_simulated(dir.path(), "bucket", "epoch-floor")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     crate::Engine::open(options.clone())?.shutdown(Duration::from_secs(10))?;
     let retained = [

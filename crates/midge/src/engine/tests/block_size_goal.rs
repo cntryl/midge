@@ -29,7 +29,7 @@ fn should_write_the_reported_block_size_when_the_goal_changes() {
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::local(directory.path())
             .goal(goal)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let block_size = u64::try_from(options.block_size()).unwrap();

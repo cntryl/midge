@@ -96,7 +96,7 @@ impl Process {
         let root: Arc<dyn Fs> = Arc::new(self.device.fs());
         let lost_lease = Arc::clone(&self.lost_lease);
         builder
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
             .lease_clock_for_testing(Arc::new(self.clock.clone()))
             .startup_observer_for_testing(self.epoch.clone())

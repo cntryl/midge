@@ -115,8 +115,8 @@ impl Storage {
         };
         Engine::open(
             options
-                .transaction_memory_pool_size(8 * 1024)
-                .background_compaction(false)
+                .transaction_memory_pool_size_for_testing(8 * 1024)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     }

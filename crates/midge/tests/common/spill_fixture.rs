@@ -42,8 +42,8 @@ pub fn open_local(path: &Path, transaction_pool_bytes: usize) -> Engine {
     Engine::open(
         OpenOptions::local(path)
             .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-            .transaction_memory_pool_size(transaction_pool_bytes)
-            .background_compaction(false)
+            .transaction_memory_pool_size_for_testing(transaction_pool_bytes)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local options"),
     )

@@ -8,7 +8,7 @@ const UNLINK: &str = "midge::cloud::before_local_wal_unlink";
 
 fn options(root: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(root, "local-copy", "gc-proof")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
 }

@@ -25,7 +25,7 @@ fn should_publish_bounded_ssts_when_default_cloud_memtables_outgrow_whole_body_u
             .memory_budget(MemoryBudget::Bytes(MEMORY))
             .goal(Goal::Throughput)
             .workload(WorkloadProfile::WriteHeavy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
     };
     let opts = options()?;
@@ -81,7 +81,7 @@ fn should_keep_every_row_for_an_open_reader_when_a_cloud_flush_writes_several_ta
         .memory_budget(MemoryBudget::Bytes(256 * MIB))
         .goal(Goal::Throughput)
         .workload(WorkloadProfile::WriteHeavy)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let rows = u32::try_from((options.memtable_size_limit() * 2).div_ceil(ROW)).unwrap();
     let engine = Engine::open(options)?;

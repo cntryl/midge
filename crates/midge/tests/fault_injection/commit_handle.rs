@@ -16,9 +16,9 @@ const UPLOAD: &str = "midge::cloud::before_wal_upload";
 fn open(path: &Path) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::cloud_simulated(path, "bucket", "commit-handle")
-            .background_compaction(false)
-            .runtime_response_timeout(HANG_LIMIT)
-            .storage_io_timeout(Duration::from_secs(30))
+            .background_compaction_for_testing(false)
+            .runtime_response_timeout_for_testing(HANG_LIMIT)
+            .storage_io_timeout_for_testing(Duration::from_secs(30))
             .build()?,
     )
 }
@@ -296,8 +296,8 @@ fn should_keep_submission_order_when_an_earlier_commit_is_still_checking() -> Mi
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
-            .runtime_response_timeout(HANG_LIMIT)
+            .background_compaction_for_testing(false)
+            .runtime_response_timeout_for_testing(HANG_LIMIT)
             .build()?,
     )?;
     let family = default_cf(&engine);

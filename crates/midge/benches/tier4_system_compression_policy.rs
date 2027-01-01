@@ -182,7 +182,7 @@ fn execute_workload(shape: RecordShape, goal: Goal) -> WorkloadOutcome {
         OpenOptions::local(temp.path())
             .goal(goal)
             .workload(WorkloadProfile::WriteHeavy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build compression-policy benchmark options"),
     )

@@ -59,7 +59,7 @@ fn should_populate_every_exercised_histogram_given_local_workload_when_metrics_r
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -129,7 +129,7 @@ fn should_record_one_compaction_duration_per_compaction_given_overlapping_ssts_w
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )

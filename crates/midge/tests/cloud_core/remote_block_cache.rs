@@ -47,7 +47,7 @@ fn provider_options(cache: &Path, store: &SimulatedObjectStore) -> OpenOptions {
     .object_store_for_testing(Arc::new(store.process()))
     // About 1 MiB of block cache under 4 MiB of published data.
     .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .expect("provider options")
 }
@@ -256,7 +256,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         .object_store_for_testing(Arc::new(store.process()))
         .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
         .local_storage_budget(LOCAL_BUDGET)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("provider options")
     };
@@ -356,7 +356,7 @@ fn should_preserve_the_local_copy_when_remote_sst_damage_is_detected() {
     )
     .object_store_for_testing(Arc::new(store.process()))
     .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .expect("strict options");
 

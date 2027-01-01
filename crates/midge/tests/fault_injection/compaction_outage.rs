@@ -47,10 +47,10 @@ impl Fixture {
             .object_store_for_testing(Arc::new(self.store.process()))
             .lease_clock_for_testing(Arc::new(self.clock.clone()))
             .lease_ttl(Duration::from_mins(1))
-            .storage_io_timeout(Duration::from_secs(2))
+            .storage_io_timeout_for_testing(Duration::from_secs(2))
             // Only an explicit call may merge, so no phase is reached early.
-            .background_compaction(false)
-            .runtime_response_timeout(answer_within)
+            .background_compaction_for_testing(false)
+            .runtime_response_timeout_for_testing(answer_within)
             .build()
             .expect("build simulated cloud options"),
         )

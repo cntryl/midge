@@ -79,7 +79,7 @@ fn should_bound_local_files_when_a_database_restarts_between_compactions() -> Mi
     let open = || {
         Engine::open(
             OpenOptions::local(directory.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     };
@@ -281,7 +281,7 @@ fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> Midge
             OpenOptions::cloud_simulated(cache, "bucket", "db")
                 .object_store_for_testing(Arc::new(objects.process()))
                 .memory_budget(MemoryBudget::Bytes(24 * 1024 * 1024))
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     };
@@ -319,7 +319,7 @@ fn cloud_options(
 ) -> MidgeResult<OpenOptions> {
     OpenOptions::cloud_simulated(cache, "bucket", "db")
         .object_store_for_testing(std::sync::Arc::new(objects.process()))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
 }
 
@@ -436,8 +436,8 @@ fn leased(cache: &std::path::Path, clock: &SimulatedClock) -> cntryl_midge::Open
     OpenOptions::cloud_simulated(cache, "bucket", "db")
         .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
         .lease_ttl(LEASE)
-        .lease_clock_skew_tolerance(Duration::from_millis(100))
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(Duration::from_millis(100))
+        .background_compaction_for_testing(false)
 }
 
 fn open_writer(

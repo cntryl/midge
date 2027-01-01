@@ -51,7 +51,7 @@ pub fn fill_memory() -> FullMemory {
     let options = OpenOptions::in_memory()
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
         .with_memtable_size_limit(THRESHOLD)
-        .with_memtable_flush_threshold(THRESHOLD)
+        .memtable_flush_threshold_for_testing(THRESHOLD)
         .build()
         .expect("memory options");
     let engine = Engine::open(options).expect("open");

@@ -25,7 +25,7 @@ mod configured;
 
 fn options(path: &Path) -> MidgeResult<OpenOptions> {
     OpenOptions::cloud_simulated(path, "shared", "db")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
 }
 

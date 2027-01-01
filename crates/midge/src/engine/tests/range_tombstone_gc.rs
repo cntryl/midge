@@ -5,7 +5,7 @@ fn should_reclaim_covered_history_after_snapshot_release() -> MidgeResult<()> {
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let cf = engine.get_column_family("default").expect("default CF");

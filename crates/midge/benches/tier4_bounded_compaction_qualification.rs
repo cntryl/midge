@@ -197,10 +197,10 @@ fn options(path: &Path, base_records: u64) -> MidgeResult<OpenOptions> {
         .memory_budget(MemoryBudget::Bytes(4 * 1024 * 1024 * 1024))
         .with_memtable_size_limit(256 * 1024 * 1024)
         .target_sst_size_for_testing(qualification_target_sst_size(base_records))
-        .runtime_response_timeout(Duration::from_hours(4))
+        .runtime_response_timeout_for_testing(Duration::from_hours(4))
         .lease_ttl(Duration::from_secs(2))
-        .lease_clock_skew_tolerance(Duration::ZERO)
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
+        .background_compaction_for_testing(false)
         .build()
 }
 

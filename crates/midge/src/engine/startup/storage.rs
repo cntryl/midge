@@ -380,7 +380,7 @@ mod shared_simulated_authority_tests {
             OpenOptions::cloud_simulated(path, "shared", "takeover")
                 .object_store_for_testing(Arc::clone(&backend))
                 .lease_clock_for_testing(Arc::new(clock.clone()))
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .build()
         };
         let mut predecessor = Engine::open(options(first_cache.path())?)?;

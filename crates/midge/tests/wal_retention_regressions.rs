@@ -17,7 +17,7 @@ fn retire_history(pin: Pin) -> Root {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("database");
     let options = OpenOptions::cloud_simulated(&database, "audit", "retention")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();

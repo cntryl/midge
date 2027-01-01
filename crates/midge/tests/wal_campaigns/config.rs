@@ -69,7 +69,7 @@ impl Mode {
         let cloud = |builder: OpenOptionsBuilder| {
             builder
                 .object_store_for_testing(Arc::new(store.clone()))
-                .cloud_write_policy(CloudWritePolicy {
+                .cloud_write_policy_for_testing(CloudWritePolicy {
                     wal_seal_max_pending_writes: SEAL_EVERY_WRITES,
                     ..CloudWritePolicy::default()
                 })

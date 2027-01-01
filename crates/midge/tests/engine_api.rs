@@ -756,9 +756,9 @@ mod engine_ttl {
         Engine::open(
             builder
                 .ttl_clock(clock)
-                .background_compaction(opts.enable_compaction)
+                .background_compaction_for_testing(opts.enable_compaction)
                 .with_memtable_size_limit(opts.memtable_size)
-                .with_memtable_flush_threshold(opts.memtable_size)
+                .memtable_flush_threshold_for_testing(opts.memtable_size)
                 .build()
                 .expect("TTL fixture options"),
         )
@@ -1090,7 +1090,7 @@ mod engine_ttl {
         let spilled = Engine::open(
             OpenOptions::local(spill_dir.path())
                 .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-                .transaction_memory_pool_size(12 * 1024)
+                .transaction_memory_pool_size_for_testing(12 * 1024)
                 .ttl_clock(clock.clone())
                 .build()
                 .expect("build spill options"),
@@ -1150,7 +1150,7 @@ mod engine_ttl {
         let spilled = Engine::open(
             OpenOptions::local(spill_dir.path())
                 .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-                .transaction_memory_pool_size(32 * 1024)
+                .transaction_memory_pool_size_for_testing(32 * 1024)
                 .ttl_clock(clock.clone())
                 .build()
                 .expect("build spill options"),
@@ -1246,7 +1246,7 @@ mod engine_ttl {
         let mut engine = Engine::open(
             OpenOptions::local(directory.path())
                 .ttl_clock(clock.clone())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -1292,7 +1292,7 @@ mod engine_ttl {
         let reopened = Engine::open(
             OpenOptions::local(directory.path())
                 .ttl_clock(clock)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build reopen options"),
         )

@@ -182,10 +182,10 @@ impl Attempt {
 fn options(path: &Path) -> Result<OpenOptions, String> {
     OpenOptions::local(path)
         .memory_budget(MemoryBudget::Bytes(512 * 1024 * 1024))
-        .transaction_memory_pool_size(32 * 1024 * 1024)
+        .transaction_memory_pool_size_for_testing(32 * 1024 * 1024)
         .with_memtable_size_limit(MEMTABLE_BYTES)
-        .with_memtable_flush_threshold(MEMTABLE_BYTES)
-        .background_compaction(true)
+        .memtable_flush_threshold_for_testing(MEMTABLE_BYTES)
+        .background_compaction_for_testing(true)
         .build()
         .map_err(|error| error.to_string())
 }

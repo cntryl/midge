@@ -33,7 +33,7 @@ fn run_stage(
 ) -> MidgeResult<()> {
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .with_memtable_flush_threshold(512 * 1024)
+        .memtable_flush_threshold_for_testing(512 * 1024)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let families = (0..=hot_families)

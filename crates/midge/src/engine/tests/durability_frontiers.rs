@@ -11,7 +11,7 @@ fn should_read_durability_frontiers_while_full_metrics_response_is_held() -> Mid
     let scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::cloud_simulated(directory.path(), "frontier-snapshot", "db")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options)?;
     let column_family = engine.get_column_family("default").expect("default family");

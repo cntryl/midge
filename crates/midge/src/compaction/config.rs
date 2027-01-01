@@ -30,6 +30,7 @@ impl OpenCompactionConfig {
         }
     }
 
+    #[cfg(any(feature = "internal-testing", test))]
     pub(crate) fn set_background_enabled(&mut self, enabled: bool) {
         self.background_enabled = enabled;
     }

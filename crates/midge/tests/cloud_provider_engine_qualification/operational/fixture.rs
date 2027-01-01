@@ -135,13 +135,13 @@ impl Campaign {
         .memory_budget(MemoryBudget::Bytes(bytes * 8 + 256 * 1024 * 1024))
         .local_storage_budget(self.profile.wal_bytes * 8 + 256 * 1024 * 1024)
         .with_memtable_size_limit(bytes * 4)
-        .with_memtable_flush_threshold(bytes * 4)
-        .cloud_write_policy(CloudWritePolicy {
+        .memtable_flush_threshold_for_testing(bytes * 4)
+        .cloud_write_policy_for_testing(CloudWritePolicy {
             eventual_flush_segment_gap: u64::MAX,
             ..CloudWritePolicy::default()
         })
-        .lease_clock_skew_tolerance(Duration::ZERO)
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
+        .background_compaction_for_testing(false)
         .build()
         .expect("backlog writer options");
         let engine = Engine::open(options).expect("initialize native cloud metadata");
@@ -207,14 +207,14 @@ impl Campaign {
         .local_storage_budget(self.profile.local_bytes)
         .with_memtable_size_limit(usize::try_from(target).expect("memtable target"))
         .target_sst_size_for_testing(usize::try_from(target).expect("SST target"))
-        .lease_clock_skew_tolerance(Duration::ZERO);
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO);
         let options = builder.clone().build().expect("campaign engine options");
         let timeout = Duration::from_secs(self.profile.timeout_seconds);
         if timeout <= options.runtime_response_timeout() {
             return options;
         }
         builder
-            .runtime_response_timeout(timeout)
+            .runtime_response_timeout_for_testing(timeout)
             .build()
             .expect("campaign request timeout")
     }

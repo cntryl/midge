@@ -33,8 +33,8 @@ mod transaction_spill {
         let local_budget = 1024 * 1024;
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "typed-metrics")
             .local_storage_budget(local_budget)
-            .transaction_memory_pool_size(8 * 1024)
-            .background_compaction(false)
+            .transaction_memory_pool_size_for_testing(8 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options).expect("engine");
@@ -193,8 +193,8 @@ mod cloud_eventual_flush {
         let _scenario = fail::FailScenario::setup();
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "pending-metrics")
-            .cloud_write_policy(buffered_cloud_policy())
-            .background_compaction(false)
+            .cloud_write_policy_for_testing(buffered_cloud_policy())
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options).unwrap();
@@ -507,9 +507,9 @@ mod cloud_local_disk_admission {
             let mut builder =
                 OpenOptions::cloud_simulated(directory.path(), "bucket", "bounded-commits")
                     .local_storage_budget(1024 * 1024)
-                    .background_compaction(false);
+                    .background_compaction_for_testing(false);
             if let Some(pool) = spill_pool {
-                builder = builder.transaction_memory_pool_size(pool);
+                builder = builder.transaction_memory_pool_size_for_testing(pool);
             }
             let options = builder.build().expect("options");
             let mut engine = Engine::open(options.clone()).expect("open");
@@ -574,9 +574,9 @@ mod cloud_local_disk_admission {
             let mut builder =
                 OpenOptions::cloud_simulated(directory.path(), "bucket", "oversized-atomic")
                     .local_storage_budget(1024 * 1024)
-                    .background_compaction(false);
+                    .background_compaction_for_testing(false);
             if let Some(pool) = spill_pool {
-                builder = builder.transaction_memory_pool_size(pool);
+                builder = builder.transaction_memory_pool_size_for_testing(pool);
             }
             let mut engine = Engine::open(builder.build().expect("options")).expect("open");
             let cf = engine.create_column_family("data").expect("column family");
@@ -841,7 +841,7 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(path, "bucket", "stalled-wal-retirement")
             .local_storage_budget(limit)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -978,7 +978,7 @@ mod cloud_many_families {
         let path = directory.path();
         let options = OpenOptions::cloud_simulated(path, "bucket", "compaction-staging")
             .local_storage_budget(1024 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -1064,8 +1064,8 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(path, "bucket", "overlapping-flushes")
             .local_storage_budget(limit)
-            .flush_concurrency(2)
-            .background_compaction(false)
+            .flush_concurrency_for_testing(2)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -1158,7 +1158,7 @@ mod cloud_many_families {
         let options =
             OpenOptions::cloud_simulated(directory.path(), "bucket", "wal-rotation-budget")
                 .local_storage_budget(256 * 1024)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -1227,8 +1227,8 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(db_path, "bucket", "many-small-families")
             .local_storage_budget(limit)
-            .flush_concurrency(2)
-            .background_compaction(false)
+            .flush_concurrency_for_testing(2)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("engine");
@@ -1300,7 +1300,7 @@ mod cloud_small_memory {
         let budget = 8 * 1024 * 1024;
         let options = OpenOptions::cloud_simulated(database, "bucket", "small-memory")
             .memory_budget(MemoryBudget::Bytes(budget))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("small cloud options");
         let mut engine = Engine::open(options.clone()).expect("seed engine");
@@ -1360,7 +1360,7 @@ mod commit_and_flush_order {
             let directory = tempfile::tempdir().expect("database directory");
             let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "commit-order")
                 .local_storage_budget(1024 * 1024)
-                .transaction_memory_pool_size(memory_pool)
+                .transaction_memory_pool_size_for_testing(memory_pool)
                 .build()
                 .expect("options");
             let mut engine = Engine::open(options).expect("engine");

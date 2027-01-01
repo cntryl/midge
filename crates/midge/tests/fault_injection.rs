@@ -310,7 +310,7 @@ mod failure_injection {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let reopened = loop {
             let options = OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("local options");
             match Engine::open(options) {
@@ -475,7 +475,7 @@ mod failure_injection {
         // the previously recorded floor instead of discarding synced data.
         let reopened = Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build strict recovery options"),
         )
@@ -1282,7 +1282,7 @@ mod failure_injection {
         let device = CrashDevice::new();
         let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "failed-scratch")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .filesystem_for_testing(Arc::new(device.fs()))
             .object_store_for_testing(Arc::new(objects.process()))
             .build()
@@ -1369,7 +1369,7 @@ mod failure_injection {
         let device = CrashDevice::new();
         let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "partition-sync")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .filesystem_for_testing(Arc::new(device.fs()))
             .object_store_for_testing(Arc::new(objects.process()))
@@ -1468,7 +1468,7 @@ mod failure_injection {
         let root = directory.path();
         let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
         let options = OpenOptions::cloud_simulated(root, "bucket", "replaced-flush")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
             .build()
             .unwrap();
@@ -1533,7 +1533,7 @@ mod failure_injection {
         let temp_dir = TempDir::new().expect("temp dir");
         let engine = Engine::open(
             OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "retry-prefix")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -1715,7 +1715,7 @@ mod failure_injection {
             Engine::open(
                 OpenOptions::local(path)
                     .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .build()
                     .unwrap(),
             )
@@ -2245,7 +2245,7 @@ mod failure_injection {
         let open_cloud = || {
             Engine::open(
                 OpenOptions::cloud_simulated(db_path, "test-bucket", "compaction-cleanup")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .target_sst_size_for_testing(64)
                     .build()
                     .expect("build simulated cloud options"),
@@ -2300,7 +2300,7 @@ mod failure_injection {
         let open_cloud = || {
             Engine::open(
                 OpenOptions::cloud_simulated(db_path, "test-bucket", "partial-mirror")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .target_sst_size_for_testing(64)
                     .build()
                     .expect("build simulated cloud options"),
@@ -2387,7 +2387,7 @@ mod failure_injection {
         let temp = TempDir::new().unwrap();
         let path = temp.path();
         let options = OpenOptions::cloud_simulated(path, "bucket", "drop-replacement")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let engine = Engine::open(options.clone()).unwrap();
@@ -2448,7 +2448,7 @@ mod failure_injection {
         let db_path = temp_dir.path();
         let cloud_options = || {
             OpenOptions::cloud_simulated(db_path, "test-bucket", "guarded-compaction-cleanup")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build simulated cloud options")
         };
@@ -2519,7 +2519,7 @@ mod failure_injection {
         let open_cloud = || {
             Engine::open(
                 OpenOptions::cloud_simulated(db_path, "test-bucket", "dropped-cf-cleanup")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .build()
                     .expect("build simulated cloud options"),
             )
@@ -2580,7 +2580,7 @@ mod failure_injection {
         // profile would publish only three in its first L0 batch.
         let options = OpenOptions::local(temp_dir.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build four-input promotion");
         assert_eq!(options.l0_compaction_trigger(), 4);
@@ -2631,7 +2631,7 @@ mod failure_injection {
         assert_eq!(report.intent_entries_loaded, 0);
         let reopened = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         );
@@ -2707,7 +2707,7 @@ mod failure_injection {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
         let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "intent-before-upload")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .build()
             .expect("build simulated cloud options");
@@ -2920,7 +2920,7 @@ mod failure_injection {
     fn open_local_engine(db_path: &Path) -> Engine {
         Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -2930,7 +2930,7 @@ mod failure_injection {
     fn open_local_engine_with_target(db_path: &Path, target_sst_size: usize) -> Engine {
         Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .target_sst_size_for_testing(target_sst_size)
                 .build()
                 .expect("build small-target options"),
@@ -3261,7 +3261,7 @@ mod failure_injection {
         let temp = TempDir::new().expect("tempdir");
         let options = || {
             OpenOptions::local(temp.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options")
         };
@@ -3308,9 +3308,9 @@ mod failure_injection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
-            .storage_io_timeout(std::time::Duration::from_millis(900))
-            .runtime_response_timeout(std::time::Duration::from_secs(1))
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(std::time::Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(std::time::Duration::from_secs(1))
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -3394,9 +3394,9 @@ mod failure_injection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
-            .storage_io_timeout(std::time::Duration::from_millis(900))
-            .runtime_response_timeout(std::time::Duration::from_secs(1))
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(std::time::Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(std::time::Duration::from_secs(1))
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -3487,8 +3487,8 @@ mod failure_injection {
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
                 .goal(cntryl_midge::Goal::Economy)
-                .background_compaction(false)
-                .write_backpressure(cntryl_midge::WriteBackpressureConfig {
+                .background_compaction_for_testing(false)
+                .write_backpressure_for_testing(cntryl_midge::WriteBackpressureConfig {
                     pending_compaction_hard_limit: Some(2),
                     ..Default::default()
                 })
@@ -4320,7 +4320,7 @@ mod chaos_real {
     fn child_local_deferred_checkpoint(db_path: &Path) {
         let engine = Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -4383,7 +4383,7 @@ mod chaos_real {
     fn child_local_forced_checkpoint_failure(db_path: &Path) {
         let engine = Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -4919,7 +4919,7 @@ mod chaos_intent_log {
 
         let engine = Engine::open(
             OpenOptions::local(&db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5045,7 +5045,7 @@ mod chaos_intent_log {
         Engine::open(
             OpenOptions::local(db_path)
                 .lease_clock_for_testing(std::sync::Arc::new(clock))
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5495,7 +5495,7 @@ mod chaos_compaction {
             OpenOptions::local(db_path)
                 .goal(cntryl_midge::Goal::Economy)
                 .lease_clock_for_testing(std::sync::Arc::new(clock))
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5529,8 +5529,8 @@ mod background_flush_pipeline {
             Engine::open(
                 OpenOptions::local(temp_dir.path())
                     .with_memtable_size_limit(512 * 1024)
-                    .with_memtable_flush_threshold(128 * 1024)
-                    .background_compaction(false)
+                    .memtable_flush_threshold_for_testing(128 * 1024)
+                    .background_compaction_for_testing(false)
                     .build()
                     .expect("build options"),
             )
@@ -5683,8 +5683,8 @@ mod background_flush_pipeline {
         Engine::open(
             OpenOptions::local(temp_dir.path())
                 .with_memtable_size_limit(512 * 1024)
-                .with_memtable_flush_threshold(512 * 1024)
-                .background_compaction(false)
+                .memtable_flush_threshold_for_testing(512 * 1024)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5865,8 +5865,8 @@ mod background_flush_pipeline {
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(128 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(128 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build options");
         let engine = Arc::new(Engine::open(options.clone()).expect("open engine"));
@@ -5961,8 +5961,8 @@ mod background_flush_pipeline {
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(128 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(128 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -6380,9 +6380,9 @@ mod shutdown_orchestration {
     ) -> cntryl_midge::OpenOptions {
         OpenOptions::cloud_simulated(db_path, "shutdown-bucket", "shutdown/")
             .lease_clock_for_testing(Arc::new(clock))
-            .drop_transaction_wait_timeout(Duration::from_millis(20))
-            .background_compaction(false)
-            .cloud_write_policy(CloudWritePolicy {
+            .drop_transaction_wait_timeout_for_testing(Duration::from_millis(20))
+            .background_compaction_for_testing(false)
+            .cloud_write_policy_for_testing(CloudWritePolicy {
                 eventual_flush_segment_gap: 128,
                 wal_seal_min_segment_bytes: usize::MAX,
                 wal_seal_max_flush_delay: Duration::from_mins(1),
@@ -6445,7 +6445,7 @@ mod compaction_snapshot_publication {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -6544,7 +6544,7 @@ mod compaction_snapshot_publication {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -7398,7 +7398,7 @@ mod transaction_crash_boundaries {
     fn open_local_engine_with_transaction_pool(db_path: &Path, pool_bytes: usize) -> Engine {
         Engine::open(
             OpenOptions::local(db_path)
-                .transaction_memory_pool_size(pool_bytes)
+                .transaction_memory_pool_size_for_testing(pool_bytes)
                 .build()
                 .expect("build options"),
         )
@@ -8871,7 +8871,7 @@ mod cloud_persistence_hardening {
         .object_store_for_testing(Arc::new(store.process()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_mins(2))
-        .storage_io_timeout(Duration::from_secs(2))
+        .storage_io_timeout_for_testing(Duration::from_secs(2))
     }
 
     fn refuse_wal_uploads(store: &SimulatedObjectStore) {
@@ -9111,7 +9111,7 @@ mod cloud_remote_sst_compaction_recovery {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "changed-private-partition")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .build()
             .unwrap();
@@ -9193,7 +9193,7 @@ mod cloud_remote_sst_compaction_recovery {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "changed-partition")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .build()
             .unwrap();
@@ -9286,7 +9286,7 @@ mod cloud_remote_sst_compaction_recovery {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "replaced-private-scratch")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -9381,7 +9381,7 @@ mod cloud_remote_sst_compaction_recovery {
         let directory = tempfile::tempdir().expect("database directory");
         let options =
             OpenOptions::cloud_simulated(directory.path(), "bucket", "corrupt-local-orphan")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -9471,7 +9471,7 @@ mod cloud_remote_sst_compaction_recovery {
         let directory = tempfile::tempdir().expect("database directory");
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "orphan-retry")
             .local_storage_budget(1024 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -9591,7 +9591,7 @@ mod engine_gc_cloud {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let db_path = temp_dir.path();
         let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-delete-fail")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build simulated cloud options");
         let l0_batch_size = options.l0_compaction_trigger();
@@ -9816,7 +9816,7 @@ mod external_adopter_smoke {
         let db_path = temp_dir.path();
         let mut engine = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -10211,7 +10211,7 @@ mod hybrid_storage {
         let temp_dir = test_temp_dir();
         let budget_bytes = 8 * 1024 * 1024; // Admit the flush so this test reaches the failed provider.
         let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-            .with_simulated_cloud_local_storage_budget(budget_bytes)
+            .local_storage_budget(budget_bytes)
             .build()
             .expect("build options");
         let mut engine = Engine::open(opts.clone()).expect("open cloud-simulated engine");
@@ -10576,7 +10576,7 @@ mod storage_verification_hardening {
 
     fn cloud_options(path: &Path) -> OpenOptions {
         OpenOptions::cloud_simulated(path, "bucket", "lost-barrier")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("cloud options")
     }

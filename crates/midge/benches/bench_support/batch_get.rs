@@ -18,7 +18,7 @@ pub fn run(ctx: &mut StressContext, profile: &str, builder: OpenOptionsBuilder, 
     let persistent = profile != "memory_warm";
     let options = builder
         .memory_budget(MemoryBudget::Bytes(256 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();

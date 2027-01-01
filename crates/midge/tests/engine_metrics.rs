@@ -11,7 +11,7 @@ use std::time::Duration;
 fn open(path: &std::path::Path) -> Engine {
     Engine::open(
         OpenOptions::local(path)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options"),
     )

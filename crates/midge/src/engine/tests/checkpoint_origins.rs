@@ -52,7 +52,7 @@ fn should_attribute_cloud_shutdown_flush_when_acknowledged_rows_remain_active() 
         // Arrange: actual strict-ack cloud rows stay below the normal threshold.
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::cloud_simulated(directory.path(), "accounting", "shutdown")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .with_memtable_size_limit(8 * 1024 * 1024)
             .build()
             .unwrap();
@@ -115,7 +115,7 @@ fn should_attribute_compaction_publication_when_overlapping_local_inputs_are_rew
         // rather than a metadata-only promotion of disjoint immutable inputs.
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .with_memtable_size_limit(8 * 1024 * 1024)
             .build()
             .unwrap();
@@ -219,7 +219,7 @@ fn should_reject_the_accounting_window_when_a_durably_staged_flush_cannot_select
         let clock = SimulatedClock::new();
         let options = |device: &CrashDevice| {
             OpenOptions::local(directory.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .build()

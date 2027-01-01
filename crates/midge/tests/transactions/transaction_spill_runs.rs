@@ -407,7 +407,7 @@ fn should_return_resource_limit_when_memory_mode_exhausts_transaction_pool() {
     let mut engine = Engine::open(
         OpenOptions::in_memory()
             .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-            .transaction_memory_pool_size(8 * 1024)
+            .transaction_memory_pool_size_for_testing(8 * 1024)
             .build()
             .expect("build memory options"),
     )

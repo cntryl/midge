@@ -23,8 +23,8 @@ fn should_preserve_explicit_maintenance_workers_when_cpu_allocation_is_fractiona
     // Arrange
     let builder = OpenOptions::in_memory()
         .cpu_budget_millicores(250)
-        .flush_concurrency(3)
-        .compaction_concurrency(2);
+        .flush_concurrency_for_testing(3)
+        .compaction_concurrency_for_testing(2);
 
     // Act
     let options = builder.build()?;
@@ -71,7 +71,7 @@ fn should_allow_shorter_startup_budget_when_storage_has_a_larger_io_cap() {
     let io = Duration::from_secs(2);
     // Act
     let options = OpenOptions::in_memory()
-        .storage_io_timeout(io)
+        .storage_io_timeout_for_testing(io)
         .open_timeout(startup)
         .build()
         .expect("independent startup and per-I/O budgets");
@@ -123,7 +123,7 @@ fn should_apply_storage_io_timeout_to_local_open_options() {
 
     // Act
     let options = OpenOptions::local("unused-local-timeout-path")
-        .storage_io_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
         .build()
         .expect("local options");
 
@@ -597,7 +597,7 @@ fn should_preserve_explicit_memtable_limits_when_both_are_set() {
     // Act
     let opts = OpenOptions::in_memory()
         .with_memtable_size_limit(size_limit)
-        .with_memtable_flush_threshold(flush_threshold)
+        .memtable_flush_threshold_for_testing(flush_threshold)
         .build()
         .expect("build options");
 
@@ -614,7 +614,7 @@ fn should_reject_zero_memtable_overrides_when_building() {
     // Act
     let result = OpenOptions::in_memory()
         .with_memtable_size_limit(0)
-        .with_memtable_flush_threshold(0)
+        .memtable_flush_threshold_for_testing(0)
         .build();
 
     // Assert
@@ -629,7 +629,7 @@ fn should_reject_flush_threshold_exceeding_size_limit_given_both_explicit_overri
     // Act
     let result = OpenOptions::in_memory()
         .with_memtable_size_limit(1024)
-        .with_memtable_flush_threshold(2048)
+        .memtable_flush_threshold_for_testing(2048)
         .build();
 
     // Assert
@@ -672,7 +672,7 @@ fn should_reject_zero_transaction_memory_pool_size_when_building() {
 
     // Act
     let result = OpenOptions::in_memory()
-        .transaction_memory_pool_size(0)
+        .transaction_memory_pool_size_for_testing(0)
         .build();
 
     // Assert
@@ -705,7 +705,11 @@ fn should_reject_degenerate_cloud_write_policy_given_zero_fields_when_building()
     // Act
     let results: Vec<_> = invalid_policies
         .into_iter()
-        .map(|policy| OpenOptions::in_memory().cloud_write_policy(policy).build())
+        .map(|policy| {
+            OpenOptions::in_memory()
+                .cloud_write_policy_for_testing(policy)
+                .build()
+        })
         .collect();
 
     // Assert
@@ -925,7 +929,7 @@ fn should_clone_options() {
         .goal(Goal::Throughput)
         .workload(WorkloadProfile::WriteHeavy)
         .with_memtable_size_limit(16 * 1024 * 1024)
-        .transaction_memory_pool_size(2 * 1024 * 1024);
+        .transaction_memory_pool_size_for_testing(2 * 1024 * 1024);
 
     // Act
     let cloned = original.clone();
@@ -970,7 +974,7 @@ fn should_reject_clock_skew_tolerance_larger_than_lease_ttl() {
 
     // Act
     let result = OpenOptions::in_memory()
-        .lease_clock_skew_tolerance(tolerance)
+        .lease_clock_skew_tolerance_for_testing(tolerance)
         .build();
 
     // Assert
@@ -986,7 +990,7 @@ fn should_allow_explicit_lease_profile() {
     // Act
     let options = OpenOptions::in_memory()
         .lease_ttl(ttl)
-        .lease_clock_skew_tolerance(skew)
+        .lease_clock_skew_tolerance_for_testing(skew)
         .build()
         .expect("valid lease timing profile");
 
@@ -1023,7 +1027,7 @@ fn should_reject_cloud_lease_ttl_too_short_to_ever_renew() {
     );
     let result = OpenOptions::cloud("/tmp/midge-cloud-ttl", location)
         .lease_ttl(ttl)
-        .lease_clock_skew_tolerance(Duration::from_secs(1))
+        .lease_clock_skew_tolerance_for_testing(Duration::from_secs(1))
         .build();
 
     // Assert
@@ -1058,7 +1062,7 @@ fn should_reject_explicit_skew_tolerance_when_it_exceeds_ttl() {
     // Act
     let result = OpenOptions::local("/tmp/midge-ttl-skew")
         .lease_ttl(ttl)
-        .lease_clock_skew_tolerance(Duration::from_secs(11))
+        .lease_clock_skew_tolerance_for_testing(Duration::from_secs(11))
         .build();
 
     // Assert
@@ -1118,7 +1122,7 @@ fn should_reject_storage_io_timeout_when_providers_cannot_represent_it() {
 
     // Act
     let built = OpenOptions::cloud_simulated(directory.path(), "bucket", "timeout")
-        .storage_io_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
         .build();
 
     // Assert
@@ -1136,7 +1140,7 @@ fn should_accept_writes_when_storage_io_timeout_is_the_longest_allowed() -> Midg
     let longest = Duration::from_millis(u64::MAX);
     let build = |timeout| {
         OpenOptions::cloud_simulated(directory.path(), "bucket", "timeout")
-            .storage_io_timeout(timeout)
+            .storage_io_timeout_for_testing(timeout)
             .build()
     };
 

@@ -16,7 +16,7 @@ use std::sync::Arc;
 fn served_options(named: &std::path::Path, served: &std::path::Path) -> OpenOptions {
     let root: Arc<dyn Fs> = Arc::new(RealFs::new(served).expect("served root"));
     OpenOptions::local(named)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(root)
         .build()
         .expect("open options")
@@ -73,7 +73,7 @@ fn should_recover_synced_write_when_injected_root_is_in_memory() {
     let named = tempfile::tempdir().expect("named directory");
     let root: Arc<dyn Fs> = Arc::new(MockFs::new());
     let options = OpenOptions::local(named.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(root.clone())
         .build()
         .expect("open options");
@@ -203,7 +203,7 @@ fn should_recover_compacted_data_when_injected_root_is_in_memory() {
     let named = tempfile::tempdir().expect("named directory");
     let root: Arc<dyn Fs> = Arc::new(MockFs::new());
     let options = OpenOptions::local(named.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(root)
         .build()
         .expect("open options");
@@ -296,7 +296,7 @@ fn should_serve_cloud_simulated_database_when_every_store_is_injected() {
     let root: Arc<dyn Fs> = Arc::new(MockFs::new());
     let store = Arc::new(MockCloudBackend::new());
     let options = OpenOptions::cloud_simulated(named.path(), "bucket", "injected")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(root)
         .object_store_for_testing(store.clone())
         .build()
@@ -318,7 +318,7 @@ fn should_keep_simulated_cloud_under_served_root_when_root_is_injected() {
     let served = tempfile::tempdir().expect("served directory");
     let root: Arc<dyn Fs> = Arc::new(RealFs::new(served.path()).expect("served root"));
     let options = OpenOptions::cloud_simulated(named.path(), "bucket", "served")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(root)
         .build()
         .expect("open options");
@@ -404,7 +404,7 @@ fn should_serve_cloud_database_when_every_store_is_injected() {
         named.path(),
         cntryl_midge::CloudStorageLocation::new(provider, "injected/"),
     )
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .filesystem_for_testing(root)
     .object_store_for_testing(store.clone())
     .build()
@@ -433,7 +433,7 @@ fn should_serve_cloud_database_when_running_on_simulated_storage() {
         named.path(),
         cntryl_midge::CloudStorageLocation::new(provider, "simulated/"),
     )
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .filesystem_for_testing(root)
     .object_store_for_testing(Arc::new(store.clone()))
     .build()
@@ -548,7 +548,7 @@ fn should_keep_sst_effects_inside_the_simulated_store_when_compacting() {
     // Arrange: provider objects and private cache files have separate roots.
     let directory = tempfile::tempdir().expect("cache directory");
     let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "sst-layout")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("open options");
     {
@@ -608,8 +608,8 @@ fn should_spill_transaction_into_injected_root_when_pool_is_small() {
     let named = tempfile::tempdir().expect("named directory");
     let memory = Arc::new(MockFs::new());
     let options = OpenOptions::local(named.path())
-        .background_compaction(false)
-        .transaction_memory_pool_size(4 * 1024)
+        .background_compaction_for_testing(false)
+        .transaction_memory_pool_size_for_testing(4 * 1024)
         .filesystem_for_testing(memory.clone())
         .build()
         .expect("open options");
@@ -662,7 +662,7 @@ fn should_remove_orphaned_spill_runs_when_opening_from_injected_root() {
     let named = tempfile::tempdir().expect("named directory");
     let memory = Arc::new(MockFs::new());
     let options = OpenOptions::local(named.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(memory.clone())
         .build()
         .expect("open options");
@@ -711,9 +711,9 @@ fn recover_every_power_loss(
     let options = |device: &CrashDevice| {
         let root: Arc<dyn Fs> = Arc::new(device.fs());
         OpenOptions::local(named.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
-            .lease_clock_skew_tolerance(std::time::Duration::ZERO)
+            .lease_clock_skew_tolerance_for_testing(std::time::Duration::ZERO)
             .lease_clock_for_testing(Arc::new(clock.clone()))
             .filesystem_for_testing(root)
             .build()
@@ -836,7 +836,7 @@ fn should_not_read_unrelated_tables_when_publishing_a_local_flush() {
     let named = tempfile::tempdir().expect("named directory");
     let device = CrashDevice::new();
     let options = OpenOptions::local(named.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(Arc::new(device.fs()))
         .build()
         .expect("open options");

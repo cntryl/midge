@@ -465,9 +465,9 @@ impl Harness {
     fn options(&self) -> OpenOptions {
         let root: Arc<dyn Fs> = Arc::new(self.device.fs());
         OpenOptions::local(self.directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
-            .lease_clock_skew_tolerance(Duration::ZERO)
+            .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(self.lease_clock.clone()))
             .ttl_clock(Arc::clone(&self.ttl_clock) as Arc<dyn Clock>)
             .filesystem_for_testing(root)

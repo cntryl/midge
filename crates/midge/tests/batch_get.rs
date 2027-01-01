@@ -21,7 +21,7 @@ fn should_match_point_reads_when_batches_cross_chunks_and_snapshot_sources() -> 
     let clock = Arc::new(TestClock(AtomicU64::new(100_000)));
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .ttl_clock(clock.clone())
             .build()?,
     )?;
@@ -110,7 +110,7 @@ fn should_match_point_reads_when_a_transaction_spills_and_then_stages_overrides(
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .transaction_memory_pool_size(64 * 1024)
+            .transaction_memory_pool_size_for_testing(64 * 1024)
             .build()?,
     )?;
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;

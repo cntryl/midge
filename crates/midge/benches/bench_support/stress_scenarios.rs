@@ -1432,9 +1432,11 @@ fn stress_memory_and_workers(builder: OpenOptionsBuilder) -> OpenOptionsBuilder 
         .memory_budget(MemoryBudget::Auto)
         .workload(WorkloadProfile::default())
         .with_memtable_size_limit(8 * 1024 * 1024)
-        .with_memtable_flush_threshold(4 * 1024 * 1024);
+        .memtable_flush_threshold_for_testing(4 * 1024 * 1024);
     if let Ok(workers) = std::env::var("MIDGE_STRESS_COMPACTION_WORKERS") {
-        builder.compaction_concurrency(workers.parse().expect("positive compaction worker count"))
+        builder.compaction_concurrency_for_testing(
+            workers.parse().expect("positive compaction worker count"),
+        )
     } else {
         builder
     }
@@ -1461,7 +1463,7 @@ fn cloud_options(path: &Path, backend: &str, namespace: &str, object_prefix: &st
         path,
         CloudStorageLocation::new(provider, object_prefix.to_string()),
     )
-    .cloud_write_policy(cloud_write_policy);
+    .cloud_write_policy_for_testing(cloud_write_policy);
     stress_memory_and_workers(builder)
         .build()
         .expect("build Sqrzl stress options")

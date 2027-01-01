@@ -899,12 +899,12 @@ fn should_preserve_partitioned_compaction_across_local_reopen() -> MidgeResult<(
     // Act
     let result = assert_partitioned_compaction_engine_round_trip(|| {
         OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .with_memtable_size_limit(64 * 1024)
             // This qualifies partitioned output and recovery rather than the
             // response deadline. Hosted Windows runners can share disk load
             // with other test processes during the manual compaction.
-            .runtime_response_timeout(Duration::from_mins(3))
+            .runtime_response_timeout_for_testing(Duration::from_mins(3))
             .build()
     });
 
@@ -920,13 +920,13 @@ fn should_preserve_partitioned_compaction_across_simulated_cloud_reopen() -> Mid
     // Act
     let result = assert_partitioned_compaction_engine_round_trip(|| {
         OpenOptions::cloud_simulated(temp_dir.path(), "partitioned-bucket", "partitioned-prefix")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .with_memtable_size_limit(64 * 1024)
             // This is a multi-output durability qualification, not a response
             // deadline test. Windows hosted runners can execute it alongside
             // the intentionally large compaction resource proof, so retain a
             // bounded but explicit allowance for that filesystem contention.
-            .runtime_response_timeout(Duration::from_mins(3))
+            .runtime_response_timeout_for_testing(Duration::from_mins(3))
             .build()
     });
 
@@ -1077,7 +1077,7 @@ fn should_reject_predecessor_writes_when_successor_maintains_and_restarts() -> M
             };
             builder
                 .lease_ttl(Duration::from_mins(10))
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .build()
         };

@@ -106,7 +106,7 @@ impl Default for MidgeOptions {
 }
 
 impl MidgeOptions {
-    pub fn transaction_memory_pool_size(mut self, bytes: usize) -> Self {
+    pub fn transaction_memory_pool_size_for_testing(mut self, bytes: usize) -> Self {
         self.transaction_memory_pool_bytes = Some(bytes);
         self
     }
@@ -116,7 +116,7 @@ impl MidgeOptions {
         self
     }
 
-    pub fn with_simulated_cloud_local_storage_budget(mut self, bytes: u64) -> Self {
+    pub fn local_storage_budget(mut self, bytes: u64) -> Self {
         self.simulated_cloud_local_storage_budget_bytes = Some(bytes);
         self
     }
@@ -160,17 +160,17 @@ impl MidgeOptions {
             .memory_budget(MemoryBudget::Auto)
             .workload(WorkloadProfile::default())
             .goal(Goal::default())
-            .background_compaction(self.enable_compaction)
+            .background_compaction_for_testing(self.enable_compaction)
             .with_memtable_size_limit(self.memtable_size)
-            .with_memtable_flush_threshold(self.memtable_size);
+            .memtable_flush_threshold_for_testing(self.memtable_size);
         if let Some(bytes) = self.transaction_memory_pool_bytes {
-            open_opts = open_opts.transaction_memory_pool_size(bytes);
+            open_opts = open_opts.transaction_memory_pool_size_for_testing(bytes);
         }
         if let Some(policy) = self.cloud_write_policy.clone() {
-            open_opts = open_opts.cloud_write_policy(policy);
+            open_opts = open_opts.cloud_write_policy_for_testing(policy);
         }
         if let Some(bytes) = self.simulated_cloud_local_storage_budget_bytes {
-            open_opts = open_opts.with_simulated_cloud_local_storage_budget(bytes);
+            open_opts = open_opts.local_storage_budget(bytes);
         }
         #[cfg(feature = "failpoints")]
         if let Some(timeout) = self.shutdown_cloud_drain_timeout {

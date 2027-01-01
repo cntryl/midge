@@ -29,7 +29,7 @@ fn reopen_after_crash(path: &std::path::Path) -> MidgeResult<crate::Engine> {
     crate::Engine::open(
         crate::OpenOptions::local(path)
             .lease_clock_for_testing(Arc::new(clock))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )
 }

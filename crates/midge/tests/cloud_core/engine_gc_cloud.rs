@@ -13,7 +13,7 @@ fn should_reopen_compacted_cloud_data_when_retired_inputs_are_missing() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let db_path = temp_dir.path();
     let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-orphan-objects")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("build simulated cloud options");
     let mut engine = Engine::open(options.clone()).expect("open simulated cloud engine");

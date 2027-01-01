@@ -59,7 +59,7 @@ fn should_preserve_every_flushed_row_when_manifest_checkpoints_advance_through_c
         } else {
             OpenOptions::local(directory.path())
         }
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();

@@ -131,7 +131,7 @@ fn should_allocate_under_twice_the_payload_when_committing_a_buffered_batch() {
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
         .with_memtable_size_limit(64 << 20)
-        .with_memtable_flush_threshold(64 << 20)
+        .memtable_flush_threshold_for_testing(64 << 20)
         .build()
         .expect("options");
     let engine = Engine::open(options).expect("engine");

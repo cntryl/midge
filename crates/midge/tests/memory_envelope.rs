@@ -41,7 +41,7 @@ fn should_reclaim_overwrites_after_the_last_in_memory_snapshot_drops() {
         OpenOptions::in_memory()
             .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(512 * 1024)
+            .memtable_flush_threshold_for_testing(512 * 1024)
             .build()
             .unwrap(),
     )
@@ -80,8 +80,8 @@ fn verify_pinned_flush_admission(options: cntryl_midge::OpenOptionsBuilder, poli
         options
             .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(512 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(512 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -175,7 +175,7 @@ fn should_recover_long_bound_cloud_metadata_at_32_mib() {
             "long-metadata",
         )
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
     };
@@ -299,7 +299,7 @@ fn should_scan_overlapping_long_indexes_at_32_mib() {
         .goal(Goal::Throughput)
         .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
     };
@@ -458,7 +458,7 @@ fn should_reuse_a_wide_sst_block_during_point_reads() {
         OpenOptions::local(directory.path())
             .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
             .with_memtable_size_limit(512 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -627,7 +627,7 @@ fn should_read_small_entries_when_compaction_has_merged_their_files() {
     let engine = Engine::open(
         OpenOptions::local(path.path())
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )

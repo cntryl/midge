@@ -90,8 +90,8 @@ fn open_fixture_engine(
     let options = OpenOptions::cloud_simulated(&database, "flush-fixture", "actual-publication/")
         .memory_budget(MemoryBudget::Bytes(128 * 1024 * 1024))
         .with_memtable_size_limit(4 * 1024 * 1024)
-        .with_memtable_flush_threshold(2 * 1024 * 1024)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(2 * 1024 * 1024)
+        .background_compaction_for_testing(false)
         .build()
         .expect("build actual simulated-cloud fixture options");
     let engine = Engine::open(options).expect("open actual simulated-cloud fixture");

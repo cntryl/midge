@@ -61,7 +61,7 @@ fn key(index: usize) -> Vec<u8> {
 fn open_point_fixture(temp_dir: &TempDir) -> (Engine, cntryl_midge::ColumnFamilyHandle) {
     let engine = Engine::open(
         OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local options"),
     )

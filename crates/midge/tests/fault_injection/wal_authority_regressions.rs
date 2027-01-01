@@ -45,9 +45,9 @@ fn options(case: &Case, root: &Path) -> OpenOptions {
         root,
         CloudStorageLocation::new(CloudProviderConfig::sqrzl_s3(&case.bucket), &case.prefix),
     )
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .lease_ttl(Duration::from_secs(18))
-    .lease_clock_skew_tolerance(Duration::ZERO)
+    .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
     .build()
     .unwrap()
 }
@@ -212,9 +212,9 @@ const BEFORE_REBASE: &str = "midge::startup::after_cache_takeover_before_rebase"
 
 fn substitute_options(root: &Path, clock: SimulatedClock) -> OpenOptions {
     OpenOptions::cloud_simulated(root, "audit", "substitute")
-        .background_compaction(false)
-        .runtime_response_timeout(Duration::from_secs(5))
-        .storage_io_timeout(Duration::from_secs(2))
+        .background_compaction_for_testing(false)
+        .runtime_response_timeout_for_testing(Duration::from_secs(5))
+        .storage_io_timeout_for_testing(Duration::from_secs(2))
         .lease_ttl(SUBSTITUTE_LEASE_TTL)
         .lease_clock_for_testing(Arc::new(clock))
         .build()

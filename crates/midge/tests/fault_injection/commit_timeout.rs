@@ -10,9 +10,9 @@ fn should_keep_a_queued_commit_charged_after_its_caller_times_out() {
     let _scenario = fail::FailScenario::setup();
     let mut engine = Engine::open(
         OpenOptions::in_memory()
-            .transaction_memory_pool_size(96 * 1024)
-            .storage_io_timeout(Duration::from_millis(500))
-            .runtime_response_timeout(Duration::from_secs(1))
+            .transaction_memory_pool_size_for_testing(96 * 1024)
+            .storage_io_timeout_for_testing(Duration::from_millis(500))
+            .runtime_response_timeout_for_testing(Duration::from_secs(1))
             .build()
             .unwrap(),
     )
@@ -81,8 +81,8 @@ fn should_keep_the_writer_open_when_a_commit_times_out_before_the_wal_queue() {
         let directory = tempfile::tempdir().unwrap();
         let options = || {
             OpenOptions::local(directory.path())
-                .transaction_memory_pool_size(pool_size)
-                .background_compaction(false)
+                .transaction_memory_pool_size_for_testing(pool_size)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap()
         };
@@ -142,11 +142,11 @@ fn should_classify_commit_timeout_as_outcome_unknown_given_admitted_write_when_r
     let dir = tempfile::tempdir().unwrap();
     let options = || {
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             // The fsync budget starts after the pause, so it only has to cover
             // one real fsync; keep it as wide as the response budget allows.
-            .storage_io_timeout(Duration::from_millis(900))
-            .runtime_response_timeout(Duration::from_millis(1000))
+            .storage_io_timeout_for_testing(Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(Duration::from_millis(1000))
             .build()
             .unwrap()
     };
@@ -206,7 +206,7 @@ fn should_report_outcome_unknown_when_event_loop_panics_after_transaction_wal_sy
     let dir = tempfile::tempdir().unwrap();
     let options = || {
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap()
     };
@@ -265,7 +265,7 @@ fn should_not_report_a_definite_refusal_when_a_stall_refuses_the_seal_of_an_appl
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "refusal", "refused-after-apply")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )

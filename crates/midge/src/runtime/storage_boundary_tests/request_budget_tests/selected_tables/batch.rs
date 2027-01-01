@@ -288,7 +288,7 @@ fn cloud_engine(fixture: &Fixture, clock: SimulatedClock) -> MidgeResult<Engine>
             ),
         )
         .object_store_for_testing(fixture.backend())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .lease_clock_for_testing(Arc::new(clock))
         .build()?,
     )

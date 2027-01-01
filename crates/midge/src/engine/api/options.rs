@@ -735,36 +735,52 @@ impl OpenOptionsBuilder {
     }
 
     /// Bound concurrent compaction owners and reusable compute workers.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn compaction_concurrency(mut self, workers: usize) -> Self {
+    pub fn compaction_concurrency_for_testing(mut self, workers: usize) -> Self {
         self.compaction_concurrency = Some(workers);
         self
     }
 
     /// Bound concurrent flush pipelines across distinct column families.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn flush_concurrency(mut self, workers: usize) -> Self {
+    pub fn flush_concurrency_for_testing(mut self, workers: usize) -> Self {
         self.flush_concurrency = Some(workers);
         self
     }
     /// Configure caller-side slowdown and shared background output throttling.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn write_backpressure(mut self, config: crate::config::WriteBackpressureConfig) -> Self {
+    pub fn write_backpressure_for_testing(
+        mut self,
+        config: crate::config::WriteBackpressureConfig,
+    ) -> Self {
         self.write_backpressure = config;
         self
     }
     /// Configure leveled-compaction level sizing. A store already holding SSTs at
     /// level `max_levels` or deeper refuses to open.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn compaction_levels(mut self, config: crate::config::CompactionLevelConfig) -> Self {
+    pub fn compaction_levels_for_testing(
+        mut self,
+        config: crate::config::CompactionLevelConfig,
+    ) -> Self {
         self.compaction_levels = config;
         self
     }
     /// Bound how long dropping an Engine retains client-owned transactions.
     /// After this window they return Fenced. Admitted workers still drain
     /// before lease release, which can take longer for blocked storage I/O.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn drop_transaction_wait_timeout(mut self, timeout: Duration) -> Self {
+    pub fn drop_transaction_wait_timeout_for_testing(mut self, timeout: Duration) -> Self {
         self.drop_transaction_wait_timeout = timeout;
         self
     }
@@ -854,15 +870,19 @@ impl OpenOptionsBuilder {
     }
 
     /// Override the runtime memtable flush threshold in bytes.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn with_memtable_flush_threshold(mut self, bytes: usize) -> Self {
+    pub fn memtable_flush_threshold_for_testing(mut self, bytes: usize) -> Self {
         self.memtable.flush_threshold = Some(bytes);
         self
     }
 
     /// Override the shared transaction-memory-pool allocation.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn transaction_memory_pool_size(mut self, bytes: usize) -> Self {
+    pub fn transaction_memory_pool_size_for_testing(mut self, bytes: usize) -> Self {
         self.memtable.transaction_pool_size = Some(bytes);
         self
     }
@@ -875,8 +895,10 @@ impl OpenOptionsBuilder {
     }
 
     /// Set the cloud write policy.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn cloud_write_policy(mut self, policy: CloudWritePolicy) -> Self {
+    pub fn cloud_write_policy_for_testing(mut self, policy: CloudWritePolicy) -> Self {
         self.cloud.set_policy(policy);
         self
     }
@@ -885,8 +907,10 @@ impl OpenOptionsBuilder {
     /// Critical L0 pressure still triggers compaction to restore write admission,
     /// including while the engine is running. Ingest mode retains its explicit
     /// prohibition on concurrent compaction.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn background_compaction(mut self, enabled: bool) -> Self {
+    pub fn background_compaction_for_testing(mut self, enabled: bool) -> Self {
         self.compaction.set_background_enabled(enabled);
         self
     }
@@ -916,8 +940,10 @@ impl OpenOptionsBuilder {
     ///
     /// Allowed are 1 millisecond to `u64::MAX` milliseconds, the longest
     /// deadline a provider request can carry.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn storage_io_timeout(mut self, timeout: Duration) -> Self {
+    pub fn storage_io_timeout_for_testing(mut self, timeout: Duration) -> Self {
         self.io_timeouts.storage = timeout;
         self
     }
@@ -927,9 +953,26 @@ impl OpenOptionsBuilder {
     /// This enclosing deadline must be greater than [`Self::storage_io_timeout`]
     /// so a provider callback can exhaust its own budget before the runtime
     /// response wait expires.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn runtime_response_timeout(mut self, timeout: Duration) -> Self {
+    pub fn runtime_response_timeout_for_testing(mut self, timeout: Duration) -> Self {
         self.io_timeouts.runtime_response = Some(timeout);
+        self
+    }
+
+    /// Set how long one operation may take, 60 seconds by default.
+    ///
+    /// A commit, flush or other call that misses it returns an error, which
+    /// for a commit may be [`MidgeError::OutcomeUnknown`]. One storage request
+    /// gets half of it, so a slow request fails before the call that needs it.
+    /// Allowed are 2 milliseconds to `u64::MAX` milliseconds.
+    #[must_use]
+    pub fn operation_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeouts = IoTimeouts {
+            storage: timeout / 2,
+            runtime_response: Some(timeout),
+        };
         self
     }
 
@@ -1096,8 +1139,10 @@ impl OpenOptionsBuilder {
     /// taken over. Values are bounded by the configured lease TTL. When unset
     /// it is half the lease TTL, which tolerates ordinary NTP or VM clock
     /// correction.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn lease_clock_skew_tolerance(mut self, tolerance: Duration) -> Self {
+    pub fn lease_clock_skew_tolerance_for_testing(mut self, tolerance: Duration) -> Self {
         self.lease.clock_skew_tolerance = Some(tolerance);
         self
     }
@@ -1145,15 +1190,6 @@ impl OpenOptionsBuilder {
     pub fn local_storage_budget(mut self, bytes: u64) -> Self {
         self.cloud.local_storage_budget_bytes = Some(bytes);
         self
-    }
-
-    /// Override the cloud local storage budget for compatibility with older
-    /// simulation tests. Prefer [`Self::local_storage_budget`].
-    #[cfg(feature = "internal-testing")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_simulated_cloud_local_storage_budget(self, bytes: u64) -> Self {
-        self.local_storage_budget(bytes)
     }
 
     fn validate_open_timeout(&self) -> MidgeResult<()> {

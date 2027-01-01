@@ -215,9 +215,9 @@ fn execute_system_workload() -> SystemOutcome {
     let temp = tempfile::tempdir().expect("create strict system benchmark database");
     let options = OpenOptions::local(temp.path())
         // Keep L0 draining throughout the sustained concurrent ingest.
-        .background_compaction(true)
+        .background_compaction_for_testing(true)
         .with_memtable_size_limit(MEMTABLE_SIZE)
-        .with_memtable_flush_threshold(MEMTABLE_SIZE)
+        .memtable_flush_threshold_for_testing(MEMTABLE_SIZE)
         .build()
         .expect("build strict system benchmark options");
     stress_config::init_benchmark_telemetry().expect("initialize benchmark telemetry");

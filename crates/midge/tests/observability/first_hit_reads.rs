@@ -16,7 +16,7 @@ fn open_local_without_compaction(temp_dir: &TempDir) -> Engine {
     cntryl_midge::__internal::runtime::set_point_read_level_order_audit(true);
     Engine::open(
         OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local options"),
     )

@@ -19,7 +19,7 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
     let engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "write-capacity", "retained-flush")
             .local_storage_budget(512 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let storage = cloud_disk(&engine);
@@ -69,7 +69,7 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
     let engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "write-capacity", "compaction-held")
             .local_storage_budget(512 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let storage = cloud_disk(&engine);
@@ -102,7 +102,7 @@ const LARGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 fn upload_memory_options(directory: &tempfile::TempDir, prefix: &str) -> OpenOptionsBuilder {
     OpenOptions::cloud_simulated(directory.path(), "write-capacity", prefix)
         .memory_budget(MemoryBudget::Bytes(2 * 1024 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
 }
 
 /// `len` bytes that no codec makes smaller.

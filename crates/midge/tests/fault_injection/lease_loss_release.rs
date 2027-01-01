@@ -14,8 +14,8 @@ fn put(engine: &Engine, key: &'static [u8]) -> MidgeResult<()> {
 fn options(path: &std::path::Path) -> MidgeResult<OpenOptions> {
     OpenOptions::local(path)
         .lease_ttl(TTL)
-        .lease_clock_skew_tolerance(TTL)
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(TTL)
+        .background_compaction_for_testing(false)
         .build()
 }
 

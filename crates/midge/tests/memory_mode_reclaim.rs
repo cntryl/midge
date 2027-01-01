@@ -35,7 +35,7 @@ fn open_with(clock: Option<Arc<ManualClock>>) -> MidgeResult<Engine> {
     let mut builder = OpenOptions::in_memory()
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
         .with_memtable_size_limit(THRESHOLD)
-        .with_memtable_flush_threshold(THRESHOLD);
+        .memtable_flush_threshold_for_testing(THRESHOLD);
     if let Some(clock) = clock {
         builder = builder.ttl_clock(clock);
     }

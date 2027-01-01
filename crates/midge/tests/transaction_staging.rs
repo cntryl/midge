@@ -12,8 +12,8 @@ fn options(path: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(path, "staging-tests", "transactions")
         .local_storage_budget(16 * 1024 * 1024)
         .with_memtable_size_limit(4 * 1024 * 1024)
-        .with_memtable_flush_threshold(4 * 1024 * 1024)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(4 * 1024 * 1024)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
 }

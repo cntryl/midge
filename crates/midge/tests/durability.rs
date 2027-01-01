@@ -204,9 +204,9 @@ mod durability_wal {
         let options = || {
             let root: Arc<dyn Fs> = Arc::new(device.fs());
             OpenOptions::local(named.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .lease_ttl(Duration::from_secs(1))
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .filesystem_for_testing(root)
                 .build()
@@ -253,7 +253,7 @@ mod durability_wal {
         // Arrange
         let directory = TempDir::new().expect("database directory");
         let options = OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("local options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -571,9 +571,9 @@ mod durability_wal {
         let options = || {
             let root: Arc<dyn Fs> = Arc::new(device.fs());
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .lease_ttl(Duration::from_secs(1))
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .filesystem_for_testing(root)
                 .build()
@@ -1807,7 +1807,7 @@ mod durability_atomicity {
     fn flushed_default_sst(root: &std::path::Path, key: &[u8], value: &[u8]) -> std::path::PathBuf {
         let mut engine = Engine::open(
             OpenOptions::local(root)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -2588,7 +2588,7 @@ mod concurrent_commit_durability {
 
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local options");
         let engine = Arc::new(Engine::open(options.clone()).expect("open engine"));

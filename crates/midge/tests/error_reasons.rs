@@ -36,7 +36,7 @@ fn is_absent(engine: &Engine, key: &[u8]) -> MidgeResult<bool> {
 fn memory_engine_with_pool(bytes: usize) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::in_memory()
-            .transaction_memory_pool_size(bytes)
+            .transaction_memory_pool_size_for_testing(bytes)
             .build()?,
     )
 }
@@ -46,7 +46,7 @@ fn should_report_l0_slots_when_a_family_has_no_free_slot() -> MidgeResult<()> {
     // Arrange: nothing compacts, so every flush takes one more L0 slot.
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let family = engine
@@ -82,8 +82,8 @@ fn should_report_compaction_debt_when_pending_bytes_reach_the_hard_limit() -> Mi
     let engine = Engine::open(
         OpenOptions::local(directory.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
-            .write_backpressure(WriteBackpressureConfig {
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(WriteBackpressureConfig {
                 pending_compaction_soft_limit: Some(1),
                 pending_compaction_hard_limit: Some(2),
                 max_admission_delay: Duration::from_millis(1),
@@ -115,8 +115,8 @@ fn should_report_memtable_memory_when_open_scans_hold_flushed_memtables() -> Mid
         OpenOptions::in_memory()
             .memory_budget(MemoryBudget::Bytes(32 * MIB))
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(512 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(512 * 1024)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let family = engine
@@ -156,7 +156,7 @@ fn should_report_transaction_too_large_when_replay_could_not_hold_the_commit() -
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
         .memory_budget(MemoryBudget::Bytes(16 * MIB))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;

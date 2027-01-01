@@ -39,8 +39,8 @@ fn key_for(ordinal: u32) -> Vec<u8> {
 fn open(path: &Path, levels: CompactionLevelConfig) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(path)
-            .background_compaction(false)
-            .compaction_levels(levels)
+            .background_compaction_for_testing(false)
+            .compaction_levels_for_testing(levels)
             .build()?,
     )
 }
@@ -156,7 +156,7 @@ fn should_reject_invalid_compaction_level_config_when_building_options() {
     for config in invalid {
         // Act
         let result = OpenOptions::in_memory()
-            .compaction_levels(config.clone())
+            .compaction_levels_for_testing(config.clone())
             .build();
 
         // Assert
@@ -208,9 +208,9 @@ fn should_report_grandparent_overlap_rolls_when_a_tiny_overlap_limit_cuts_output
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(4096)
-            .compaction_levels(CompactionLevelConfig {
+            .compaction_levels_for_testing(CompactionLevelConfig {
                 max_grandparent_overlap_bytes: 1,
                 ..small_levels()
             })

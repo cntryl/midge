@@ -41,7 +41,7 @@ fn cloud(directory: &Path) -> OpenOptionsBuilder {
 fn open(directory: &Path, mode: Mode) -> MidgeResult<Engine> {
     let options = match mode {
         Mode::Resident => cloud(directory).cloud_wal_recovery_memory_budget(32 * MIB),
-        Mode::Spilled => cloud(directory).transaction_memory_pool_size(256 * 1024),
+        Mode::Spilled => cloud(directory).transaction_memory_pool_size_for_testing(256 * 1024),
     };
     Engine::open(options.build()?)
 }

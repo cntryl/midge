@@ -153,7 +153,7 @@ fn should_recover_spilled_strict_cloud_transaction_when_sqrzl_cache_is_lost() {
             CloudStorageLocation::new(provider.clone(), prefix.clone()),
         )
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
-        .transaction_memory_pool_size(8 * 1024)
+        .transaction_memory_pool_size_for_testing(8 * 1024)
         .build()
         .unwrap()
     };
@@ -417,7 +417,7 @@ fn should_rollback_partition_set_after_partial_sqrzl_compaction_upload() {
                 CloudStorageLocation::new(provider.clone(), database_prefix.clone()),
             )
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(4 * 1024)
             .build()
             .expect("build Sqrzl compaction options"),
@@ -554,7 +554,7 @@ fn partitioned_compaction_round_trip_over_sqrzl(
             // together; a smaller fixture budget rejects the upload before
             // this test can exercise cache-loss recovery.
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(SQRZL_PARTITIONED_TARGET_SST_SIZE)
             .build()
             .map_err(|error| format!("{label}: build Sqrzl compaction options: {error}"))?,

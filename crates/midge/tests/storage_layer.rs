@@ -213,7 +213,7 @@ mod sst_visibility {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(
             OpenOptions::local(dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -251,7 +251,7 @@ mod sst_visibility {
         engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
         let reopened = Engine::open(
             OpenOptions::local(dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -740,7 +740,7 @@ mod streaming_scan_hardening {
         Engine::open(
             OpenOptions::local(path)
                 .goal(Goal::Latency)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     }
@@ -836,7 +836,7 @@ mod compression_compatibility {
         OpenOptions::local(path)
             .goal(goal)
             .workload(WorkloadProfile::WriteHeavy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local throughput options")
     }

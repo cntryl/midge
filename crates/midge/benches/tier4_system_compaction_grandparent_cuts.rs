@@ -707,8 +707,8 @@ const THREE_LEVEL_CF: &str = "grandparent-cuts-three-level";
 fn open_three_level(path: &std::path::Path, overlap_limit: u64) -> Engine {
     Engine::open(
         OpenOptions::local(path)
-            .background_compaction(false)
-            .compaction_levels(three_level::levels(overlap_limit))
+            .background_compaction_for_testing(false)
+            .compaction_levels_for_testing(three_level::levels(overlap_limit))
             .build()
             .expect("build three-level options"),
     )

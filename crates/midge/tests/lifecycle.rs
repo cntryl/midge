@@ -180,7 +180,7 @@ mod engine_gc {
         let db_path = temp_dir.path();
         let engine = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(db_path)
-                .background_compaction(true)
+                .background_compaction_for_testing(true)
                 .build()
                 .expect("build options"),
         )
@@ -1024,7 +1024,7 @@ mod memory_management {
         for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
             // Arrange: each transaction fits the shared 64 KiB intent pool.
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(64 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(64 * 1024);
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
 
@@ -1400,7 +1400,10 @@ mod memory_spill_audit {
     fn should_commit_large_transaction_given_memory_budget_exceeded_when_committed() {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
-            let engine = open_with_mode(&opts.transaction_memory_pool_size(128 * 1024), mode);
+            let engine = open_with_mode(
+                &opts.transaction_memory_pool_size_for_testing(128 * 1024),
+                mode,
+            );
             let cf = engine.create_column_family("test").expect("create cf");
 
             let mut tx = engine
@@ -1442,7 +1445,10 @@ mod memory_spill_audit {
             // Keep both commits in the active memtable so this exercises their
             // simultaneous resident footprint rather than an intervening flush.
             opts.memtable_size = 1024 * 1024;
-            let engine = open_with_mode(&opts.transaction_memory_pool_size(256 * 1024), mode);
+            let engine = open_with_mode(
+                &opts.transaction_memory_pool_size_for_testing(256 * 1024),
+                mode,
+            );
             let cf = engine.create_column_family("test").expect("create cf");
 
             let mut tx1 = engine
@@ -1495,7 +1501,10 @@ mod memory_spill_audit {
     fn should_preserve_sample_keys_given_large_transaction_low_budget_when_committed() {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
-            let engine = open_with_mode(&opts.transaction_memory_pool_size(64 * 1024), mode);
+            let engine = open_with_mode(
+                &opts.transaction_memory_pool_size_for_testing(64 * 1024),
+                mode,
+            );
             let cf = engine.create_column_family("test").expect("create cf");
 
             let mut tx = engine
@@ -1637,8 +1646,8 @@ mod backpressure {
         // Arrange
         let dir = TempDir::new().unwrap();
         let options = OpenOptions::local(dir.path())
-            .storage_io_timeout(Duration::from_secs(5))
-            .runtime_response_timeout(Duration::from_secs(10))
+            .storage_io_timeout_for_testing(Duration::from_secs(5))
+            .runtime_response_timeout_for_testing(Duration::from_secs(10))
             .build()
             .unwrap();
         let engine = Engine::open(options).unwrap();
@@ -1705,8 +1714,8 @@ mod backpressure {
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
                 .with_memtable_size_limit(1024 * 1024)
-                .with_memtable_flush_threshold(64 * 1024)
-                .background_compaction(false)
+                .memtable_flush_threshold_for_testing(64 * 1024)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -1737,7 +1746,7 @@ mod backpressure {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build options");
         // The immutable queue limit is internal and fixed at ten; the final slot
@@ -1822,7 +1831,7 @@ mod backpressure {
             let mut opts = opts;
             // Each 1 KiB transaction fits the 1 MiB intent pool; the 32 MiB
             // memtable also holds this bounded 10 MiB workload without L0 debt.
-            opts = opts.transaction_memory_pool_size(1024 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(1024 * 1024);
             opts.memtable_size = 32 * 1024 * 1024;
             let engine = Engine::open(opts.to_open_options()).expect("failed to open engine");
             let cf = engine.create_column_family("test").expect("create cf");
@@ -1874,7 +1883,7 @@ mod backpressure {
         let results = std::cell::RefCell::new(Vec::<(String, u64, u64, usize, bool)>::new());
         for_each_storage_mode(&["local"], |mode, opts| {
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(512 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(512 * 1024);
 
             // An 8 KiB transaction fits the pool. The 256 KiB memtable triggers
             // natural flush while this bounded workload grows.
@@ -1959,7 +1968,7 @@ mod backpressure {
         let results = std::cell::RefCell::new(Vec::<(String, u64, Vec<(u64, u64)>, bool)>::new());
         for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(4 * 1024 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(4 * 1024 * 1024);
             let engine = Arc::new(open_with_mode(&opts, mode));
             let cf = engine.create_column_family("test").expect("create cf");
 
@@ -2072,9 +2081,9 @@ mod column_family_reclamation_hardening {
         };
         Engine::open(
             builder
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .with_memtable_size_limit(16 * 1024)
-                .with_memtable_flush_threshold(16 * 1024)
+                .memtable_flush_threshold_for_testing(16 * 1024)
                 .build()
                 .expect("build options"),
         )
@@ -2281,8 +2290,8 @@ mod local_wal_retention {
 
     fn options(path: &Path) -> OpenOptions {
         OpenOptions::local(path)
-            .background_compaction(false)
-            .with_memtable_flush_threshold(FLUSH_TRIGGER_BYTES)
+            .background_compaction_for_testing(false)
+            .memtable_flush_threshold_for_testing(FLUSH_TRIGGER_BYTES)
             .build()
             .expect("options")
     }
@@ -2582,8 +2591,8 @@ mod local_wal_retention {
     fn device_options(named: &Path, device: &CrashDevice) -> OpenOptions {
         let root: std::sync::Arc<dyn Fs> = std::sync::Arc::new(device.fs());
         OpenOptions::local(named)
-            .background_compaction(false)
-            .with_memtable_flush_threshold(FLUSH_TRIGGER_BYTES)
+            .background_compaction_for_testing(false)
+            .memtable_flush_threshold_for_testing(FLUSH_TRIGGER_BYTES)
             .filesystem_for_testing(root)
             .build()
             .expect("options")
@@ -2765,9 +2774,9 @@ mod sequence_reservation {
     fn options(named: &Path, device: &CrashDevice, clock: &SimulatedClock) -> OpenOptions {
         let root: Arc<dyn Fs> = Arc::new(device.fs());
         OpenOptions::local(named)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
-            .lease_clock_skew_tolerance(Duration::ZERO)
+            .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(clock.clone()))
             .filesystem_for_testing(root)
             .build()
@@ -2878,9 +2887,9 @@ mod fresh_cache_sequence_floor {
                 ),
             )
             .object_store_for_testing(Arc::new(self.store.clone()))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
-            .lease_clock_skew_tolerance(Duration::ZERO)
+            .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(clock.clone()))
             .filesystem_for_testing(root)
             .build()

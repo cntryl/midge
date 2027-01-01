@@ -44,10 +44,10 @@ fn exercise_lost_reply(point: &str, spill: bool) -> MidgeResult<()> {
     let directory = tempfile::tempdir()?;
     let options = || {
         OpenOptions::local(directory.path())
-            .transaction_memory_pool_size(8 * 1024)
-            .background_compaction(false)
-            .storage_io_timeout(Duration::from_millis(900))
-            .runtime_response_timeout(Duration::from_secs(1))
+            .transaction_memory_pool_size_for_testing(8 * 1024)
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(Duration::from_secs(1))
             .build()
     };
     let mut engine = Engine::open(options()?)?;

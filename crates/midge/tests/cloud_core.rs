@@ -401,7 +401,7 @@ mod cloud_remote_sst {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let options = OpenOptions::cloud_simulated(dir.path(), "test-bucket", "retired")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -464,7 +464,7 @@ mod cloud_remote_sst {
         let directory = tempfile::tempdir().expect("database directory");
         let other_directory = tempfile::tempdir().expect("independent database directory");
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "read-costs")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("seed engine");
@@ -484,7 +484,7 @@ mod cloud_remote_sst {
         let mut engine = Engine::open(options).expect("cold engine");
         let mut unrelated = Engine::open(
             OpenOptions::cloud_simulated(other_directory.path(), "bucket", "other-read-costs")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("independent options"),
         )
@@ -548,7 +548,7 @@ mod cloud_remote_sst {
         let local_budget = 1024 * 1024;
         let options = OpenOptions::cloud_simulated(dir.path(), "bucket", "remote-sst")
             .local_storage_budget(local_budget)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -650,7 +650,7 @@ mod cloud_remote_sst {
         // Arrange
         let dir = tempfile::tempdir().expect("database directory");
         let options = OpenOptions::cloud_simulated(dir.path(), "bucket", "corrupt-block")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -709,7 +709,7 @@ mod cloud_sst_refusal {
             // Arrange
             let dir = tempfile::tempdir().expect("database directory");
             let options = OpenOptions::cloud_simulated(dir.path(), "bucket", "salvage-local")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("options");
             let mut engine = Engine::open(options).expect("open");
@@ -745,7 +745,7 @@ mod cloud_sst_refusal {
             // Act
             let result = Engine::open(
                 OpenOptions::cloud_simulated(dir.path(), "bucket", "salvage-local")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .build()
                     .expect("strict options"),
             );
@@ -855,7 +855,7 @@ mod cloud_write_durability {
         .object_store_for_testing(Arc::new(store.process()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_secs(18))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("provider durability options")
     }
@@ -1274,7 +1274,7 @@ mod cloud_snapshot_retirement {
         let directory = tempfile::tempdir().expect("database directory");
         let root = directory.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "snapshot-retirement")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut predecessor = Engine::open(options.clone()).expect("open predecessor");
@@ -1346,9 +1346,9 @@ mod cloud_wal_strict_refusal {
         OpenOptions::cloud_simulated(path, "bucket", "chain")
             .object_store_for_testing(Arc::new(store.clone()))
             .lease_clock_for_testing(Arc::new(clock.clone()))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(Duration::from_secs(18))
-            .lease_clock_skew_tolerance(Duration::from_millis(100))
+            .lease_clock_skew_tolerance_for_testing(Duration::from_millis(100))
             .build()
             .expect("options")
     }

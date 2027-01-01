@@ -170,7 +170,7 @@ fn should_sort_locally_without_changing_durable_wal_manifest_or_cloud_objects() 
         } else {
             OpenOptions::local(root.path())
         };
-        let engine = Engine::open(builder.background_compaction(false).build()?)?;
+        let engine = Engine::open(builder.background_compaction_for_testing(false).build()?)?;
         let deadline = std::time::Instant::now() + TIMEOUT;
 
         let local = if cloud {
@@ -231,7 +231,7 @@ fn should_recover_existing_cloud_data_after_using_ordered_scratch() -> MidgeResu
 fn crash_options(path: &Path) -> MidgeResult<OpenOptions> {
     OpenOptions::local(path)
         .lease_ttl(Duration::from_secs(1))
-        .lease_clock_skew_tolerance(Duration::ZERO)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
         .build()
 }
 
@@ -287,7 +287,7 @@ fn should_reclaim_the_shared_local_spill_budget_when_scratch_is_cancelled() -> M
     let root = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(root.path())
-            .transaction_memory_pool_size(1024)
+            .transaction_memory_pool_size_for_testing(1024)
             .local_storage_budget(64 * 1024)
             .build()?,
     )?;

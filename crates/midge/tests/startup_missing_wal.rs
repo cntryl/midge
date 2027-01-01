@@ -269,7 +269,7 @@ mod interrupted_first_open {
         Engine::open(
             OpenOptions::local(named)
                 .lease_ttl(TIMEOUT)
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock))
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .build()?,

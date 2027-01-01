@@ -7,7 +7,7 @@ fn reaper_options(path: &std::path::Path, cloud: bool) -> MidgeResult<OpenOption
         OpenOptions::local(path)
     };
     builder
-        .drop_transaction_wait_timeout(Duration::from_millis(20))
+        .drop_transaction_wait_timeout_for_testing(Duration::from_millis(20))
         .build()
 }
 

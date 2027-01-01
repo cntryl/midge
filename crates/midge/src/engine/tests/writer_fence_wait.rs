@@ -10,9 +10,9 @@ const WRITER_FENCE: &str = ".midge_writer_effect.v2.lock";
 fn open(directory: &std::path::Path, transaction_pool: usize) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(directory)
-            .transaction_memory_pool_size(transaction_pool)
-            .storage_io_timeout(Duration::from_secs(1))
-            .runtime_response_timeout(Duration::from_secs(30))
+            .transaction_memory_pool_size_for_testing(transaction_pool)
+            .storage_io_timeout_for_testing(Duration::from_secs(1))
+            .runtime_response_timeout_for_testing(Duration::from_secs(30))
             .build()?,
     )
 }

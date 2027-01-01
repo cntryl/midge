@@ -478,7 +478,7 @@ fn build_sst_backed_validation_fixture() -> SstBackedValidationFixture {
     let directory = tempfile::tempdir().expect("create validation benchmark directory");
     let engine = Engine::open(
         cntryl_midge::OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .with_memtable_size_limit(64 * 1024)
             .build()
             .expect("build validation benchmark options"),

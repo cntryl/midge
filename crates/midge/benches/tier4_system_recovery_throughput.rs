@@ -176,7 +176,7 @@ fn run_cloud_inventory_case(ctx: &mut StressContext) {
 
 fn prepare_unflushed_wal(root: &std::path::Path) -> (u32, u64) {
     let options = OpenOptions::local(root)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .with_memtable_size_limit(64 * 1024 * 1024)
         .build()
         .expect("build local WAL replay fixture options");

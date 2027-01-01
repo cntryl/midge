@@ -26,8 +26,8 @@ fn should_keep_submission_order_when_one_thread_submits_mixed_commits_to_one_fam
     // Arrange: a published table makes checked commits leave the event loop.
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
-        .transaction_memory_pool_size(128 * 1024)
-        .background_compaction(false)
+        .transaction_memory_pool_size_for_testing(128 * 1024)
+        .background_compaction_for_testing(false)
         .build()
         .expect("options");
     let mut engine = Engine::open(options).expect("open");
@@ -86,8 +86,8 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
         .goal(Goal::Economy)
-        .background_compaction(false)
-        .write_backpressure(WriteBackpressureConfig {
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(WriteBackpressureConfig {
             pending_compaction_hard_limit: Some(2),
             ..Default::default()
         })
@@ -145,8 +145,8 @@ fn should_not_sleep_when_submitting_under_soft_pressure() {
     // Arrange
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
-        .write_backpressure(WriteBackpressureConfig {
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(WriteBackpressureConfig {
             l0_soft_limit: Some(1),
             max_admission_delay: Duration::from_millis(20),
             ..Default::default()

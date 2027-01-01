@@ -13,9 +13,9 @@ const SYNC_POINT: &str = "midge::selection::before_manifest_sync";
 
 fn options(device: &CrashDevice, directory: &Path, lease_clock: &SimulatedClock) -> OpenOptions {
     OpenOptions::local(directory)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .lease_ttl(LEASE_TTL)
-        .lease_clock_skew_tolerance(Duration::ZERO)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
         .lease_clock_for_testing(Arc::new(lease_clock.clone()))
         .filesystem_for_testing(Arc::new(device.fs()))
         .build()

@@ -24,7 +24,7 @@ impl CloudRestart {
     fn options(&self, path: &Path) -> crate::OpenOptionsBuilder {
         OpenOptions::cloud_simulated(path, "shared", "db")
             .memory_budget(MemoryBudget::Bytes(128 * MIB))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(std::time::Duration::from_mins(2))
             .filesystem_for_testing(Arc::new(self.private.fs()))
             .object_store_for_testing(Arc::new(self.objects.process()))
@@ -64,7 +64,7 @@ fn should_recover_across_many_timely_requests_when_open_has_no_deadline() -> Mid
     cloud.objects.delay_requests("", Duration::from_millis(10));
     let options = cloud
         .options(directory.path())
-        .storage_io_timeout(io_timeout)
+        .storage_io_timeout_for_testing(io_timeout)
         .build()?;
 
     // Act
@@ -184,7 +184,7 @@ fn should_skip_selected_wal_reads_for_a_fresh_cache_while_the_grant_is_live() ->
             .options(directory.path())
             .lease_clock_for_testing(clock.clone())
             .lease_ttl(std::time::Duration::from_secs(ttl_secs))
-            .lease_clock_skew_tolerance(std::time::Duration::from_secs(skew_secs))
+            .lease_clock_skew_tolerance_for_testing(std::time::Duration::from_secs(skew_secs))
             .build()
     };
     let incumbent = Engine::open(options(&cloud)?)?;
@@ -499,7 +499,7 @@ fn should_refuse_checkpoint_staging_when_recovered_private_wal_uses_the_remainin
     let writer = Engine::open(
         cloud
             .options(path)
-            .cloud_write_policy(crate::CloudWritePolicy {
+            .cloud_write_policy_for_testing(crate::CloudWritePolicy {
                 wal_seal_min_segment_bytes: usize::MAX,
                 wal_seal_max_flush_delay: std::time::Duration::from_hours(1),
                 wal_seal_max_pending_writes: usize::MAX,
@@ -607,7 +607,7 @@ fn should_refuse_an_unreplayable_commit_when_checkpoint_memory_is_explicit() -> 
     let options = OpenOptions::cloud_simulated(directory.path(), "shared", "db")
         .memory_budget(MemoryBudget::Bytes(128 * MIB))
         .cloud_wal_recovery_memory_budget(4 * MIB)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut writer = Engine::open(options.clone())?;
     let before = writer.cloud_durable_sequence()?;

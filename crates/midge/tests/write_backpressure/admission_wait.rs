@@ -26,9 +26,9 @@ fn debt_limit() -> WriteBackpressureConfig {
 fn options(path: &Path) -> OpenOptions {
     OpenOptions::local(path)
         .goal(Goal::Economy)
-        .background_compaction(false)
-        .write_backpressure(debt_limit())
-        .transaction_memory_pool_size(8 * 1024)
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(debt_limit())
+        .transaction_memory_pool_size_for_testing(8 * 1024)
         .build()
         .expect("local options")
 }
@@ -178,7 +178,7 @@ fn should_refuse_at_once_when_the_refusal_can_never_clear() -> MidgeResult<()> {
     let mut engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "never-clears")
             .local_storage_budget(256 * 1024 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let family = engine.get_column_family("default").expect("family");
@@ -337,8 +337,8 @@ fn should_commit_after_waiting_when_the_database_is_cloud_backed() -> MidgeResul
         OpenOptions::cloud_simulated(directory.path(), "bucket", "admission-wait")
             .goal(Goal::Economy)
             .local_storage_budget(256 * 1024 * 1024)
-            .background_compaction(false)
-            .write_backpressure(debt_limit())
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(debt_limit())
             .build()?,
     )?;
     let family = engine.get_column_family("default").expect("family");

@@ -1460,7 +1460,7 @@ mod transaction_assertions {
     fn should_bound_assertion_memory_by_transaction_pool() {
         // Arrange
         let opts = cntryl_midge::OpenOptions::in_memory()
-            .transaction_memory_pool_size(512)
+            .transaction_memory_pool_size_for_testing(512)
             .build()
             .expect("build options");
         let engine = cntryl_midge::Engine::open(opts).expect("open engine");
@@ -1487,7 +1487,7 @@ mod transaction_assertions {
     fn should_reject_assertion_when_write_intent_consumes_shared_transaction_pool() {
         // Arrange
         let opts = cntryl_midge::OpenOptions::in_memory()
-            .transaction_memory_pool_size(1_024)
+            .transaction_memory_pool_size_for_testing(1_024)
             .build()
             .expect("build options");
         let engine = cntryl_midge::Engine::open(opts).expect("open engine");
@@ -1524,7 +1524,7 @@ mod transaction_assertions {
     fn should_reject_write_intent_when_assertion_consumes_shared_transaction_pool() {
         // Arrange
         let opts = cntryl_midge::OpenOptions::in_memory()
-            .transaction_memory_pool_size(1_024)
+            .transaction_memory_pool_size_for_testing(1_024)
             .build()
             .expect("build options");
         let engine = cntryl_midge::Engine::open(opts).expect("open engine");
@@ -1562,7 +1562,7 @@ mod transaction_assertions {
         // Arrange
         let temp_dir = tempfile::tempdir().expect("create database directory");
         let opts = cntryl_midge::OpenOptions::local(temp_dir.path())
-            .transaction_memory_pool_size(1_024)
+            .transaction_memory_pool_size_for_testing(1_024)
             .build()
             .expect("build options");
         let engine = cntryl_midge::Engine::open(opts).expect("open engine");
@@ -2222,7 +2222,7 @@ mod transaction_assertions {
             // disk, exercising validate_spilled_transaction's assertion check
             // rather than the in-memory path.
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
             let engine = open_with_mode(&opts, mode);
             let cf = engine
                 .create_column_family("assert-spill")
@@ -4446,7 +4446,7 @@ mod transaction_semantics_hardening {
         let temp_dir = tempfile::tempdir().expect("create database directory");
         let engine = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -4478,8 +4478,8 @@ mod transaction_semantics_hardening {
         let temp_dir = tempfile::tempdir().expect("create database directory");
         let engine = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
-                .transaction_memory_pool_size(1_024)
+                .background_compaction_for_testing(false)
+                .transaction_memory_pool_size_for_testing(1_024)
                 .build()
                 .expect("build options"),
         )
@@ -4859,7 +4859,7 @@ mod transaction_semantics_hardening {
         let engine = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(directory.path())
                 .ttl_clock(clock.clone())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -5820,7 +5820,7 @@ mod transaction_spill {
         use cntryl_midge::{Engine, MidgeError, OpenOptions, TransactionMode, WriteOptions};
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::local(directory.path())
-            .transaction_memory_pool_size(1024)
+            .transaction_memory_pool_size_for_testing(1024)
             .local_storage_budget(2048)
             .build()
             .unwrap();
@@ -5854,7 +5854,7 @@ mod transaction_spill {
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::local(directory.path())
             .memory_budget(MemoryBudget::Bytes(256 * MIB))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -5923,7 +5923,7 @@ mod transaction_spill {
             OpenOptions::in_memory()
                 .memory_budget(MemoryBudget::Bytes(256 * MIB))
                 .shared_memory_budget(shared.clone())
-                .transaction_memory_pool_size(96 * MIB)
+                .transaction_memory_pool_size_for_testing(96 * MIB)
                 .build()
                 .unwrap(),
         )
@@ -5983,7 +5983,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6031,7 +6031,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6075,7 +6075,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6121,7 +6121,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6175,7 +6175,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6218,7 +6218,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6274,7 +6274,7 @@ mod transaction_spill {
             // Arrange
             let opts_clone = opts.clone();
             let mut opts = opts.clone();
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             // Act: Phase 1 - Write large transaction
             {
@@ -6328,7 +6328,7 @@ mod transaction_spill {
             // Arrange
             let opts_clone = opts.clone();
             let mut opts = opts.clone();
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             // Act: Phase 1 - Write but don't commit
             {
@@ -6386,7 +6386,7 @@ mod transaction_spill {
             // Arrange
             let opts_clone = opts.clone();
             let mut opts = opts.clone();
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             // Act
             {
@@ -6439,7 +6439,7 @@ mod transaction_spill {
             // Arrange
             let opts_clone = opts.clone();
             let mut opts = opts.clone();
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             // Act
             {
@@ -6575,7 +6575,7 @@ mod transaction_spill {
             // Arrange
             let mut opts = opts;
             // A small budget forces real spill activity.
-            opts = opts.transaction_memory_pool_size(64 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(64 * 1024);
             // This is a sustained-ingest progress test. With the hard L0 ceiling,
             // background compaction must be enabled so admitted generations can
             // retire and make room for later foreground writes.
@@ -6694,7 +6694,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = std::sync::Arc::new(open_with_mode(&opts, mode));
 
@@ -6770,7 +6770,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(1024);
+            opts = opts.transaction_memory_pool_size_for_testing(1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -6812,7 +6812,7 @@ mod transaction_spill {
         for_each_storage_mode(durable_storage_modes(), |mode, opts| {
             // Arrange
             let mut opts = opts;
-            opts = opts.transaction_memory_pool_size(8 * 1024);
+            opts = opts.transaction_memory_pool_size_for_testing(8 * 1024);
 
             let engine = open_with_mode(&opts, mode);
             let cf = engine.create_column_family("test").expect("create cf");
@@ -7305,7 +7305,7 @@ mod transaction_delete_range_window {
                 // the concurrent range deletes reach conflict validation.
                 let opts = MidgeOptions {
                     memtable_size: 32 * 1024 * 1024,
-                    ..opts_for_mode(mode).transaction_memory_pool_size(1_024)
+                    ..opts_for_mode(mode).transaction_memory_pool_size_for_testing(1_024)
                 };
                 let dir = spill_dir(&opts);
                 assert_commit_conflicts_after_staging_check(

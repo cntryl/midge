@@ -326,12 +326,12 @@ fn options(
             prefix,
         ),
     )
-    .background_compaction(false)
-    .storage_io_timeout(Duration::from_secs(40))
-    .runtime_response_timeout(WAIT)
-    .lease_clock_skew_tolerance(Duration::ZERO)
+    .background_compaction_for_testing(false)
+    .storage_io_timeout_for_testing(Duration::from_secs(40))
+    .runtime_response_timeout_for_testing(WAIT)
+    .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
     .with_memtable_size_limit(1024 * 1024)
-    .with_memtable_flush_threshold(1024 * 1024)
+    .memtable_flush_threshold_for_testing(1024 * 1024)
 }
 
 fn write_rows(engine: &Engine, rows: &[(&str, Option<&str>)]) -> Result<(), MidgeError> {

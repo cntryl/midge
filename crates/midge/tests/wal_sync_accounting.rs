@@ -19,7 +19,7 @@ fn should_account_strict_sync_boundaries_through_restart() -> MidgeResult<()> {
     // Arrange: warm the sequence reservation before measuring one Strict group.
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let family = engine.get_column_family("default").unwrap();
@@ -70,7 +70,7 @@ fn should_persist_a_proof_for_each_separate_strict_group() -> MidgeResult<()> {
     // Arrange: warm the sequence reservation before measuring the syncs.
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let family = engine.get_column_family("default").unwrap();

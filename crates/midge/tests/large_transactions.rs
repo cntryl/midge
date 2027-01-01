@@ -29,7 +29,7 @@ fn options(
 ) -> MidgeResult<OpenOptions> {
     let options = OpenOptions::local(directory).memory_budget(MemoryBudget::Bytes(2048 * MIB));
     match transaction_pool {
-        Some(bytes) => options.transaction_memory_pool_size(bytes),
+        Some(bytes) => options.transaction_memory_pool_size_for_testing(bytes),
         None => options,
     }
     .build()

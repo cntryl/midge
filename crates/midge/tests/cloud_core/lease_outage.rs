@@ -27,7 +27,7 @@ fn open(cache: &Path, store: &SimulatedObjectStore, clock: &SimulatedClock) -> E
         .object_store_for_testing(Arc::new(store.process()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_mins(5))
-        .storage_io_timeout(Duration::from_secs(2))
+        .storage_io_timeout_for_testing(Duration::from_secs(2))
         .build()
         .expect("build simulated cloud options"),
     )

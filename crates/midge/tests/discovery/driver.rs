@@ -118,13 +118,13 @@ pub(super) fn builder(root: &Path, fixture: Fixture) -> cntryl_midge::OpenOption
     };
     builder
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-        .transaction_memory_pool_size(match fixture.read_path {
+        .transaction_memory_pool_size_for_testing(match fixture.read_path {
             ReadPath::Resident => 2 * 1024 * 1024,
             ReadPath::Spilled => 8 * 1024,
         })
         .with_memtable_size_limit(64 * 1024)
-        .with_memtable_flush_threshold(64 * 1024)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(64 * 1024)
+        .background_compaction_for_testing(false)
 }
 
 impl Driver {

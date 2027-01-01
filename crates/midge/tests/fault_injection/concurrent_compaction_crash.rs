@@ -20,8 +20,8 @@ const ROWS_PER_BATCH: usize = 16;
 fn open_engine(path: &Path) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(path)
-            .background_compaction(false)
-            .compaction_concurrency(2)
+            .background_compaction_for_testing(false)
+            .compaction_concurrency_for_testing(2)
             .build()?,
     )
 }
@@ -125,8 +125,8 @@ fn should_recover_after_concurrent_compaction_publication_crash() -> MidgeResult
     let mut reopened = Engine::open(
         OpenOptions::local(path)
             .lease_clock_for_testing(std::sync::Arc::new(clock))
-            .background_compaction(false)
-            .compaction_concurrency(2)
+            .background_compaction_for_testing(false)
+            .compaction_concurrency_for_testing(2)
             .build()?,
     )?;
     let recovered_first = reopened.get_column_family("first").unwrap();

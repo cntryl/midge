@@ -38,7 +38,7 @@ fn should_apply_simulated_cloud_local_storage_budget_when_opening_simulated_clou
     let temp_dir = test_temp_dir();
     let budget_bytes = 8 * 1024 * 1024;
     let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-        .with_simulated_cloud_local_storage_budget(budget_bytes)
+        .local_storage_budget(budget_bytes)
         .build()
         .expect("build options");
 
@@ -57,7 +57,7 @@ fn should_apply_simulated_cloud_local_storage_budget_when_opening_simulated_clou
 fn should_keep_all_large_values_readable_after_cloud_publication_releases_staging() {
     for_each_storage_mode(&["cloud"], |mode, opts| {
         // Arrange: the complete atomic transaction fits the working-disk window.
-        let opts = opts.with_simulated_cloud_local_storage_budget(128 * 1024 * 1024);
+        let opts = opts.local_storage_budget(128 * 1024 * 1024);
         let engine = open_with_mode(&opts, mode);
         let cf = engine.create_column_family("test").expect("create cf");
 
@@ -106,7 +106,7 @@ fn should_keep_writes_running_when_published_ssts_exceed_local_budget() {
     let budget_bytes = 1024 * 1024;
     let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
         .local_storage_budget(budget_bytes)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("build options");
     let engine = Engine::open(opts).expect("open cloud-simulated engine");
@@ -196,7 +196,7 @@ fn should_keep_writes_running_when_published_ssts_exceed_local_budget() {
 fn should_accept_more_writes_after_cloud_flush_releases_staging() {
     for_each_storage_mode(&["cloud"], |mode, opts| {
         // Arrange
-        let opts = opts.with_simulated_cloud_local_storage_budget(16 * 1024 * 1024);
+        let opts = opts.local_storage_budget(16 * 1024 * 1024);
         let engine = open_with_mode(&opts, mode);
         let cf = engine.create_column_family("test").expect("create cf");
 
@@ -257,7 +257,7 @@ fn should_read_published_cloud_ssts_without_local_replica() {
     let temp_dir = test_temp_dir();
     let budget_bytes = 64 * 1024 * 1024; // comfortably above the data written
     let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-        .with_simulated_cloud_local_storage_budget(budget_bytes)
+        .local_storage_budget(budget_bytes)
         .build()
         .expect("build options");
     let engine = Engine::open(opts).expect("open cloud-simulated engine");
@@ -304,7 +304,7 @@ fn should_fetch_from_cloud_after_local_eviction() {
     let temp_dir = test_temp_dir();
     let budget_bytes = 8 * 1024 * 1024; // Each transaction fits the 4 MiB flush window.
     let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-        .with_simulated_cloud_local_storage_budget(budget_bytes)
+        .local_storage_budget(budget_bytes)
         .build()
         .expect("build options");
     let engine = Engine::open(opts).expect("open cloud-simulated engine");

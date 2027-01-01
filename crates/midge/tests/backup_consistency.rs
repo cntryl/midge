@@ -20,8 +20,8 @@ fn should_require_a_flush_before_backing_up_unlogged_writes() -> cntryl_midge::M
             } else {
                 OpenOptions::local(path)
             }
-            .background_compaction(false)
-            .transaction_memory_pool_size(8 * 1024)
+            .background_compaction_for_testing(false)
+            .transaction_memory_pool_size_for_testing(8 * 1024)
             .build()
         };
         let timeout = Duration::from_secs(10);

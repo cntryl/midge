@@ -24,7 +24,7 @@ fn options(
     .memory_budget(MemoryBudget::Bytes(memory))
     .goal(Goal::Throughput)
     .workload(WorkloadProfile::WriteHeavy)
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn should_publish_a_cloud_flush_when_staging_leaves_no_budget_for_coverage() -> 
     let cache = tempfile::tempdir()?;
     let mut engine = Engine::open(
         options(cache.path(), &store, &clock, 32 * MIB)
-            .storage_io_timeout(BUDGET)
+            .storage_io_timeout_for_testing(BUDGET)
             .build()?,
     )?;
     let family = engine.get_column_family("default").expect("default family");

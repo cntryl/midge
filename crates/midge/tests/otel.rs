@@ -238,7 +238,7 @@ fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .otel_meter(metrics.meter())
             .build()?,
     )?;
@@ -309,7 +309,7 @@ fn should_export_every_numeric_attribute_as_a_number_when_work_completes() -> Mi
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "numbers")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let cf = engine.get_column_family("default").expect("default family");
@@ -365,7 +365,7 @@ fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeRes
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     seed_compaction(&engine)?;
@@ -548,7 +548,7 @@ mod upload_links {
     /// A simulated-cloud engine that seals a WAL segment only when a caller
     /// waits for cloud durability, so a test decides what each segment holds.
     fn options_sealing_on_demand(root: &Path) -> cntryl_midge::OpenOptionsBuilder {
-        OpenOptions::cloud_simulated(root, "bucket", "otel-link").cloud_write_policy(
+        OpenOptions::cloud_simulated(root, "bucket", "otel-link").cloud_write_policy_for_testing(
             CloudWritePolicy {
                 wal_seal_min_segment_bytes: usize::MAX,
                 wal_seal_max_flush_delay: Duration::from_secs(3600),
@@ -1174,7 +1174,7 @@ fn should_export_compaction_debt_when_no_backpressure_limit_is_configured() -> M
     let engine = Engine::open(
         OpenOptions::local(directory.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .otel_meter(host.meter())
             .build()?,
     )?;

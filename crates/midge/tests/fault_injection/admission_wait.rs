@@ -32,7 +32,7 @@ fn should_keep_other_families_writable_when_one_family_has_parked_commits() -> M
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .compaction_concurrency(1)
+            .compaction_concurrency_for_testing(1)
             .build()?,
     )?;
     let family = engine.create_column_family("pressure")?;

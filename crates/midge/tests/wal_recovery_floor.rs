@@ -24,7 +24,7 @@ impl SyncedHistory {
         let directory = tempfile::tempdir().expect("database name");
         let fs = Arc::new(MockFs::new());
         let options = OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .filesystem_for_testing(fs.clone())
             .build()
             .expect("options");
@@ -93,7 +93,7 @@ fn should_recover_all_acknowledged_rows_when_lost_bytes_are_restored_after_refus
     let history = SyncedHistory::new();
     history.write_prefix(history.first_end + 3);
     let options = OpenOptions::local(history.directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .filesystem_for_testing(history.fs.clone())
         .build()
         .expect("strict options");

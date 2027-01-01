@@ -106,8 +106,8 @@ fn verify_stalled_handoff_reopens(point: &'static str) {
         OpenOptions::local(directory.path())
             // The response timeout bounds the stalled attempt. The commit that
             // follows it needs time for a real sync on a busy disk.
-            .storage_io_timeout(Duration::from_secs(3))
-            .runtime_response_timeout(Duration::from_secs(4))
+            .storage_io_timeout_for_testing(Duration::from_secs(3))
+            .runtime_response_timeout_for_testing(Duration::from_secs(4))
             .writer_handoff(WriterHandoffConfig::new(generation).state_observer(observer.clone()))
             .build()
             .unwrap()

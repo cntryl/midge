@@ -108,7 +108,7 @@ mod durability_sync_count {
         let temp_dir = tempfile::tempdir().expect("create database directory");
         let mut engine = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .transaction_memory_pool_size(8 * 1024)
+                .transaction_memory_pool_size_for_testing(8 * 1024)
                 .build()
                 .expect("build options"),
         )

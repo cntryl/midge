@@ -95,9 +95,9 @@ impl Database {
     fn open_on(path: &Path, device: &CrashDevice, clock: &SimulatedClock) -> Engine {
         Engine::open(
             OpenOptions::local(path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .lease_ttl(LEASE_TTL)
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .build()
@@ -437,7 +437,7 @@ fn should_accept_every_commit_when_buffered_writers_overlap_real_syncs() {
     let directory = tempfile::tempdir().expect("database directory");
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options"),
     )
@@ -477,7 +477,7 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
     let directory = tempfile::tempdir().expect("database directory");
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .writer_handoff(WriterHandoffConfig::new(1))
             .lease_ttl(TTL)
             .build()
