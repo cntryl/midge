@@ -194,7 +194,7 @@ fn compress_with_algo(data: &[u8], algo: CompressionAlgo) -> MidgeResult<(Bytes,
         CompressionAlgo::None => Ok((Bytes::copy_from_slice(data), CompressionAlgo::None)),
 
         CompressionAlgo::Lz4 => {
-            let compressed = lz4_flex::compress_prepend_size(data);
+            let compressed = lz4_flex::block::compress_prepend_size(data);
             Ok((Bytes::from(compressed), CompressionAlgo::Lz4))
         }
 
@@ -286,9 +286,10 @@ pub fn decompress_block(compressed: &[u8], algo: CompressionAlgo) -> MidgeResult
 
         CompressionAlgo::Lz4 => {
             let hint = decompressed_len_hint(algo, compressed)?;
-            let decompressed = lz4_flex::decompress_size_prepended(compressed).map_err(|e| {
-                crate::common::MidgeError::Corruption(format!("LZ4 decompression failed: {e}"))
-            })?;
+            let decompressed =
+                lz4_flex::block::decompress_size_prepended(compressed).map_err(|e| {
+                    crate::common::MidgeError::Corruption(format!("LZ4 decompression failed: {e}"))
+                })?;
             debug_assert!(decompressed.len() <= hint.decode_limit);
             Ok(Bytes::from(decompressed))
         }
@@ -494,7 +495,7 @@ pub fn compress_wal_value_borrowed(value: &[u8]) -> (std::borrow::Cow<'_, [u8]>,
         return (std::borrow::Cow::Borrowed(value), None);
     }
 
-    let compressed = lz4_flex::compress_prepend_size(value);
+    let compressed = lz4_flex::block::compress_prepend_size(value);
 
     // Only use compression if it actually saves space
     if compressed.len() >= value.len() {
@@ -1228,7 +1229,7 @@ mod tests {
     fn should_preserve_lz4_bytes_when_borrowed_wal_encoding_uses_compression() {
         // Arrange
         let value = b"repetitive transaction value".repeat(256);
-        let reference = lz4_flex::compress_prepend_size(&value);
+        let reference = lz4_flex::block::compress_prepend_size(&value);
 
         // Act
         let (encoded, marker) = super::compress_wal_value_borrowed(&value);
