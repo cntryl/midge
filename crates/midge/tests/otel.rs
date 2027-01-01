@@ -137,6 +137,67 @@ fn should_link_the_automatic_flush_to_the_commit_inside_a_host_span() -> MidgeRe
 }
 
 #[test]
+fn should_export_the_commit_span_when_the_commit_returns_without_a_flush() -> MidgeResult<()> {
+    // Arrange
+    let (trace, dispatch) = TraceHost::new();
+    let _host = tracing::dispatcher::set_default(&dispatch);
+    let directory = tempfile::tempdir()?;
+    let engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let cf = engine.get_column_family("default").expect("default family");
+
+    // Act
+    tracing::info_span!("host.request").in_scope(|| put(&engine, cf.id(), b"key", vec![1]))?;
+    let exported: Vec<_> = trace.finished().into_iter().map(|span| span.name).collect();
+
+    // Assert
+    for name in ["midge.commit", "host.request"] {
+        assert!(
+            exported.iter().any(|exported| exported == name),
+            "{name} is held after its commit returned: {exported:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn should_link_an_explicit_flush_when_the_caller_has_a_span() -> MidgeResult<()> {
+    // Arrange
+    let (trace, dispatch) = TraceHost::new();
+    let _host = tracing::dispatcher::set_default(&dispatch);
+    let directory = tempfile::tempdir()?;
+    let mut engine = Engine::open(OpenOptions::local(directory.path()).build()?)?;
+    let cf = engine.get_column_family("default").expect("default family");
+    put(&engine, cf.id(), b"key", vec![1])?;
+
+    // Act
+    tracing::info_span!("host.flush_request").in_scope(|| engine.flush_cf(&cf))?;
+    engine.shutdown(WAIT)?;
+
+    // Assert: the flush links to the engine call inside the host's span.
+    let spans = trace.finished();
+    let host = spans
+        .iter()
+        .find(|span| span.name == "host.flush_request")
+        .expect("host span");
+    let call = spans
+        .iter()
+        .find(|span| span.parent_span_id == host.span_context.span_id())
+        .expect("flush call inside the host span");
+    assert!(
+        spans.iter().any(|span| {
+            span.name == "midge.flush"
+                && span
+                    .links
+                    .links
+                    .iter()
+                    .any(|link| link.span_context.span_id() == call.span_context.span_id())
+        }),
+        "{spans:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn should_export_memory_pressure_when_a_write_stalls() -> MidgeResult<()> {
     // Arrange
     let trace = traces();
