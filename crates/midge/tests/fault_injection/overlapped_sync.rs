@@ -502,12 +502,12 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
         // Act
         let acknowledged = commit_in_background(threads, &engine, &["second", "third"]);
         std::thread::sleep(Duration::from_millis(100));
-        let held = record();
+        let lease = record();
         drop(hold);
 
         // Assert
         expect_acknowledged(&acknowledged, 2);
-        held
+        lease
     });
     let deadline = std::time::Instant::now() + Duration::from_mins(1);
     while record() == held {
