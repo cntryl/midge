@@ -120,7 +120,7 @@ fn run_wave(engine: &Arc<Engine>, cf_id: cntryl_midge::ColumnFamilyId, wave: usi
                         .put(key.clone(), value.clone(), None)
                         .expect("stage strict system value");
                     match transaction.commit(WriteOptions::strict()) {
-                        Ok(()) => break,
+                        Ok(_) => break,
                         Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                             assert!(
                                 commit_recoveries < MAX_WRITE_STALL_RECOVERIES_PER_COMMIT,

@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use cntryl_midge::{
-    ColumnFamilyHandle, ColumnFamilyId, Direction, Engine, EngineApi, MidgeError, MidgeResult,
-    OpenOptions, Query, ScanIterator, TransactionApi, TransactionMode, WriteOptions,
+    Direction, Engine, MidgeError, MidgeResult, OpenOptions, Query, ScanIterator, TransactionApi,
+    TransactionMode, WriteOptions,
 };
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -22,23 +22,13 @@ struct MockTransaction {
     fail_commit: bool,
 }
 
-impl EngineApi for MockEngine {
-    type Transaction = MockTransaction;
-
-    fn get_column_family(&self, name: &str) -> Option<ColumnFamilyHandle> {
-        (name == "default").then(|| ColumnFamilyHandle::new(0, name.to_owned()))
-    }
-
-    fn begin_tx(
-        &self,
-        _cf_id: ColumnFamilyId,
-        _mode: TransactionMode,
-    ) -> MidgeResult<Self::Transaction> {
-        Ok(MockTransaction {
+impl MockEngine {
+    fn begin(&self) -> MockTransaction {
+        MockTransaction {
             rows: Arc::clone(&self.rows),
             snapshot: self.rows.lock().unwrap().clone(),
             fail_commit: self.fail_commit,
-        })
+        }
     }
 }
 
@@ -67,11 +57,7 @@ impl TransactionApi for MockTransaction {
         Ok(ScanIterator::from_iter(rows, Direction::Forward))
     }
 
-    fn commit(self, options: WriteOptions) -> MidgeResult<()> {
-        self.commit_with_sequence(options).map(|_| ())
-    }
-
-    fn commit_with_sequence(self, _options: WriteOptions) -> MidgeResult<u64> {
+    fn commit(self, _options: WriteOptions) -> MidgeResult<u64> {
         if self.fail_commit {
             return Err(MidgeError::Internal("injected commit failure".into()));
         }
@@ -84,28 +70,30 @@ impl TransactionApi for MockTransaction {
     }
 }
 
-fn write_and_read<E: EngineApi>(engine: &E) -> MidgeResult<Vec<(Bytes, Bytes)>> {
-    let family = engine.get_column_family("default").expect("default family");
-    let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+/// Begins a transaction on either the real engine or its double.
+fn write_and_read<T: TransactionApi>(
+    begin: impl Fn(TransactionMode) -> MidgeResult<T>,
+) -> MidgeResult<Vec<(Bytes, Bytes)>> {
+    let mut tx = begin(TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
     assert_eq!(tx.get(b"key")?.as_deref(), Some(b"value".as_slice()));
     let rows = tx.scan(&Query::new())?.try_collect()?;
-    tx.commit(WriteOptions::strict())?;
-    let tx = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    assert!(tx.commit(WriteOptions::strict())? > 0);
+    let tx = begin(TransactionMode::ReadOnly)?;
     assert_eq!(tx.get(b"key")?.as_deref(), Some(b"value".as_slice()));
     tx.rollback()?;
     Ok(rows)
 }
 
 #[test]
-fn should_accept_both_engines_when_using_generic_consumer() {
+fn should_accept_both_transactions_when_using_generic_consumer() {
     // Arrange
     let mut real = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
     let mock = MockEngine::default();
 
     // Act
-    let real_rows = write_and_read(&real).unwrap();
-    let mock_rows = write_and_read(&mock).unwrap();
+    let real_rows = write_and_read(|mode| real.begin_tx(0, mode)).unwrap();
+    let mock_rows = write_and_read(|_| Ok(mock.begin())).unwrap();
 
     // Assert
     assert_eq!(
@@ -120,7 +108,7 @@ fn should_accept_both_engines_when_using_generic_consumer() {
 fn should_preserve_bounded_batch_progress_when_using_a_transaction_double() -> MidgeResult<()> {
     // Arrange
     let engine = MockEngine::default();
-    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    let mut tx = engine.begin();
     tx.put(b"short".to_vec(), b"a".to_vec(), None)?;
     tx.put(b"long".to_vec(), b"bcdef".to_vec(), None)?;
     let keys: [&[u8]; 4] = [b"absent", b"short", b"long", b"short"];
@@ -137,15 +125,16 @@ fn should_preserve_bounded_batch_progress_when_using_a_transaction_double() -> M
 
 #[test]
 fn should_preserve_scan_reductions_when_using_generic_transactions() {
-    fn check(engine: &impl EngineApi) -> MidgeResult<()> {
+    fn check<T: TransactionApi>(
+        begin: impl Fn(TransactionMode) -> MidgeResult<T>,
+    ) -> MidgeResult<()> {
         // Arrange
-        let cf = engine.get_column_family("default").unwrap();
-        let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        let mut writer = begin(TransactionMode::ReadWrite)?;
         for (key, value) in [(b"p:b", 3), (b"q:a", 9), (b"p:a", 2), (b"p:c", 5)] {
             writer.put(key.to_vec(), vec![value], None)?;
         }
         writer.commit(WriteOptions::strict())?;
-        let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+        let reader = begin(TransactionMode::ReadOnly)?;
         let prefix = Query::new().prefix(Bytes::from_static(b"p:"));
         let missing = Query::new().prefix(Bytes::from_static(b"missing"));
 
@@ -180,8 +169,9 @@ fn should_preserve_scan_reductions_when_using_generic_transactions() {
     }
 
     let mut real = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
-    check(&MockEngine::default()).unwrap();
-    check(&real).unwrap();
+    let mock = MockEngine::default();
+    check(|_| Ok(mock.begin())).unwrap();
+    check(|mode| real.begin_tx(0, mode)).unwrap();
     real.shutdown(std::time::Duration::from_secs(5)).unwrap();
 }
 
@@ -194,7 +184,7 @@ fn should_propagate_mock_commit_failure_without_persisting_writes() {
     };
 
     // Act
-    let result = write_and_read(&mock);
+    let result = write_and_read(|_| Ok(mock.begin()));
 
     // Assert
     assert!(
@@ -225,110 +215,4 @@ fn should_keep_late_mock_scan_errors_sticky() {
         matches!(repeated_error, Err(MidgeError::Corruption(ref message)) if message == "injected scan failure")
     );
     assert!(scan.failed());
-}
-
-fn write_through_object(engine: &dyn cntryl_midge::DynEngine) -> MidgeResult<()> {
-    let family = engine.get_column_family("default").expect("default family");
-    let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
-    tx.put(b"dynamic".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
-}
-
-#[test]
-fn should_accept_both_engines_when_using_trait_object() {
-    // Arrange
-    let real = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
-    let real = cntryl_midge::ErasedEngine::new(real);
-    let mock = cntryl_midge::ErasedEngine::new(MockEngine::default());
-
-    // Act
-    write_through_object(&real).unwrap();
-    write_through_object(&mock).unwrap();
-
-    // Assert
-    for engine in [&real as &dyn cntryl_midge::DynEngine, &mock] {
-        let tx = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
-        assert_eq!(
-            tx.get(b"dynamic").unwrap().as_deref(),
-            Some(b"value".as_slice())
-        );
-        tx.rollback().unwrap();
-    }
-    real.into_inner()
-        .shutdown(std::time::Duration::from_secs(5))
-        .unwrap();
-}
-
-#[test]
-fn should_propagate_commit_failure_when_using_trait_object() {
-    // Arrange
-    let mock = MockEngine {
-        fail_commit: true,
-        ..MockEngine::default()
-    };
-    let engine = cntryl_midge::ErasedEngine::new(mock.clone());
-
-    // Act
-    let result = write_through_object(&engine);
-
-    // Assert
-    assert!(
-        matches!(result, Err(MidgeError::Internal(message)) if message == "injected commit failure")
-    );
-    assert!(mock.rows.lock().unwrap().is_empty());
-}
-
-fn conditional_write<E: EngineApi>(engine: &E) -> MidgeResult<()>
-where
-    E::Transaction: cntryl_midge::TransactionConditions,
-{
-    use cntryl_midge::{ConflictPolicy, TransactionConditions};
-
-    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
-    tx.insert(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())?;
-
-    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
-    tx.set_conflict_policy(ConflictPolicy::AbortOnWriteConflict);
-    assert_eq!(tx.conflict_policy(), ConflictPolicy::AbortOnWriteConflict);
-    tx.assert_value(b"key".to_vec(), Some(b"value".to_vec()))?;
-    tx.delete_range(b"a".to_vec(), b"z".to_vec())?;
-    tx.commit(WriteOptions::strict())
-}
-
-#[test]
-fn should_apply_conditional_operations_when_using_generic_transaction() {
-    // Arrange
-    let mut engine = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
-
-    // Act
-    conditional_write(&engine).unwrap();
-
-    // Assert
-    let tx = engine.begin_tx(0, TransactionMode::ReadOnly).unwrap();
-    assert!(tx.get(b"key").unwrap().is_none());
-    tx.rollback().unwrap();
-    engine.shutdown(std::time::Duration::from_secs(5)).unwrap();
-}
-
-fn create_and_drop_family<E: cntryl_midge::EngineAdministration>(engine: &E) -> MidgeResult<()> {
-    let family = engine.create_column_family("temporary")?;
-    assert!(engine
-        .list_column_families()?
-        .iter()
-        .any(|item| item.id() == family.id()));
-    engine.drop_column_family(family.id())
-}
-
-#[test]
-fn should_manage_families_when_using_administration_trait() {
-    // Arrange
-    let mut engine = Engine::open(OpenOptions::in_memory().build().unwrap()).unwrap();
-
-    // Act
-    create_and_drop_family(&engine).unwrap();
-
-    // Assert
-    assert!(engine.get_column_family("temporary").is_none());
-    engine.shutdown(std::time::Duration::from_secs(5)).unwrap();
 }

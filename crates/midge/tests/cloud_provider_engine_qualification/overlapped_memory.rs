@@ -311,7 +311,8 @@ fn write_value(
 ) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value, None)?;
-    transaction.commit(options)
+    transaction.commit(options)?;
+    Ok(())
 }
 
 struct HeldWorker {

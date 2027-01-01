@@ -23,7 +23,8 @@ fn put(engine: &Engine, key: &[u8], options: WriteOptions) -> MidgeResult<()> {
         .expect("the default family exists");
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     write.put(key.to_vec(), vec![7; 8 * 1024], None)?;
-    write.commit(options)
+    write.commit(options)?;
+    Ok(())
 }
 
 /// Whether each key is present after a reopen.

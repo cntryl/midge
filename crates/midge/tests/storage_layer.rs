@@ -756,7 +756,8 @@ mod streaming_scan_hardening {
         for (key, value) in rows {
             write.put(key.to_vec(), value.to_vec(), None)?;
         }
-        write.commit(WriteOptions::strict())
+        write.commit(WriteOptions::strict())?;
+        Ok(())
     }
 
     fn seed_flushed_blocks(engine: &Engine, cf_id: u32, count: usize) -> MidgeResult<()> {

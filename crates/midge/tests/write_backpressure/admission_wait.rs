@@ -45,7 +45,8 @@ fn put(
 ) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
-    tx.commit(opts)
+    tx.commit(opts)?;
+    Ok(())
 }
 
 /// Flush L0 files until compaction debt refuses writes. Only `compact_all`
@@ -310,7 +311,7 @@ fn should_apply_a_spilled_commit_once_when_it_waited_for_room() {
 
     // Act
     let committed = std::thread::scope(|scope| {
-        let commit = scope.spawn(|| tx.commit_with_sequence(waiting()));
+        let commit = scope.spawn(|| tx.commit(waiting()));
         wait_until_waiting(&engine, &family, &commit);
         engine.compact_all().expect("compact");
         commit.join().expect("commit thread")
@@ -319,8 +320,7 @@ fn should_apply_a_spilled_commit_once_when_it_waited_for_room() {
         let tx = engine
             .begin_tx(family.id(), TransactionMode::ReadOnly)
             .expect("begin");
-        tx.commit_with_sequence(WriteOptions::strict())
-            .expect("read only")
+        tx.commit(WriteOptions::strict()).expect("read only")
     };
 
     // Assert: one application took one sequence range.

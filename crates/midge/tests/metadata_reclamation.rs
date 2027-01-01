@@ -13,7 +13,8 @@ fn put(engine: &Engine, key: u32, options: WriteOptions) -> MidgeResult<()> {
     let family = engine.get_column_family("default").expect("default family");
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(key.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(options)
+    tx.commit(options)?;
+    Ok(())
 }
 
 fn assert_rows(engine: &Engine, count: u32) -> MidgeResult<()> {

@@ -94,7 +94,8 @@ fn should_isolate_the_owner_when_scratch_disk_quota_is_refused() -> MidgeResult<
 fn seed(engine: &Engine) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(b"durable".to_vec(), b"survives scratch".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn assert_readback(engine: &Engine) -> MidgeResult<()> {

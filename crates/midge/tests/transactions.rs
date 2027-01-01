@@ -177,9 +177,7 @@ mod transaction_basic {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .expect("begin write");
             writer.put(b"k".to_vec(), b"v".to_vec(), None).expect("put");
-            let sequence = writer
-                .commit_with_sequence(WriteOptions::strict())
-                .expect("seed");
+            let sequence = writer.commit(WriteOptions::strict()).expect("seed");
             let metrics = || engine.metrics().get_runtime_metrics().expect("metrics");
             let before = metrics();
             for options in [
@@ -188,26 +186,20 @@ mod transaction_basic {
                 WriteOptions::best_effort(),
             ] {
                 for read in [false, true] {
-                    for with_sequence in [false, true] {
-                        let tx = engine
-                            .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
-                            .expect("begin read");
-                        if read {
-                            assert_eq!(tx.get(b"k").unwrap(), Some(Bytes::from_static(b"v")));
-                        }
-                        assert_eq!(metrics().active_snapshots, 1);
-
-                        // Act
-                        let result = if with_sequence {
-                            tx.commit_with_sequence(options).map(Some)
-                        } else {
-                            tx.commit(options).map(|()| None)
-                        };
-
-                        // Assert
-                        assert_eq!(metrics().active_snapshots, 0);
-                        assert_eq!(result.unwrap(), with_sequence.then_some(sequence));
+                    let tx = engine
+                        .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadOnly)
+                        .expect("begin read");
+                    if read {
+                        assert_eq!(tx.get(b"k").unwrap(), Some(Bytes::from_static(b"v")));
                     }
+                    assert_eq!(metrics().active_snapshots, 1);
+
+                    // Act
+                    let result = tx.commit(options);
+
+                    // Assert
+                    assert_eq!(metrics().active_snapshots, 0);
+                    assert_eq!(result.unwrap(), sequence);
                 }
             }
             let after = metrics();
@@ -431,7 +423,7 @@ mod transaction_basic {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key1".to_vec(), b"v1".to_vec(), None).unwrap();
-            let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
+            let sequence = tx.commit(WriteOptions::buffered()).unwrap();
 
             // Act - start transaction (captures snapshot)
             let txn = engine
@@ -456,10 +448,7 @@ mod transaction_basic {
                 Some(Bytes::from_static(b"v2"))
             );
 
-            assert_eq!(
-                txn.commit_with_sequence(WriteOptions::buffered()).unwrap(),
-                sequence
-            );
+            assert_eq!(txn.commit(WriteOptions::buffered()).unwrap(), sequence);
         });
     }
 
@@ -2397,7 +2386,8 @@ mod transaction_conflicts {
                         None,
                     )?;
                     worker_barrier.wait();
-                    txn.commit(WriteOptions::buffered())
+                    txn.commit(WriteOptions::buffered())?;
+                    Ok(())
                 })();
 
                 let _ = worker_result_tx.send((worker_id, result));
@@ -4417,7 +4407,7 @@ mod transaction_semantics_hardening {
         (sst_paths[0].clone(), original)
     }
 
-    fn assert_insert_failed_closed(result: &Result<(), MidgeError>) {
+    fn assert_insert_failed_closed(result: &Result<u64, MidgeError>) {
         assert!(
             matches!(result, Err(MidgeError::Corruption(_) | MidgeError::Io(_))),
             "insert over an unreadable SST must fail with a classified read error, got {result:?}"
@@ -6555,7 +6545,7 @@ mod transaction_spill {
                 announced = true;
             }
             match tx.commit(write_options) {
-                Ok(()) => round += 1,
+                Ok(_) => round += 1,
                 Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -6631,7 +6621,7 @@ mod transaction_spill {
                         .put(key.as_bytes().to_vec(), b"works".to_vec(), None)
                         .expect("foreground put");
                     match tx_fg.commit(write_options) {
-                        Ok(()) => break,
+                        Ok(_) => break,
                         Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                             assert!(
                                 start.elapsed() < std::time::Duration::from_secs(30),

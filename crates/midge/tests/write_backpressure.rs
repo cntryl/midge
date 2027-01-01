@@ -16,7 +16,8 @@ fn write(engine: &Engine, ordinal: u32) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 #[test]
@@ -159,7 +160,8 @@ fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeRes
                 None,
             )?;
         }
-        tx.commit(WriteOptions::strict())
+        tx.commit(WriteOptions::strict())?;
+        Ok(())
     };
     let limited = || -> MidgeResult<u64> {
         Ok(engine
@@ -360,7 +362,7 @@ fn verify_idle_aggregate_pressure(
             tx.commit(write_options)
         })();
         match result {
-            Ok(()) => acknowledged[index] = Some(version),
+            Ok(_) => acknowledged[index] = Some(version),
             Err(MidgeError::WriteStall(_)) => break,
             Err(error) => return Err(error),
         }
@@ -455,7 +457,7 @@ fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64)
             tx.commit(WriteOptions::strict())
         };
         match commit() {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(MidgeError::WriteStall(_)) => {
                 rejected += 1;
                 let after = engine.metrics().get_runtime_metrics().unwrap();
@@ -618,7 +620,7 @@ fn verify_idle_reader_keeps_writes_open(
             tx.put(key.as_bytes().to_vec(), value.clone(), None)
                 .expect("stage row");
             match tx.commit(write_options) {
-                Ok(()) => return,
+                Ok(_) => return,
                 Err(error) => assert!(
                     matches!(error, MidgeError::WriteStall(_))
                         && engine

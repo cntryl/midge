@@ -61,7 +61,7 @@ impl Query {
     /// The fill mode this scan runs with: the explicit choice, or the size
     /// rule described on [`Self::cache_fill`].
     #[must_use]
-    pub fn effective_cache_fill(&self) -> CacheFill {
+    pub(crate) fn effective_cache_fill(&self) -> CacheFill {
         self.cache_fill.unwrap_or(
             if self
                 .limit
@@ -111,7 +111,7 @@ impl Query {
 
     /// Get the effective start bound for iteration
     #[inline]
-    pub fn effective_start(&self) -> Option<&[u8]> {
+    pub(crate) fn effective_start(&self) -> Option<&[u8]> {
         match (self.start.as_deref(), self.prefix.as_deref()) {
             (Some(start), Some(prefix)) => Some(start.max(prefix)),
             (Some(start), None) => Some(start),
@@ -122,7 +122,7 @@ impl Query {
 
     /// Get the effective end bound for iteration
     #[inline]
-    pub fn effective_end(&self) -> Option<Vec<u8>> {
+    pub(crate) fn effective_end(&self) -> Option<Vec<u8>> {
         match (
             self.end.as_ref().map(Bytes::as_ref),
             self.prefix

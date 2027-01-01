@@ -93,9 +93,7 @@ mod durability_wal {
             tx.delete(b"k1".to_vec()).expect("delete k1");
             tx.put(b"k2".to_vec(), b"v2".to_vec(), None)
                 .expect("put k2");
-            let deleted_at = tx
-                .commit_with_sequence(WriteOptions::strict())
-                .expect("commit delete");
+            let deleted_at = tx.commit(WriteOptions::strict()).expect("commit delete");
             let selected = super::selected_root(db_path).active.unwrap();
             let pinned =
                 std::fs::File::open(open_wal_segment(db_path)).expect("pin delete segment");

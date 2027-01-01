@@ -51,7 +51,7 @@ fn surviving_copy(compact: bool) {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     delete.delete(b"k".to_vec()).unwrap();
-    let deleted_at = delete.commit_with_sequence(WriteOptions::strict()).unwrap();
+    let deleted_at = delete.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
 
     // Act: prove the deletion has remote coverage despite failed cache cleanup.

@@ -200,9 +200,7 @@ fn spawn_writer(
                 WriteOp::Delete { key } => tx.delete(key.clone()).expect("delete"),
                 WriteOp::DeleteRange { .. } => unreachable!("no range deletes here"),
             }
-            let sequence = tx
-                .commit_with_sequence(WriteOptions::strict())
-                .expect("sync commit");
+            let sequence = tx.commit(WriteOptions::strict()).expect("sync commit");
             committed.push((sequence, op));
             completed.fetch_add(1, Ordering::SeqCst);
         }
@@ -211,7 +209,7 @@ fn spawn_writer(
 }
 
 /// Writers, each committing one operation at a time through
-/// `commit_with_sequence`; the model replays all of them in sequence order.
+/// `commit`; the model replays all of them in sequence order.
 #[test]
 fn should_match_sequence_ordered_model_given_concurrent_writers_when_reads_observe_a_snapshot() {
     // Arrange
@@ -262,7 +260,7 @@ fn should_match_sequence_ordered_model_given_concurrent_writers_when_reads_obser
         .expect("snapshot");
     let snapshot_rows = rows(&snapshot, &ScanSpec::EVERYTHING);
     let snapshot_sequence = snapshot
-        .commit_with_sequence(WriteOptions::strict())
+        .commit(WriteOptions::strict())
         .expect("read-only commit reports its snapshot sequence");
     let mut committed: Vec<(u64, WriteOp)> = writers
         .into_iter()

@@ -197,7 +197,7 @@ fn prepare_unflushed_wal(root: &std::path::Path) -> (u32, u64) {
                 .expect("write fixture key");
         }
         through = tx
-            .commit_with_sequence(WriteOptions::strict())
+            .commit(WriteOptions::strict())
             .expect("persist fixture batch");
     }
     engine

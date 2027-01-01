@@ -125,7 +125,8 @@ fn should_keep_accepting_writes_when_one_entry_is_too_large_for_a_wal_record() -
     let put = |engine: &Engine, key: &[u8], value: Vec<u8>| -> MidgeResult<()> {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), value, None)?;
-        tx.commit(WriteOptions::strict())
+        tx.commit(WriteOptions::strict())?;
+        Ok(())
     };
     let largest_admitted = WAL_RECORD - 3 - 31;
 

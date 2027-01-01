@@ -85,7 +85,7 @@ fn write_keys(engine: &Engine, cf_id: u32, ids: &[u32], generation: u64) {
                     .expect("stage benchmark value");
             }
             match transaction.commit(WriteOptions::buffered()) {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(MidgeError::WriteStall(_)) => {
                     engine
                         .wait_for_write_stall_clear(cf_id, WRITE_STALL_WAIT)

@@ -1,4 +1,4 @@
-//! The cloud-durable frontier API (#936): `Transaction::commit_with_sequence`,
+//! The cloud-durable frontier API (#936): `Transaction::commit`,
 //! `Engine::cloud_durable_sequence`, and `Engine::wait_cloud_durable`.
 //!
 //! The crash matrix in `docs/user-guides/transaction-durability-contract.md`
@@ -72,7 +72,7 @@ fn commit_one_with(
         .begin_tx(cf_id, TransactionMode::ReadWrite)
         .expect("begin");
     tx.put(key.to_vec(), value.to_vec(), None).expect("put");
-    tx.commit_with_sequence(options).expect("cloud commit")
+    tx.commit(options).expect("cloud commit")
 }
 
 fn read_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Option<bytes::Bytes> {
@@ -105,9 +105,7 @@ fn should_return_buffered_commits_when_remote_publication_is_delayed() {
         for index in 0..4 {
             tx.put(vec![index], vec![b'x'; bytes], None).expect("put");
         }
-        let sequence = tx
-            .commit_with_sequence(WriteOptions::buffered())
-            .expect("commit");
+        let sequence = tx.commit(WriteOptions::buffered()).expect("commit");
 
         // Assert
         assert!(engine.cloud_durable_sequence().unwrap() < sequence);
@@ -214,9 +212,7 @@ fn should_publish_buffered_cloud_spilled_writes_when_the_background_seal_is_due(
     }
 
     // Act: observe the frontier without asking the engine to force a seal.
-    let sequence = tx
-        .commit_with_sequence(WriteOptions::buffered())
-        .expect("commit");
+    let sequence = tx.commit(WriteOptions::buffered()).expect("commit");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while engine.cloud_durable_sequence().unwrap() < sequence {
         assert!(
@@ -333,7 +329,7 @@ fn should_release_read_only_snapshot_when_strict_commit_observes_a_late_upload()
     );
 
     // Act
-    let snapshot = reader.commit_with_sequence(WriteOptions::strict());
+    let snapshot = reader.commit(WriteOptions::strict());
 
     // Assert
     assert_eq!(snapshot.expect("read-only commit"), sequence);
@@ -496,15 +492,12 @@ fn should_return_increasing_assigned_sequences_given_local_writes_when_committed
             .expect("begin");
         tx.put(i.to_be_bytes().to_vec(), b"v".to_vec(), None)
             .expect("put");
-        sequences.push(
-            tx.commit_with_sequence(WriteOptions::strict())
-                .expect("sync commit"),
-        );
+        sequences.push(tx.commit(WriteOptions::strict()).expect("sync commit"));
     }
     let read_only = engine
         .begin_tx(cf_id, TransactionMode::ReadOnly)
         .expect("begin read-only")
-        .commit_with_sequence(WriteOptions::strict())
+        .commit(WriteOptions::strict())
         .expect("read-only commit");
 
     // Assert: each write got a later sequence, none exceeds the committed
@@ -535,7 +528,7 @@ fn should_accept_an_assertion_only_strict_commit_when_a_flushed_best_effort_load
         .expect("begin load");
     load.put(b"k".to_vec(), b"v".to_vec(), None).expect("put");
     let loaded = load
-        .commit_with_sequence(WriteOptions::best_effort())
+        .commit(WriteOptions::best_effort())
         .expect("best_effort commit");
     engine.flush_cf(&family).expect("flush the load");
 
@@ -580,7 +573,7 @@ fn should_not_report_a_best_effort_commit_as_cloud_durable_when_a_later_logged_c
     tx.put(b"unlogged".to_vec(), b"v".to_vec(), None)
         .expect("put");
     let unlogged = tx
-        .commit_with_sequence(WriteOptions::best_effort())
+        .commit(WriteOptions::best_effort())
         .expect("best_effort commit");
     let logged = commit_one(&engine, cf_id, b"logged", b"v");
     assert!(engine
@@ -615,7 +608,7 @@ fn load_one(engine: &Engine, cf_id: u32, key: &[u8]) -> u64 {
         .begin_tx(cf_id, TransactionMode::ReadWrite)
         .expect("begin load");
     tx.put(key.to_vec(), b"v".to_vec(), None).expect("put");
-    tx.commit_with_sequence(WriteOptions::best_effort())
+    tx.commit(WriteOptions::best_effort())
         .expect("best_effort commit")
 }
 
@@ -696,7 +689,8 @@ fn assert_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Result<(), MidgeError>
     check
         .assert_value(key.to_vec(), Some(b"v".to_vec()))
         .expect("assert");
-    check.commit(WriteOptions::strict())
+    check.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 #[test]

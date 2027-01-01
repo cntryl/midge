@@ -797,7 +797,8 @@ fn incompressible(len: usize) -> Vec<u8> {
 fn commit_one(engine: &Engine, key: &[u8], value: Vec<u8>) -> crate::MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value, None)?;
-    tx.commit(crate::WriteOptions::strict())
+    tx.commit(crate::WriteOptions::strict())?;
+    Ok(())
 }
 
 #[test]

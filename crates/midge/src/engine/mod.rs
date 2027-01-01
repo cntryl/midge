@@ -495,7 +495,7 @@ impl Engine {
     /// Wait until the cloud holds the commit at `sequence`, and every commit
     /// before it that has a WAL record.
     ///
-    /// Pair this with [`Transaction::commit_with_sequence`](api::Transaction::commit_with_sequence):
+    /// Pair this with [`Transaction::commit`](api::Transaction::commit):
     /// commit at local latency with `WriteOptions::buffered()`, then wait
     /// here only where the stronger guarantee is needed. Waiting may seal the
     /// open WAL segment early so the covering upload starts, as

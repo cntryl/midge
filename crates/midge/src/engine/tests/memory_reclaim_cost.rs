@@ -34,7 +34,8 @@ fn commit_oversized(engine: &Engine) -> MidgeResult<()> {
         let key = format!("oversized-{part}").into_bytes();
         oversized.put(key, vec![1; 10 * 1024 * 1024], None)?;
     }
-    oversized.commit(WriteOptions::best_effort())
+    oversized.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 #[test]

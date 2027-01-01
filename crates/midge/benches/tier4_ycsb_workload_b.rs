@@ -90,7 +90,7 @@ fn run_workload_b(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
                                 .expect("begin");
                             tx.put(k.to_vec(), v.clone(), None).expect("warmup put");
                             tx.commit(cntryl_midge::WriteOptions::best_effort())
-                            // Fast warmup
+                                .map(drop)
                         })
                         .expect("warmup commit");
                     }
@@ -141,7 +141,8 @@ fn run_workload_b(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
                                     .begin_tx(cf_id, cntryl_midge::TransactionMode::ReadWrite)
                                     .expect("measured begin");
                                 tx.put(k.to_vec(), v.clone(), None).expect("measured put");
-                                tx.commit(measured_write_opts)
+                                tx.commit(measured_write_opts)?;
+                                Ok(())
                             })
                             .expect("measured commit")
                         }

@@ -344,7 +344,8 @@ fn write_rows(engine: &Engine, rows: &[(&str, Option<&str>)]) -> Result<(), Midg
             tx.delete(key.as_bytes().to_vec())?;
         }
     }
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn assert_exact(engine: &Engine, expected: &BTreeMap<String, String>) {

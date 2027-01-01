@@ -30,7 +30,7 @@ pub fn commit_update(
     retry_write_stall_observed(engine, cf, stop, || {
         let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), value.clone(), None)?;
-        let sequence = tx.commit_with_sequence(options)?;
+        let sequence = tx.commit(options)?;
         if let Some(acknowledged) = acknowledged {
             acknowledged.0.lock().unwrap().insert(key, (sequence, fill));
         }

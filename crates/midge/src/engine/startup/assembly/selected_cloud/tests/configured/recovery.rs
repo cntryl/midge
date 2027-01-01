@@ -234,7 +234,7 @@ fn should_reduce_selected_wal_range_requests_when_the_recovery_window_is_larger(
     let value = vec![17; 240 * 1024];
     let mut write = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     write.put(b"range".to_vec(), value.clone(), None)?;
-    let through = write.commit_with_sequence(WriteOptions::strict())?;
+    let through = write.commit(WriteOptions::strict())?;
     cloud.crash(writer);
     let image = cloud.objects.image();
 
@@ -317,7 +317,7 @@ fn failed_checkpoint_unlink(path: &Path) -> MidgeResult<(CloudRestart, String)> 
     let writer = Engine::open(cloud.options(path).build()?)?;
     let mut tx = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(b"scratch".to_vec(), vec![17; 240 * 1024], None)?;
-    let through = tx.commit_with_sequence(WriteOptions::strict())?;
+    let through = tx.commit(WriteOptions::strict())?;
     cloud.crash(writer);
     let observer = Arc::new(BlockCheckpointUnlink {
         private: cloud.private.clone(),
@@ -455,7 +455,7 @@ fn should_recover_every_accepted_large_key_when_a_strict_commit_crashes_before_f
     txn.put(key.clone(), b"v".to_vec(), None)?;
 
     // Act
-    let committed = txn.commit_with_sequence(WriteOptions::strict());
+    let committed = txn.commit(WriteOptions::strict());
     let after = writer.cloud_durable_sequence()?;
     cloud.crash(writer);
 
@@ -578,7 +578,7 @@ fn should_replay_a_large_accepted_row_when_it_uses_most_of_one_checkpoint() -> M
     let value = vec![17; 240 * 1024];
     let mut txn = writer.begin_tx(0, TransactionMode::ReadWrite)?;
     txn.put(b"large".to_vec(), value.clone(), None)?;
-    let sequence = txn.commit_with_sequence(WriteOptions::strict())?;
+    let sequence = txn.commit(WriteOptions::strict())?;
     cloud.crash(writer);
 
     // Act
@@ -704,7 +704,7 @@ fn should_stream_complete_transactions_when_the_tail_exceeds_replay_memtable_spa
     for index in 0..12_u8 {
         let mut txn = writer.begin_tx(0, TransactionMode::ReadWrite)?;
         txn.put(vec![index], vec![index; 160 * 1024], None)?;
-        through = txn.commit_with_sequence(WriteOptions::strict())?;
+        through = txn.commit(WriteOptions::strict())?;
     }
     cloud.crash(writer);
     let small = cloud

@@ -232,7 +232,7 @@ fn commit_rotation_value(engine: &Engine, cf_id: ColumnFamilyId, ordinal: usize,
         tx.put(key.clone(), value.clone(), None)
             .expect("put rotation value");
         match tx.commit(WriteOptions::strict()) {
-            Ok(()) => return,
+            Ok(_) => return,
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 assert!(
                     engine

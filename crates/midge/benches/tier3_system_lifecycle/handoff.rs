@@ -84,7 +84,7 @@ fn seed(root: &Path, mode: &str) {
                     tx.put(key.to_vec(), value.clone(), None).unwrap();
                 }
                 match tx.commit(WriteOptions::best_effort()) {
-                    Ok(()) => break,
+                    Ok(_) => break,
                     Err(MidgeError::Busy(_)) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -118,7 +118,7 @@ fn writes(engine: &Engine, id: u32, stop: &AtomicBool, ack: &mpsc::SyncSender<u6
                 tx.commit(WriteOptions::buffered())
             });
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if ordinal == 0 {
                     let _ = ack.try_send(micros(SystemTime::now()));
                 }

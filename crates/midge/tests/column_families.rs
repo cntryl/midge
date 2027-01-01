@@ -343,7 +343,8 @@ fn should_return_clean_error_given_write_racing_concurrent_drop_when_same_cf() {
         let result = (|| -> cntryl_midge::MidgeResult<()> {
             let mut tx = write_engine.begin_tx(cf_id, cntryl_midge::TransactionMode::ReadWrite)?;
             tx.put(b"racing-key".to_vec(), b"racing-value".to_vec(), None)?;
-            tx.commit(cntryl_midge::WriteOptions::strict())
+            tx.commit(cntryl_midge::WriteOptions::strict())?;
+            Ok(())
         })();
         write_results
             .send(("write", result))

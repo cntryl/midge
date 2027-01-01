@@ -147,7 +147,7 @@ mod cloud_eventual_flush {
         tx.put(key.to_vec(), value.to_vec(), None)
             .expect("put small value");
         let sequence = tx
-            .commit_with_sequence(WriteOptions::buffered())
+            .commit(WriteOptions::buffered())
             .expect("commit small value");
         let published = engine.wait_cloud_durable(sequence, Duration::from_secs(20));
         assert!(published.expect("wait for the segment"));
@@ -214,7 +214,7 @@ mod cloud_eventual_flush {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"pending".to_vec(), b"value".to_vec(), None)
             .unwrap();
-        let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
+        let sequence = tx.commit(WriteOptions::buffered()).unwrap();
         entered_rx.recv_timeout(timeout).expect("WAL upload held");
         let pending = metrics.get_runtime_metrics().unwrap();
         let published_pending = metrics.get_pending_cloud_uploads();
@@ -763,7 +763,7 @@ mod cloud_many_families {
                 .expect("transaction");
             tx.put(b"key".to_vec(), value.to_vec(), None).expect("put");
             let error = match tx.commit(WriteOptions::strict()) {
-                Ok(()) => return,
+                Ok(_) => return,
                 Err(error @ (MidgeError::NoSpace(_) | MidgeError::WriteStall(_))) => error,
                 Err(error) => panic!("cloud commit: {error}"),
             };
@@ -1380,7 +1380,7 @@ mod commit_and_flush_order {
                         .put(round.to_be_bytes().to_vec(), value(round), None)
                         .and_then(|()| write.commit(WriteOptions::buffered()));
                     match result {
-                        Ok(()) => break,
+                        Ok(_) => break,
                         Err(MidgeError::WriteStall(_) | MidgeError::NoSpace(_))
                             if Instant::now() < deadline =>
                         {

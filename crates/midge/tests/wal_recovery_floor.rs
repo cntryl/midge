@@ -39,9 +39,7 @@ impl SyncedHistory {
                 .expect("transaction");
             tx.put(key.to_vec(), b"acknowledged".to_vec(), None)
                 .expect("put");
-            last_sequence = tx
-                .commit_with_sequence(WriteOptions::strict())
-                .expect("sync commit");
+            last_sequence = tx.commit(WriteOptions::strict()).expect("sync commit");
             if first_end.is_none() {
                 let file = fs.open_read(&path).expect("first WAL");
                 first_end = Some(usize::try_from(file.len().unwrap()).unwrap());
@@ -116,7 +114,7 @@ fn should_recover_all_acknowledged_rows_when_lost_bytes_are_restored_after_refus
         );
     }
     tx.put(b"next".to_vec(), b"value".to_vec(), None).unwrap();
-    assert!(tx.commit_with_sequence(WriteOptions::strict()).unwrap() > history.last_sequence);
+    assert!(tx.commit(WriteOptions::strict()).unwrap() > history.last_sequence);
     reopened.shutdown(Duration::from_secs(5)).unwrap();
 }
 

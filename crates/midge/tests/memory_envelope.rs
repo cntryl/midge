@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 fn overwrite(engine: &Engine, family: &ColumnFamilyHandle, byte: u8) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     transaction.put(b"key".to_vec(), vec![byte; 64 * 1024], None)?;
-    transaction.commit(WriteOptions::buffered())
+    transaction.commit(WriteOptions::buffered())?;
+    Ok(())
 }
 
 fn commit_cloud_async_when_admitted(
@@ -23,7 +24,7 @@ fn commit_cloud_async_when_admitted(
             transaction.put(key.clone(), value.clone(), None)?;
         }
         match transaction.commit(WriteOptions::buffered()) {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(MidgeError::WriteStall(_)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(!remaining.is_zero(), "cloud write admission never cleared");
@@ -558,7 +559,8 @@ fn put_synced(engine: &Engine, key: &[u8], value: Vec<u8>) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value, None)?;
-    transaction.commit(WriteOptions::strict())
+    transaction.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn read_length(engine: &Engine, key: &[u8]) -> Result<Option<usize>, String> {
@@ -595,7 +597,7 @@ fn put_small_entries(engine: &Engine, entries: u32) {
                 })
                 .and_then(|()| transaction.commit(WriteOptions::buffered()));
             match result {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -616,7 +618,8 @@ fn delete_sessions(engine: &Engine, sessions: std::ops::Range<u32>) -> MidgeResu
     for index in sessions {
         transaction.delete_range(nested_name(index, "/"), nested_name(index, "0"))?;
     }
-    transaction.commit(WriteOptions::buffered())
+    transaction.commit(WriteOptions::buffered())?;
+    Ok(())
 }
 
 #[test]

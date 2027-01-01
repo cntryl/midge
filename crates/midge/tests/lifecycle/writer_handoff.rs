@@ -830,7 +830,7 @@ fn write_slots_until_handoff(
             tx.commit(WriteOptions::buffered())
         });
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 last += 1;
                 if last == 2 {
                     ready.send(()).unwrap();

@@ -112,7 +112,8 @@ fn put(engine: &Engine, key: &[u8], options: WriteOptions) -> Result<(), MidgeEr
     let cf = engine.get_column_family("default").expect("default");
     let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"v".to_vec(), None)?;
-    tx.commit(options)
+    tx.commit(options)?;
+    Ok(())
 }
 
 fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {

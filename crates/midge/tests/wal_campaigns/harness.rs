@@ -489,7 +489,7 @@ impl Campaign {
         if acknowledged && durability == Durability::Sync {
             self.history.synced(id);
         }
-        self.check_operation("commit", committed)?;
+        self.check_operation("commit", committed.map(drop))?;
         Ok(acknowledged)
     }
 

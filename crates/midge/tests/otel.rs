@@ -27,7 +27,8 @@ fn traces() -> &'static TraceHost {
 fn put(engine: &Engine, cf: u32, key: &[u8], value: Vec<u8>) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value, None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn seed_compaction(engine: &Engine) -> MidgeResult<()> {
@@ -588,7 +589,7 @@ mod upload_links {
     fn commit_async(engine: &Engine, key: &[u8]) -> MidgeResult<u64> {
         let mut tx = engine.begin_tx(default_family(engine), TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), b"value".to_vec(), None)?;
-        tx.commit_with_sequence(WriteOptions::buffered())
+        tx.commit(WriteOptions::buffered())
     }
 
     /// Commit, waiting out the stall while a sealed segment is still being

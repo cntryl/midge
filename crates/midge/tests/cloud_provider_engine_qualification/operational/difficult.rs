@@ -113,7 +113,7 @@ fn write_generation(
         tx.delete_range(vec![start], vec![start + 8])
             .expect("range tombstone");
         match tx.commit(WriteOptions::strict()) {
-            Ok(()) => break,
+            Ok(_) => break,
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 progress.report_wait(engine, "difficult write admission");
                 std::thread::sleep(std::time::Duration::from_millis(25));

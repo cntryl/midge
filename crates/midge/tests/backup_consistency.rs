@@ -33,10 +33,10 @@ fn should_require_a_flush_before_backing_up_unlogged_writes() -> cntryl_midge::M
         unlogged.commit(WriteOptions::best_effort())?;
         let mut spilled = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         spilled.put(b"large".to_vec(), value.clone(), None)?;
-        let first = spilled.commit_with_sequence(WriteOptions::best_effort())?;
+        let first = spilled.commit(WriteOptions::best_effort())?;
         let mut logged = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         logged.put(b"later".to_vec(), b"logged".to_vec(), None)?;
-        let latest = logged.commit_with_sequence(WriteOptions::strict())?;
+        let latest = logged.commit(WriteOptions::strict())?;
         assert!(latest > first);
 
         // Act
@@ -406,7 +406,7 @@ fn should_restore_split_cloud_simulation_layout_given_valid_backup() -> cntryl_m
     engine.flush_cf(&default)?;
     let mut wal = engine.begin_tx(default.id(), TransactionMode::ReadWrite)?;
     wal.put(b"tail".to_vec(), b"logged".to_vec(), None)?;
-    let through = wal.commit_with_sequence(WriteOptions::strict())?;
+    let through = wal.commit(WriteOptions::strict())?;
     let staging_object = "cloud_store/wal/.unpublished.tmp";
     std::fs::write(source.join(staging_object), b"partial WAL")?;
     let timeout = Duration::from_secs(10);
@@ -463,7 +463,7 @@ fn commit_value(engine: &Engine, cf_id: u32, key: &[u8], value: &[u8]) {
             transaction.commit(WriteOptions::strict())
         })();
         match attempt {
-            Ok(()) => return,
+            Ok(_) => return,
             Err(MidgeError::Busy(_)) => std::thread::yield_now(),
             Err(error) => panic!("concurrent writer failed: {error}"),
         }

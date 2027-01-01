@@ -361,7 +361,7 @@ fn should_abort_physical_history_when_child_requested() {
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .unwrap();
         tx.delete_range(b"key-".to_vec(), b"key.".to_vec()).unwrap();
-        let deleted = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
+        let deleted = tx.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&cf).unwrap();
         let engine = if matches!(case.backend, Backend::CloudSimulated) {
             retire_cloud_wal_before_compaction(engine, &case, deleted)
@@ -397,7 +397,7 @@ fn should_collect_tombstone_when_live_runtime_receives_cloud_wal_retirement() {
     delete
         .delete_range(b"key-".to_vec(), b"key.".to_vec())
         .unwrap();
-    let deleted = delete.commit_with_sequence(WriteOptions::strict()).unwrap();
+    let deleted = delete.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     let retained = selected_cloud_root(path);
     assert!(retained.wal.is_some());

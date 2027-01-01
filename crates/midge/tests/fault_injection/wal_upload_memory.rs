@@ -185,7 +185,7 @@ fn should_confirm_each_commit_when_its_waiting_segment_is_published() -> MidgeRe
     let family = engine.get_column_family("default").unwrap().id();
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(b"last".to_vec(), b"row".to_vec(), None)?;
-    let last = tx.commit_with_sequence(WriteOptions::buffered())?;
+    let last = tx.commit(WriteOptions::buffered())?;
 
     // Act
     let early = engine.wait_cloud_durable(last, Duration::from_millis(200))?;
@@ -517,7 +517,7 @@ fn should_publish_every_waiting_segment_when_together_they_outlast_one_storage_t
     }
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(b"last".to_vec(), b"row".to_vec(), None)?;
-    let last = tx.commit_with_sequence(WriteOptions::buffered())?;
+    let last = tx.commit(WriteOptions::buffered())?;
     let before = cloud.wal_uploads();
 
     // Act

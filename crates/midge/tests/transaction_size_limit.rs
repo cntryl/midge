@@ -121,7 +121,7 @@ fn fill(
 }
 
 /// Fill one transaction to the limit, or just above it, and commit it.
-fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResult<()>> {
+fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResult<u64>> {
     let directory = tempfile::tempdir()?;
     let engine = open(directory.path(), mode)?;
     let limit = engine.max_transaction_bytes().expect("cloud has a limit");

@@ -103,7 +103,7 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
         tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)
             .expect("put");
         match tx.commit(WriteOptions::strict()) {
-            Ok(()) => engine.flush_cf(&family).expect("flush"),
+            Ok(_) => engine.flush_cf(&family).expect("flush"),
             Err(error) => {
                 assert!(matches!(error, MidgeError::WriteStall(_)), "{error}");
                 stalled = true;

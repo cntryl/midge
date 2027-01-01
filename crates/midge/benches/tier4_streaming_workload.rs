@@ -79,7 +79,8 @@ fn spawn_writer(
             let result = ycsb::retry_write_stall_observed(&engine, cf_id, &stop, || {
                 let mut tx = engine.begin_tx(cf_id, cntryl_midge::TransactionMode::ReadWrite)?;
                 tx.put(key.to_vec(), value.to_vec(), None)?;
-                tx.commit(write_opts)
+                tx.commit(write_opts)?;
+                Ok(())
             });
 
             if count {

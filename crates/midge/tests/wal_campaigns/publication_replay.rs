@@ -97,9 +97,7 @@ impl Campaign {
                 .begin_tx(family.id(), TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(vec![0], b"during".to_vec(), None).unwrap();
-            let sequence = tx
-                .commit_with_sequence(cntryl_midge::WriteOptions::strict())
-                .unwrap();
+            let sequence = tx.commit(cntryl_midge::WriteOptions::strict()).unwrap();
             engine.flush_cf(&family).unwrap();
             let winner = usize::from(schedule.reverse_release);
             compute[winner].resume();

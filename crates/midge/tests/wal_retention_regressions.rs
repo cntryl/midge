@@ -69,7 +69,7 @@ fn retire_history(pin: Pin) -> Root {
             None,
         )
         .unwrap();
-        through = tx.commit_with_sequence(WriteOptions::strict()).unwrap();
+        through = tx.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&default).unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -553,7 +553,7 @@ impl Harness {
             WriteOptions::buffered()
         };
         match tx.commit(options) {
-            Ok(()) => self.model.commit(clock, ops.to_vec(), sync),
+            Ok(_) => self.model.commit(clock, ops.to_vec(), sync),
             Err(MidgeError::WriteStall(_)) => {
                 // Local write stalls reject admission before the transaction is applied.
                 // Compare immediately so the model also detects an accidental partial write.

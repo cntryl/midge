@@ -274,7 +274,7 @@ fn write(
                 .expect("dense range tombstones");
         }
         match tx.commit(WriteOptions::strict()) {
-            Ok(()) => return,
+            Ok(_) => return,
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 std::thread::sleep(Duration::from_millis(25));
             }

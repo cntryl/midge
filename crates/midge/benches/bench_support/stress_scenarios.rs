@@ -1780,7 +1780,8 @@ fn write_batch(
             row,
         )?;
     }
-    transaction.commit(write_options(config.cloud))
+    transaction.commit(write_options(config.cloud))?;
+    Ok(())
 }
 
 fn append_generated_row(

@@ -52,7 +52,8 @@ fn commit(
 ) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     stage(&mut tx)?;
-    tx.commit(WriteOptions::best_effort())
+    tx.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 fn key(prefix: &str, round: u32, row: u32) -> Vec<u8> {

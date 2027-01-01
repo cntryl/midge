@@ -1042,7 +1042,7 @@ mod memory_management {
                 tx.put(key.into_bytes(), value, None).unwrap();
 
                 match tx.commit(WriteOptions::buffered()) {
-                    Ok(()) => {
+                    Ok(_) => {
                         write_count += 1;
                     }
                     Err(MidgeError::WriteStall(_)) => {
@@ -1568,7 +1568,8 @@ mod backpressure {
     ) -> Result<(), MidgeError> {
         let mut txn = engine.begin_tx(cf_id, TransactionMode::ReadWrite)?;
         txn.put(key, value, None)?;
-        txn.commit(WriteOptions::buffered())
+        txn.commit(WriteOptions::buffered())?;
+        Ok(())
     }
 
     fn write_until_committed(
@@ -1849,7 +1850,7 @@ mod backpressure {
                     .expect("put");
 
                 match txn.commit(WriteOptions::buffered()) {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(MidgeError::WriteStall(_msg)) => {
                         write_stall_observed = true;
                         break;
@@ -1909,7 +1910,7 @@ mod backpressure {
                 txn.put(key.as_bytes().to_vec(), value, None).expect("put");
 
                 match txn.commit(write_options) {
-                    Ok(()) => total_writes += 1,
+                    Ok(_) => total_writes += 1,
                     Err(MidgeError::WriteStall(_)) => {
                         total_stalls += 1;
                         std::thread::sleep(Duration::from_millis(10));
@@ -1993,7 +1994,7 @@ mod backpressure {
                             .expect("put");
 
                         match txn.commit(write_opts) {
-                            Ok(()) => writes += 1,
+                            Ok(_) => writes += 1,
                             Err(MidgeError::WriteStall(_)) => {
                                 stalls += 1;
                                 std::thread::sleep(Duration::from_millis(5));

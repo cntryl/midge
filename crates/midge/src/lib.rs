@@ -266,10 +266,7 @@ pub use engine::{
     PreparedReplacement, StorageVerifier, Transaction, TransactionMode, WriterHandoffConfig,
     WriterState, WriterStateChange,
 };
-pub use interfaces::{
-    DynEngine, DynTransaction, EngineAdministration, EngineApi, ErasedEngine, TransactionApi,
-    TransactionConditions,
-};
+pub use interfaces::TransactionApi;
 
 // Scan API
 pub use cntryl_midge_table::sst::cache::CacheFill;

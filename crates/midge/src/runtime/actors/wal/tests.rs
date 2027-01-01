@@ -2067,7 +2067,8 @@ fn put_one(
 ) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family.id(), crate::TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"after-partial-apply".to_vec(), None)?;
-    tx.commit(options)
+    tx.commit(options)?;
+    Ok(())
 }
 
 #[cfg(feature = "failpoints")]

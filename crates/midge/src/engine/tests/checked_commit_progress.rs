@@ -18,7 +18,8 @@ fn open(directory: &std::path::Path) -> MidgeResult<Engine> {
 fn put(engine: &Engine, family: u32, key: Vec<u8>) -> MidgeResult<()> {
     let mut write = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     write.put(key, b"value".to_vec(), None)?;
-    write.commit(WriteOptions::best_effort())
+    write.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 /// Runs `commit` while a client overwrites small keys in `busy`, waiting
@@ -69,7 +70,8 @@ fn bulk_write(engine: &Engine, family: u32, round: u8, checked: bool) -> MidgeRe
             write.put(key, vec![round; 4096], None)?;
         }
     }
-    write.commit(WriteOptions::best_effort())
+    write.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 /// Commit a bulk write beside a client that writes to `busy_family`, or to the

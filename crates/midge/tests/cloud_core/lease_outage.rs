@@ -38,7 +38,8 @@ fn put(engine: &Engine, key: &str, options: WriteOptions) -> MidgeResult<()> {
     let family = engine.get_column_family("default").expect("default family");
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     write.put(key.as_bytes().to_vec(), b"value".to_vec(), None)?;
-    write.commit(options)
+    write.commit(options)?;
+    Ok(())
 }
 
 fn holds(engine: &Engine, key: &str) -> bool {
@@ -71,7 +72,7 @@ fn should_recover_a_selected_commit_when_its_control_readback_fails() {
             let result = if asynchronous {
                 let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
                 tx.put(b"during".to_vec(), b"value".to_vec(), None).unwrap();
-                let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
+                let sequence = tx.commit(WriteOptions::buffered()).unwrap();
                 // The writer keeps retrying while it can. Until it gives up, a
                 // wait reports that the commit is not durable yet.
                 let deadline = Instant::now() + Duration::from_mins(1);

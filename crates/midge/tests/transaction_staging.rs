@@ -38,7 +38,8 @@ fn write_rows(
     for index in range {
         transaction.put(key(index), value(index), None)?;
     }
-    transaction.commit(write)
+    transaction.commit(write)?;
+    Ok(())
 }
 
 fn assert_rows(engine: &Engine, family: &ColumnFamilyHandle, count: usize) {

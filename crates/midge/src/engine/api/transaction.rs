@@ -684,16 +684,20 @@ impl Transaction {
         self.conflict_policy = conflict_policy;
     }
 
-    /// Commit this transaction with the provided durability options.
+    /// Commit this transaction and return its sequence.
     ///
-    /// A read-only commit validates the options against the storage mode and
-    /// releases its snapshot without syncing the WAL or waiting for cloud
-    /// durability. This also applies to `sync()` and `cloud_strict()` where valid.
+    /// For a commit with writes this is the sequence the write was assigned.
+    /// [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable) can
+    /// wait for it. A commit without writes allocates no sequence and returns
+    /// the transaction's start sequence: everything it read is at or below it,
+    /// so waiting on it covers what the transaction depended on, except data
+    /// that `best_effort()` commits wrote and no flush has published yet.
+    ///
+    /// A read-only commit releases its snapshot without syncing the WAL or
+    /// waiting for cloud durability, whatever the options say.
     ///
     /// # Errors
     ///
-    /// Returns `MidgeError::InvalidArgument` for options incompatible with the
-    /// storage mode, including on a read-only commit.
     /// Returns an error when commit coordination, WAL durability, or cloud durability
     /// confirmation fails.
     ///
@@ -701,36 +705,14 @@ impl Transaction {
     /// means the write crossed a point where it may be visible or replayed
     /// after restart, but Midge could not confirm the requested durability.
     /// Check whether it applied, for example with an application-level
-    /// idempotency key, before writing it again. A runtime response timeout
-    /// for a commit with writes is reported as `OutcomeUnknown` too, because
-    /// the timeout removes the caller's response route without cancelling the
-    /// admitted transaction, which may still be applied and synced. A plain
+    /// idempotency key, before writing it again. A commit with writes that
+    /// takes longer than the operation timeout is reported as
+    /// `OutcomeUnknown` too, because the admitted transaction is not
+    /// cancelled and may still be applied and synced. A plain
     /// [`MidgeError::Timeout`](crate::MidgeError::Timeout) therefore only
     /// comes back from commits that cannot have changed state. Midge never
     /// retries a write after either response itself. `Fenced` is returned
     /// when the transaction was not applied and has no WAL record to replay.
-    pub fn commit(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<()> {
-        self.commit_with_sequence(opts).map(|_sequence| ())
-    }
-
-    /// Commit and return the sequence the caller can wait on for cloud
-    /// durability through [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable).
-    ///
-    /// A read-only commit validates the options, releases its snapshot and
-    /// returns the captured sequence without waiting for storage. Use
-    /// [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable) separately
-    /// to confirm cloud coverage of that sequence.
-    ///
-    /// For a commit with writes this is the sequence the write was assigned.
-    /// A commit without writes allocates no sequence and returns the
-    /// transaction's start sequence: everything it read is at or below it, so
-    /// waiting on it covers what the transaction depended on, except data that
-    /// `best_effort()` commits wrote and no flush has published yet. Errors and
-    /// their meaning are those of [`Self::commit`].
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::commit`].
     #[cfg_attr(
         not(feature = "otel"),
         tracing::instrument(
@@ -740,7 +722,7 @@ impl Transaction {
             fields(strict = opts.is_strict())
         )
     )]
-    pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
+    pub fn commit(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         #[cfg(feature = "otel")]
         {
             let span = self.commit_span(opts);

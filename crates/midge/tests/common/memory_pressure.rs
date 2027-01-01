@@ -38,7 +38,7 @@ fn bury(engine: &Engine, round: u32) -> bool {
     // earlier pressure hint, so this fills all that admission allows.
     let opts = WriteOptions::best_effort().with_admission_timeout(Duration::ZERO);
     match tx.commit(opts) {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => false,
         Err(error) => panic!("unexpected write failure: {error}"),
     }

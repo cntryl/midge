@@ -8560,7 +8560,7 @@ mod cloud_crash_recovery {
             .expect("begin write tx");
         tx.put(key.to_vec(), value.to_vec(), None)
             .expect("put value");
-        tx.commit_with_sequence(opts).expect("commit value")
+        tx.commit(opts).expect("commit value")
     }
 
     fn assert_value_visible(engine: &Engine, key: &[u8], expected: &[u8]) {
@@ -10377,7 +10377,7 @@ mod storage_verification_hardening {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"healthy".to_vec(), b"value".to_vec(), None)
             .unwrap();
-        let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
+        let sequence = tx.commit(WriteOptions::buffered()).unwrap();
 
         // Act
         let caller = std::thread::spawn(move || verifier.verify_storage(timeout));

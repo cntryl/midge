@@ -46,7 +46,7 @@ fn should_restore_the_surviving_family_when_the_last_writer_was_dropped_before_r
             .begin_tx(family.id(), TransactionMode::ReadWrite)
             .unwrap();
         write.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-        frontier = write.commit_with_sequence(WriteOptions::strict()).unwrap();
+        frontier = write.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(family).unwrap();
     }
     engine.drop_column_family(retired.id()).unwrap();

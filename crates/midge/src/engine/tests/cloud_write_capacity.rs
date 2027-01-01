@@ -129,13 +129,15 @@ fn commit_large(engine: &Engine, mib: usize, options: WriteOptions) -> MidgeResu
             None,
         )?;
     }
-    transaction.commit(options)
+    transaction.commit(options)?;
+    Ok(())
 }
 
 fn commit_small(engine: &Engine) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     transaction.put(b"small".to_vec(), b"value".to_vec(), None)?;
-    transaction.commit(WriteOptions::strict())
+    transaction.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
@@ -255,7 +257,7 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
             incompressible(&mut state, 17 * 1024 * 1024),
             None,
         )?;
-        result = transaction.commit(options);
+        result = transaction.commit(options).map(drop);
     }
     result
 }

@@ -11,17 +11,18 @@ const MIB: usize = 1024 * 1024;
 fn write(engine: &Engine, ordinal: u32) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::strict())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
-fn stall_of(result: MidgeResult<()>) -> (WriteStallReason, Option<u32>) {
+fn stall_of<T: std::fmt::Debug>(result: MidgeResult<T>) -> (WriteStallReason, Option<u32>) {
     match result {
         Err(MidgeError::WriteStall(stall)) => (stall.reason(), stall.family()),
         other => panic!("expected a write stall, got {other:?}"),
     }
 }
 
-fn limit_of(result: MidgeResult<()>) -> (ResourceLimitReason, Option<u32>) {
+fn limit_of<T: std::fmt::Debug>(result: MidgeResult<T>) -> (ResourceLimitReason, Option<u32>) {
     match result {
         Err(MidgeError::ResourceLimit(limit)) => (limit.reason(), limit.family()),
         other => panic!("expected a resource limit, got {other:?}"),
@@ -55,7 +56,7 @@ fn should_report_l0_slots_when_a_family_has_no_free_slot() -> MidgeResult<()> {
     let mut ordinal = 0;
 
     // Act
-    let refused = loop {
+    let refused: MidgeResult<()> = loop {
         assert!(ordinal < 64, "hard admission must remain bounded");
         match write(&engine, ordinal) {
             Ok(()) => engine.flush_cf(&family)?,

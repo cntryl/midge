@@ -20,7 +20,8 @@ fn open(directory: &std::path::Path, transaction_pool: Option<usize>) -> MidgeRe
 fn put(engine: &Engine, family: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     write.put(key.to_vec(), b"small".to_vec(), None)?;
-    write.commit(WriteOptions::strict())
+    write.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn commit(
@@ -30,7 +31,8 @@ fn commit(
 ) -> MidgeResult<()> {
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     fill(&mut write)?;
-    write.commit(WriteOptions::strict())
+    write.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 /// Commit the same transaction to a family without an SST and, twice under
@@ -165,7 +167,7 @@ fn should_commit_spilled_write_with_many_value_assertions_when_family_has_an_sst
 fn commit_with_slow_turns(
     [spilled, with_sst, conflict]: [bool; 3],
     options: WriteOptions,
-) -> MidgeResult<(MidgeResult<()>, MidgeResult<()>)> {
+) -> MidgeResult<(MidgeResult<u64>, MidgeResult<()>)> {
     let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
     let _scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;

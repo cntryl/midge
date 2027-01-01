@@ -24,7 +24,7 @@ fn write(
 ) -> MidgeResult<u64> {
     let mut transaction = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value.to_vec(), None)?;
-    transaction.commit_with_sequence(options)
+    transaction.commit(options)
 }
 
 fn verify_layout(path: &Path) -> MidgeResult<()> {

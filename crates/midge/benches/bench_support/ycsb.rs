@@ -894,7 +894,8 @@ fn load_initial_range(
                     let id = usize_to_u64(index);
                     tx.put(make_key(id).to_vec(), vec![fill_byte(id); value_size], None)?;
                 }
-                tx.commit(WriteOptions::best_effort())
+                tx.commit(WriteOptions::best_effort())?;
+                Ok(())
             },
             |timeout| engine.wait_for_write_stall_clear(cf_id, timeout),
             Duration::from_secs(30),

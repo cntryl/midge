@@ -160,7 +160,7 @@ fn run_write_phase(
                     }
 
                     match tx.commit(write_options()) {
-                        Ok(()) => {
+                        Ok(_) => {
                             if count {
                                 local_writes = local_writes.wrapping_add(WRITE_BATCH_SIZE as u64);
                                 local_transactions = local_transactions.wrapping_add(1);
@@ -559,7 +559,7 @@ fn write_time_ordered_ingest(engine: &Engine, cf_id: u32) {
                     .expect("stage time-ordered ingest value");
             }
             match transaction.commit(WriteOptions::buffered()) {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(MidgeError::WriteStall(_)) => {
                     engine
                         .wait_for_write_stall_clear(cf_id, Duration::from_secs(30))

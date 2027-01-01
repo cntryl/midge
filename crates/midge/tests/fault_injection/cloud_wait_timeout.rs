@@ -11,7 +11,7 @@ fn commit(engine: &Engine, key: &[u8]) -> cntryl_midge::MidgeResult<u64> {
     let family = engine.get_column_family("default").expect("family").id();
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
-    tx.commit_with_sequence(WriteOptions::buffered())
+    tx.commit(WriteOptions::buffered())
 }
 
 #[test]

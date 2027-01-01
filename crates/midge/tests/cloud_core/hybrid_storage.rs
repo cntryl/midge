@@ -126,7 +126,7 @@ fn should_keep_writes_running_when_published_ssts_exceed_local_budget() {
             )
             .expect("put");
             match tx.commit(WriteOptions::strict()) {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(MidgeError::NoSpace(message))
                     if message == "ephemeral local disk budget cannot admit WAL append" =>
                 {
