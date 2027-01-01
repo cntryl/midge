@@ -1087,8 +1087,9 @@ impl Transaction {
     /// sizes vary, a call can read some values past the limit and drop them.
     ///
     /// # Errors
-    /// Returns an error if the read of a returned key fails, allocation fails, or this
-    /// transaction loses cloud read authority.
+    /// Returns an error if the read of a returned key, or of the key after
+    /// them, fails, if allocation fails, or if this transaction loses cloud
+    /// read authority.
     pub fn batch_get_bounded(
         &self,
         keys: &[&[u8]],
