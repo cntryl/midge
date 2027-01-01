@@ -521,3 +521,57 @@ fn assert_l0_history_after_reopen(reopened: &cntryl_midge::Engine) {
         .unwrap();
     assert_eq!(index_rows.len(), 32);
 }
+
+#[test]
+fn should_keep_every_family_writable_when_an_idle_reader_outlives_a_flush() {
+    // Arrange: the reader captures a memtable that later writes will flush.
+    const LIMIT: usize = 4 << 20;
+    const ROWS: u32 = 6_000;
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let options = cntryl_midge::OpenOptions::local(dir.path())
+        .with_memtable_size_limit(LIMIT)
+        .with_memtable_flush_threshold(LIMIT)
+        .build()
+        .expect("valid options");
+    let engine = cntryl_midge::Engine::open(options).expect("open engine");
+    let read = engine.create_column_family("read").expect("create family");
+    let other = engine.create_column_family("other").expect("create family");
+    let put = |family: u32, key: &str, value: Vec<u8>| {
+        // A short stall is ordinary backpressure. Only a lasting one fails.
+        loop {
+            let mut tx = engine
+                .begin_tx(family, cntryl_midge::TransactionMode::ReadWrite)
+                .expect("begin write");
+            tx.put(key.as_bytes().to_vec(), value.clone(), None)
+                .expect("stage row");
+            match tx.commit(cntryl_midge::WriteOptions::buffered()) {
+                Ok(()) => return,
+                Err(error) => assert!(
+                    matches!(error, cntryl_midge::MidgeError::WriteStall(_))
+                        && engine
+                            .wait_for_write_stall_clear(family, std::time::Duration::from_secs(10))
+                            .expect("wait for room"),
+                    "family {family} stopped at {key}: {error}"
+                ),
+            }
+        }
+    };
+    put(read.id(), "first", b"before".to_vec());
+    let reader = engine
+        .begin_tx(read.id(), cntryl_midge::TransactionMode::ReadOnly)
+        .expect("begin reader");
+
+    // Act: write several times the shared memtable limit.
+    for row in 0..ROWS {
+        put(read.id(), &format!("row{row:06}"), vec![7; 4_000]);
+    }
+    put(read.id(), "first", b"after".to_vec());
+    put(other.id(), "row", b"value".to_vec());
+
+    // Assert: the reader still sees exactly what it started with.
+    assert_eq!(
+        reader.get(b"first").expect("read snapshot").as_deref(),
+        Some(b"before".as_slice())
+    );
+    assert_eq!(reader.get(b"row000000").expect("read snapshot"), None);
+}
