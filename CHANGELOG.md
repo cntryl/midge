@@ -14,6 +14,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - `Transaction::staged_bytes()` and `Engine::max_transaction_bytes()`. A
   transaction within the limit is never refused for its size, so a bulk writer
   can split its work before a commit fails (#1585).
+- `Engine::settle_commits(cf_id, timeout)` waits until every commit of a column
+  family that the engine accepted before the call was applied or refused. It
+  writes nothing and also works while writes are stalled (#1584).
 
 ### Changed
 

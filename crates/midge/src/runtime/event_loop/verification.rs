@@ -62,6 +62,7 @@ impl EventLoop {
                 ..
             } => {
                 let _ = response_tx.send(response);
+                self.finish_commit(request_id);
             }
             _ => self.respond(request_id, response),
         }

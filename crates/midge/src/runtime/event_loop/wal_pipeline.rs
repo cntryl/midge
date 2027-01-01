@@ -430,6 +430,7 @@ impl EventLoop {
                 ..
             } => {
                 let _ = sender.send(response);
+                self.finish_commit(message.request_id().unwrap_or_default());
             }
             _ => {
                 if let Some(request_id) = message.request_id() {

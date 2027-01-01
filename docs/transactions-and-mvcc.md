@@ -155,6 +155,12 @@ and keep every intent in the pool.
 
 A transaction with only assertions and no writes commits without allocating a sequence, appending to the WAL, or touching a memtable. It validates at the runtime's serialization point, then applies the selected durability barrier: local `sync()` performs a covering WAL fsync, while `cloud_strict()` requests cloud coverage at the current runtime sequence. An already-covered cloud sequence returns immediately; a pending sequence seals when necessary or joins its covering in-flight upload and waits.
 
+### Waiting for earlier commits
+
+A commit that times out, or returns another error that does not say what happened, may still be in the engine. A new transaction can then miss a write that applies a moment later. `Engine::settle_commits(cf_id, timeout)` waits for that: when it returns `Ok(true)`, every commit of the family that the engine accepted before the call was applied or refused, and a new transaction sees every one that applied. `Ok(false)` means the timeout expired; call it again. Later commits do not delay it. It writes nothing and works while writes are stalled, and it waits for room in a full request queue instead of returning `WriteStall`.
+
+It settles what is applied in this process, not what is durable; for that use `wait_cloud_durable`. It returns an error, not `true`, when the family does not exist or is dropped while waiting, when the writer is fenced (only a reopen can tell the outcome of its last commits), and when the engine shuts down. Commits that a storage verification refuses count as settled. A commit whose conflict check was already running stays open until the verification ends.
+
 ### Snapshot isolation and isolation levels
 
 | Mode | Isolation characterization |

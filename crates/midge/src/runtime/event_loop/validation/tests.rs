@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod restarted_payload;
+mod settle;
 mod spilled_tests;
 
 /// Only ends a test that hangs.
