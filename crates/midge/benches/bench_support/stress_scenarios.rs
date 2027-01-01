@@ -2540,7 +2540,19 @@ fn accept_namespace_response(response: reqwest::blocking::Response) -> Result<()
     }
 }
 
+/// Midge selects a table by its immutable object version, so the bucket must
+/// have versioning enabled.
 fn signed_s3_namespace(namespace: &str) -> Result<(), String> {
+    signed_s3_put(namespace, "", b"")?;
+    signed_s3_put(
+        namespace,
+        "versioning=",
+        b"<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+          <Status>Enabled</Status></VersioningConfiguration>",
+    )
+}
+
+fn signed_s3_put(namespace: &str, query: &str, body: &'static [u8]) -> Result<(), String> {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::{Digest, Sha256};
 
@@ -2551,13 +2563,13 @@ fn signed_s3_namespace(namespace: &str) -> Result<(), String> {
         None => url.host_str().unwrap_or("127.0.0.1").to_string(),
     };
     let (date, amz_date) = aws_dates(UtcDateTime::now());
-    let payload_hash = hex::encode(Sha256::digest(b""));
+    let payload_hash = hex::encode(Sha256::digest(body));
     let path = format!("/{namespace}");
     let canonical_headers =
         format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request =
-        format!("PUT\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        format!("PUT\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let scope = format!("{date}/us-east-1/s3/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
@@ -2578,12 +2590,12 @@ fn signed_s3_namespace(namespace: &str) -> Result<(), String> {
         "AWS4-HMAC-SHA256 Credential=admin/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
     let response = sqrzl_client()?
-        .put(format!("{endpoint}{path}"))
+        .put(format!("{endpoint}{path}?{query}"))
         .header("host", host)
         .header("x-amz-content-sha256", payload_hash)
         .header("x-amz-date", amz_date)
         .header("authorization", authorization)
-        .body(Vec::new())
+        .body(body)
         .send()
         .map_err(|error| error.to_string())?;
     accept_namespace_response(response)
@@ -2611,6 +2623,8 @@ fn signed_azure_namespace(container: &str) -> Result<(), String> {
         .header("authorization", format!("SharedKey admin:{signature}"))
         .header("x-ms-date", date)
         .header("x-ms-version", "2025-01-05")
+        // Azure enables versioning for an account, Sqrzl for a container.
+        .header("x-sqrzl-azure-versioning-enabled", "true")
         .body(Vec::new())
         .send()
         .map_err(|error| error.to_string())?;
