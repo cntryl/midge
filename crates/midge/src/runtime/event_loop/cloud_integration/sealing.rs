@@ -6,7 +6,7 @@ use cntryl_midge_core::common::WriteStallReason;
 use std::time::Instant;
 
 mod selected;
-pub(in crate::runtime::event_loop) use selected::SelectedPublication;
+pub(in crate::runtime::event_loop) use selected::{SealedBehind, SelectedPublication};
 
 struct CloudSealPlan {
     segment_id: u64,
@@ -29,6 +29,8 @@ pub(in crate::runtime::event_loop) struct PendingCloudSeal {
 enum CloudSealStage {
     AwaitingControl,
     Selected(selected::SealReceipt),
+    /// Sealed in the private log alone, behind a pending publication.
+    Private(cntryl_midge_durability::selection::remote::PrivateCutReceipt),
 }
 
 #[derive(Clone, Copy)]
@@ -71,13 +73,33 @@ impl EventLoop {
         let Some(plan) = self.prepare_cloud_seal(admission)? else {
             return Ok(false);
         };
+        if self.pipeline.selected_publication.is_some()
+            || self.pipeline.durability.newest_inflight_segment().is_some()
+        {
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::Deferred,
+                "private WAL publication in progress".into(),
+            ));
+        }
+        self.submit_cloud_seal(plan, Self::try_submit_selected_seal)?;
+        Ok(true)
+    }
+
+    fn submit_cloud_seal(
+        &mut self,
+        plan: CloudSealPlan,
+        submit: impl FnOnce(
+            &mut Self,
+            &crate::runtime::wal_transition::WalSealTicket,
+        ) -> cntryl_midge_core::common::MidgeResult<CloudSealStage>,
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
         let deadline = self.event_loop_cloud_deadline();
         let ticket = self.pipeline.wal_transition.begin_seal(
             plan.segment_id,
             plan.next_segment_id,
             plan.expected_max_sequence,
         )?;
-        let stage = match self.try_submit_selected_seal(&ticket) {
+        let stage = match submit(self, &ticket) {
             Ok(stage) => stage,
             Err(error) => {
                 self.settle_failed_seal_step(ticket, &error);
@@ -93,7 +115,7 @@ impl EventLoop {
             failed: false,
             waiters: Vec::new(),
         });
-        Ok(true)
+        Ok(())
     }
 
     pub(in crate::runtime::event_loop) fn start_cloud_seal_for_request(
@@ -179,6 +201,7 @@ impl EventLoop {
         match stage {
             CloudSealStage::AwaitingControl => self.retry_selected_seal(pending),
             CloudSealStage::Selected(receipt) => self.progress_selected_seal(pending, receipt),
+            CloudSealStage::Private(receipt) => self.progress_private_seal(pending, receipt),
         }
     }
 
@@ -189,6 +212,10 @@ impl EventLoop {
         let terminal = match &stage {
             CloudSealStage::AwaitingControl => true,
             CloudSealStage::Selected(receipt) => !matches!(
+                receipt.try_recv(),
+                Err(crossbeam::channel::TryRecvError::Empty)
+            ),
+            CloudSealStage::Private(receipt) => !matches!(
                 receipt.try_recv(),
                 Err(crossbeam::channel::TryRecvError::Empty)
             ),
@@ -363,14 +390,6 @@ impl EventLoop {
             return Err(error);
         }
         let bytes_buffered = self.actors.wal_actor.bytes_since_sync() as u64;
-        if self.pipeline.selected_publication.is_some()
-            || self.pipeline.durability.newest_inflight_segment().is_some()
-        {
-            return Err(cntryl_midge_core::common::MidgeError::write_stall(
-                WriteStallReason::Deferred,
-                "private WAL publication in progress".into(),
-            ));
-        }
         Ok(Some(CloudSealPlan {
             segment_id,
             next_segment_id,
@@ -484,7 +503,14 @@ impl EventLoop {
         if !self.actors.wal_actor.is_cloud_async() {
             return Ok(());
         }
-        self.pipeline.wal_transition.ensure_ready()
+        self.pipeline.wal_transition.ensure_ready()?;
+        if self.cloud_wal_backlogged() {
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::CloudWal,
+                "the cloud WAL upload must catch up".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -500,6 +526,10 @@ impl EventLoop {
 
     pub(crate) fn maybe_flush_cloud_async_wal(&mut self) {
         if !self.actors.wal_actor.is_cloud_async() || self.wal_group_in_flight() {
+            return;
+        }
+        if self.pipeline.selected_publication.is_some() {
+            self.maybe_seal_behind_publication();
             return;
         }
         if !self.background_cloud_seal_can_start() {

@@ -46,14 +46,14 @@ pub use inspect::CloudInspection;
 pub use owner::{
     CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
     CloudFlushHandle, CloudReadLease, CompactionPartitions, FamilyChange, FamilyEdit, PrivateCut,
-    PrivateSeal,
+    PrivateCutReceipt, PrivateSeal, SegmentCommits,
 };
 pub use reads::CloudSelection;
 pub use stores::RemoteStores;
 use stores::{Purpose, StoreIo};
 #[cfg(test)]
 pub(super) use uploads::CachePublication;
-pub use uploads::{CacheBarrier, StagedWal, UploadPlan};
+pub use uploads::{uploadable_segment_bytes, CacheBarrier, StagedWal, UploadPlan};
 pub(super) use uploads::{CacheUpload, StagedCacheWal};
 
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;

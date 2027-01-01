@@ -57,7 +57,9 @@ const REQUEST_WORKSPACE: usize = 1024 * 1024;
 /// The largest segment that `memory` can always upload.
 #[must_use]
 pub fn uploadable_segment_bytes(memory: usize) -> usize {
-    memory.saturating_sub(REQUEST_WORKSPACE)
+    memory
+        .saturating_sub(REQUEST_WORKSPACE)
+        .max(memory / WHOLE_BODY_COPIES)
 }
 
 #[derive(Clone, Copy)]

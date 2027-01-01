@@ -140,6 +140,7 @@ impl EventLoop {
                 self.batched_sync_deadline_timeout(),
                 self.buffered_sync_timeout(),
                 authority_poll,
+                self.publication_submit_timeout(),
                 self.parked_commit_timeout(),
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
@@ -153,6 +154,7 @@ impl EventLoop {
             self.buffered_sync_timeout(),
             self.retry_deadlines().min(),
             authority_poll,
+            self.publication_submit_timeout(),
             self.parked_commit_timeout(),
             CompactionCoordinator::manual_compaction_wait_timeout(self),
         ]

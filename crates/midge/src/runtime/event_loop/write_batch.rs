@@ -77,7 +77,7 @@ impl EventLoop {
     ) -> ControlFlow<()> {
         use crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY;
         self.state.visit_write_pressure(cf_id, &mut visit)?;
-        if self.cloud_capacity_stalled() {
+        if self.cloud_capacity_stalled() || self.cloud_wal_backlogged() {
             visit(PRESSURE_CLOUD_CAPACITY)?;
         }
         ControlFlow::Continue(())

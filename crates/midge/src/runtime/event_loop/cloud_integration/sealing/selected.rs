@@ -3,16 +3,31 @@
 use super::{CloudDrain, CloudSealStage, CloudSealWaiter, EventLoop, PendingCloudSeal};
 use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
-use cntryl_midge_durability::selection::remote::{CacheBarrier, PrivateSeal};
+use cntryl_midge_durability::selection::remote::{
+    CacheBarrier, PrivateCut, PrivateCutReceipt, PrivateSeal,
+};
 use cntryl_midge_durability::wal::{publish::OwedSegment, traits::SelectedWalPrefix};
 use crossbeam::channel::{Receiver, Select, TryRecvError};
 
 pub(super) type SealReceipt = Receiver<MidgeResult<PrivateSeal>>;
 
+/// Segments that the next publication owes: everything through `sealed`.
+pub(in crate::runtime::event_loop) struct SealedBehind {
+    cut: PrivateCut,
+    sealed: OwedSegment,
+}
+
+/// A full control mailbox leaves the cut here until the owner accepts it.
+enum PublicationStage {
+    Queued(PrivateCut),
+    Submitted(Receiver<MidgeResult<CacheBarrier>>),
+}
+
 pub(in crate::runtime::event_loop) struct SelectedPublication {
+    // The newest segment of this publication. It covers every older one.
     sealed: OwedSegment,
     next: SelectedWalPrefix,
-    receipt: Receiver<MidgeResult<CacheBarrier>>,
+    stage: PublicationStage,
     seal_deadline: OperationDeadline,
     // A request for a newer sequence must wait for its own cut. Keeping
     // these waiters separate lets the old ack commit on a ready protocol.
@@ -27,6 +42,7 @@ fn awaiting_receipt<T>(deadline: OperationDeadline, receipt: &Receiver<T>) -> bo
 
 impl EventLoop {
     fn can_accept_selected_publication(&self) -> bool {
+        // A seal behind the publication is a transition of its own.
         !self.wal_group_in_flight()
             && self
                 .pipeline
@@ -51,11 +67,23 @@ impl EventLoop {
             .and_then(|pending| pending.stage.as_ref())
         {
             select.recv(receipt);
+        } else if let Some(CloudSealStage::Private(receipt)) = self
+            .pipeline
+            .pending_cloud_seal
+            .as_ref()
+            .and_then(|pending| pending.stage.as_ref())
+        {
+            receipt.register(select);
         } else if self.can_accept_selected_publication()
             || self.pipeline.wal_commits.awaiting_family_drain()
         {
-            if let Some(publication) = &self.pipeline.selected_publication {
-                select.recv(&publication.receipt);
+            if let Some(PublicationStage::Submitted(receipt)) = self
+                .pipeline
+                .selected_publication
+                .as_ref()
+                .map(|publication| &publication.stage)
+            {
+                select.recv(receipt);
             }
         }
     }
@@ -141,7 +169,7 @@ impl EventLoop {
                 max_sequence: rotation.max_sequence(),
             },
             next: seal.next,
-            receipt: seal.publication,
+            stage: PublicationStage::Submitted(seal.publication),
             seal_deadline: pending.deadline,
             following: Vec::new(),
         });
@@ -149,6 +177,7 @@ impl EventLoop {
             self.fail_started_cloud_seal(pending.waiters, &error);
             return;
         }
+        self.note_oversized_segment(&pending.plan);
         self.route_cloud_seal_waiters(&pending.plan, pending.started, pending.waiters);
     }
 
@@ -158,10 +187,15 @@ impl EventLoop {
         if !self.can_accept_selected_publication() {
             return;
         }
+        self.submit_queued_publication();
         let Some(mut publication) = self.pipeline.selected_publication.take() else {
             return;
         };
-        let result = match publication.receipt.try_recv() {
+        let PublicationStage::Submitted(receipt) = &publication.stage else {
+            self.pipeline.selected_publication = Some(publication);
+            return;
+        };
+        let result = match receipt.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
                 if let Err(error) = self.pipeline.wal_transition.ensure_ready() {
@@ -182,6 +216,19 @@ impl EventLoop {
         if let Err(error) = completed {
             self.fence_wal_transition(&error, Some(publication.sealed.segment_id));
             self.fail_cloud_seal_waiters(publication.following, &error);
+            return;
+        }
+        if let Some(behind) = self.pipeline.private_cut.take() {
+            // Install the successor in the same step. Everything that waits
+            // for the WAL to be published must not see a gap.
+            self.pipeline.selected_publication = Some(SelectedPublication {
+                sealed: behind.sealed,
+                next: behind.cut.next(),
+                stage: PublicationStage::Queued(behind.cut),
+                seal_deadline: self.event_loop_cloud_deadline(),
+                following: publication.following,
+            });
+            self.submit_queued_publication();
             return;
         }
         if !publication.following.is_empty() {
@@ -207,6 +254,7 @@ impl EventLoop {
         self.check_accepted_work_authority()?;
         let sealed = publication.sealed;
         let durability = &self.pipeline.durability;
+        let acknowledged = durability.inflight_through(sealed.segment_id);
         if barrier.next != publication.next
             || barrier.selected.epoch != publication.next.writer_epoch
             || barrier.selected.wal.is_none()
@@ -214,20 +262,32 @@ impl EventLoop {
                 link.segment == sealed.segment_id && link.last_sequence == sealed.max_sequence
             })
             || durability.cloud_segment_max_sequence(sealed.segment_id) != Some(sealed.max_sequence)
-            || durability.inflight_segment_for_sequence(0) != Some(sealed.segment_id)
-            || durability.newest_inflight_segment() != Some(sealed.segment_id)
+            || acknowledged.last() != Some(&sealed)
+            || durability.newest_inflight_segment()
+                != Some(
+                    self.pipeline
+                        .private_cut
+                        .as_ref()
+                        .map_or(sealed, |behind| behind.sealed)
+                        .segment_id,
+                )
         {
             return Err(MidgeError::Fenced(
                 "noncontiguous private WAL acknowledgement".into(),
             ));
         }
-        self.pipeline
-            .wal_transition
-            .note_acknowledged(sealed.segment_id)?;
+        for segment in &acknowledged {
+            self.pipeline
+                .wal_transition
+                .note_acknowledged(segment.segment_id)?;
+        }
         self.pipeline
             .commit_links
             .release_through(sealed.segment_id);
-        self.commit_contiguous_cloud_ack(&[sealed], sealed);
+        self.commit_contiguous_cloud_ack(&acknowledged, sealed);
+        self.pipeline
+            .oversized_segment
+            .take_if(|segment| *segment <= sealed.segment_id);
         self.pipeline.wal_transition.ensure_ready()
     }
 
@@ -282,7 +342,8 @@ impl EventLoop {
                     || deadline.remaining(),
                     |pending| deadline.remaining().min(pending.deadline.remaining()),
                 );
-                let _ = select.ready_timeout(remaining);
+                let poll = self.publication_submit_timeout().unwrap_or(remaining);
+                let _ = select.ready_timeout(remaining.min(poll));
             }
         }
         self.pipeline.wal_transition.ensure_ready()
@@ -304,8 +365,190 @@ impl EventLoop {
         self.pipeline
             .selected_publication
             .as_ref()
-            .is_some_and(|publication| {
-                awaiting_receipt(publication.seal_deadline, &publication.receipt)
+            .is_some_and(|publication| match &publication.stage {
+                PublicationStage::Queued(_) => !publication.seal_deadline.is_expired(),
+                PublicationStage::Submitted(receipt) => {
+                    awaiting_receipt(publication.seal_deadline, receipt)
+                }
             })
+    }
+}
+
+/// Seals in the private log alone, while an earlier publication is pending.
+impl EventLoop {
+    /// Keep the open segment small enough to upload later. Without this it
+    /// grows for as long as the pending upload takes, until its own upload
+    /// needs the memory of the rows that wait for it (#1601).
+    pub(super) fn maybe_seal_behind_publication(&mut self) {
+        let bytes = self.actors.wal_actor.bytes_since_sync();
+        if self.pipeline.wal_transition.is_fenced()
+            || self.state.is_memory_mode()
+            || self.state.wal.pending_writes == 0
+            || !self
+                .pipeline
+                .durability
+                .should_seal_behind_publication(bytes)
+            || self.actors.wal_actor.history_pressure().full
+        {
+            return;
+        }
+        let deadline = self.event_loop_cloud_deadline();
+        let started = self.prepare_cloud_seal(&deadline).and_then(|plan| {
+            let Some(plan) = plan else {
+                return Ok(());
+            };
+            self.submit_cloud_seal(plan, |event_loop, ticket| {
+                event_loop
+                    .actors
+                    .wal_actor
+                    .submit_private_seal(&mut event_loop.state, ticket, deadline.remaining())
+                    .map(CloudSealStage::Private)
+            })
+        });
+        if let Err(error) = started {
+            self.pipeline.durability.defer_cloud_seal_retry();
+            tracing::debug!(%error, "CloudAsync: the open segment stays unsealed");
+        }
+    }
+
+    pub(super) fn progress_private_seal(
+        &mut self,
+        mut pending: PendingCloudSeal,
+        receipt: PrivateCutReceipt,
+    ) {
+        let result = match receipt.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                pending.stage = Some(CloudSealStage::Private(receipt));
+                self.pipeline.pending_cloud_seal = Some(pending);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err(MidgeError::OutcomeUnknown(
+                "private WAL seal receipt lost".into(),
+            )),
+        };
+        if let Err(error @ MidgeError::Busy(_)) = &result {
+            // The journal refused before it changed anything.
+            let cancelled = self
+                .actors
+                .wal_actor
+                .cancel_reversible_cloud_flush(&pending.ticket);
+            if cancelled.is_ok() {
+                tracing::debug!(%error, "CloudAsync: the open segment stays unsealed");
+                self.pipeline
+                    .wal_transition
+                    .abandon_prepared_seal(pending.ticket);
+                self.pipeline.durability.defer_cloud_seal_retry();
+                return;
+            }
+        }
+        let completed = result.and_then(|cut| {
+            self.validate_accepted_wal_authority_within(&pending.deadline)?;
+            let rotation = self.actors.wal_actor.finish_selected_seal(
+                &mut self.state,
+                &pending.ticket,
+                cut.next(),
+            )?;
+            Ok((rotation, cut))
+        });
+        let (rotation, cut) = match completed {
+            Ok(completed) => completed,
+            Err(error) => {
+                self.fence_wal_transition(&error, Some(pending.plan.segment_id));
+                self.actors
+                    .wal_actor
+                    .release_fenced_writer_after_completion();
+                self.fail_started_cloud_seal(pending.waiters, &error);
+                return;
+            }
+        };
+        self.pipeline.private_cut = Some(SealedBehind {
+            cut,
+            sealed: OwedSegment {
+                segment_id: rotation.sealed_segment(),
+                max_sequence: rotation.max_sequence(),
+            },
+        });
+        // Callers that waited for a cut of their own have it now.
+        if let Some(publication) = self.pipeline.selected_publication.as_mut() {
+            pending.waiters.append(&mut publication.following);
+        }
+        if let Err(error) = self.commit_rotated_cloud_seal(pending.ticket, rotation) {
+            self.fail_started_cloud_seal(pending.waiters, &error);
+            return;
+        }
+        self.note_oversized_segment(&pending.plan);
+        self.route_cloud_seal_waiters(&pending.plan, pending.started, pending.waiters);
+    }
+
+    fn submit_queued_publication(&mut self) {
+        let Some(publication) = self.pipeline.selected_publication.as_mut() else {
+            return;
+        };
+        let PublicationStage::Queued(cut) = &publication.stage else {
+            return;
+        };
+        let commits = self
+            .pipeline
+            .durability
+            .inflight_through(publication.sealed.segment_id)
+            .iter()
+            .filter_map(|owed| {
+                let links = self.pipeline.commit_links.get(owed.segment_id)?;
+                Some((owed.segment_id, links))
+            })
+            .collect();
+        let submitted = self
+            .state
+            .wal
+            .cloud_owner()
+            .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))
+            .and_then(|owner| owner.publish(cut.clone(), commits));
+        match submitted {
+            Ok(receipt) => publication.stage = PublicationStage::Submitted(receipt),
+            Err(MidgeError::Busy(_)) => {}
+            Err(error) => {
+                let segment = publication.sealed.segment_id;
+                let following = std::mem::take(&mut publication.following);
+                self.fence_wal_transition(&error, Some(segment));
+                self.fail_cloud_seal_waiters(following, &error);
+            }
+        }
+    }
+
+    /// How soon to offer a queued publication to the owner again.
+    pub(in crate::runtime::event_loop) fn publication_submit_timeout(
+        &self,
+    ) -> Option<std::time::Duration> {
+        self.pipeline
+            .selected_publication
+            .as_ref()
+            .filter(|publication| matches!(publication.stage, PublicationStage::Queued(_)))
+            .filter(|_| !self.pipeline.wal_transition.is_fenced())
+            .map(|_| std::time::Duration::from_millis(1))
+    }
+
+    fn uploadable_segment_bytes(&self) -> usize {
+        self.state
+            .memory
+            .as_ref()
+            .map_or(usize::MAX, |memory| memory.wal_segment_limit)
+    }
+
+    fn note_oversized_segment(&mut self, plan: &super::CloudSealPlan) {
+        if usize::try_from(plan.bytes_buffered).unwrap_or(usize::MAX)
+            > self.uploadable_segment_bytes()
+        {
+            self.pipeline.oversized_segment = Some(plan.segment_id);
+        }
+    }
+
+    /// Whether more rows could take the memory that a pending upload needs.
+    /// One large transaction can make a segment that only idle memory can
+    /// upload. A journal that refuses to seal leaves one growing.
+    pub(in crate::runtime::event_loop) fn cloud_wal_backlogged(&self) -> bool {
+        self.pipeline.oversized_segment.is_some()
+            || (self.pipeline.selected_publication.is_some()
+                && self.actors.wal_actor.bytes_since_sync() > self.uploadable_segment_bytes())
     }
 }
