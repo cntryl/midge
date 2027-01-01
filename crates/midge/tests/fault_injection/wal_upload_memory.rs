@@ -28,9 +28,18 @@ fn open(cache: &std::path::Path) -> MidgeResult<Engine> {
 }
 
 fn commit_row(engine: &Engine, family: u32, key: u32) -> MidgeResult<()> {
+    commit_row_with(engine, family, key, WriteOptions::buffered())
+}
+
+fn commit_row_with(
+    engine: &Engine,
+    family: u32,
+    key: u32,
+    options: WriteOptions,
+) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(key.to_be_bytes().to_vec(), vec![7; ROW], None)?;
-    tx.commit(WriteOptions::buffered())
+    tx.commit(options)
 }
 
 /// Commit as a client does: a refusal for room waits for room.
@@ -126,8 +135,14 @@ impl Cloud {
         let family = engine.get_column_family("default").unwrap().id();
         commit_row(engine, family, 0)?;
         upload.recv_timeout(WAIT).expect("the first upload starts");
+        // The last segment stays open, and only a synced one survives a crash.
         for row in 1..WAITING_ROWS {
-            commit_row(engine, family, row)?;
+            commit_row_with(
+                engine,
+                family,
+                row,
+                WriteOptions::cache_synced_for_testing(),
+            )?;
         }
         Ok(release)
     }

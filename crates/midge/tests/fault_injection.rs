@@ -8161,7 +8161,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-async-active-crash-key",
             b"cloud-async-active-crash-value",
-            WriteOptions::buffered(),
+            WriteOptions::cache_synced_for_testing(),
         );
         record_acknowledged_sequence(db_path, through);
 
@@ -8437,16 +8437,20 @@ mod cloud_crash_recovery {
 
         for index in 0..16 {
             let key = format!("cloud-buffered-crash-key-{index:04}");
-            commit_value(
+            let sequence = commit_value(
                 &engine,
                 key.as_bytes(),
                 b"cloud-buffered-crash-value",
                 WriteOptions::buffered(),
             );
+            // Commits made during an upload would share the next segment.
+            assert!(engine
+                .wait_cloud_durable(sequence, Duration::from_secs(10))
+                .expect("wait for the segment"));
         }
 
-        // The commits return before their segments seal. The writes alone must
-        // still trigger an eventual flush, and it must publish.
+        // No commit asked for a flush. The published segments alone must
+        // trigger an eventual flush, and it must publish.
         let _published = wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.flush_enqueued_total > 0
                 && metrics.sst_count >= 1
