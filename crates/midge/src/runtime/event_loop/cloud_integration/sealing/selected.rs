@@ -19,7 +19,7 @@ pub(in crate::runtime::event_loop) struct SealedBehind {
 
 /// A full control mailbox leaves the cut here until the owner accepts it.
 enum PublicationStage {
-    Queued(PrivateCut),
+    Queued(Box<PrivateCut>),
     Submitted(Receiver<MidgeResult<CacheBarrier>>),
 }
 
@@ -224,7 +224,7 @@ impl EventLoop {
             self.pipeline.selected_publication = Some(SelectedPublication {
                 sealed: behind.sealed,
                 next: behind.cut.next(),
-                stage: PublicationStage::Queued(behind.cut),
+                stage: PublicationStage::Queued(Box::new(behind.cut)),
                 seal_deadline: self.event_loop_cloud_deadline(),
                 following: publication.following,
             });
@@ -503,7 +503,7 @@ impl EventLoop {
             .wal
             .cloud_owner()
             .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))
-            .and_then(|owner| owner.publish(cut.clone(), commits));
+            .and_then(|owner| owner.publish(PrivateCut::clone(cut), commits));
         match submitted {
             Ok(receipt) => publication.stage = PublicationStage::Submitted(receipt),
             Err(MidgeError::Busy(_)) => {}

@@ -73,7 +73,7 @@ pub type SegmentCommits = Vec<(u64, Arc<CommitLinks>)>;
 
 enum Command {
     Publish(
-        PrivateCut,
+        Box<PrivateCut>,
         SegmentCommits,
         Sender<MidgeResult<CacheBarrier>>,
     ),
@@ -220,7 +220,7 @@ impl CacheOwner {
         cut: PrivateCut,
         commits: SegmentCommits,
     ) -> MidgeResult<Receiver<MidgeResult<CacheBarrier>>> {
-        self.submit(|reply| Command::Publish(cut, commits, reply))
+        self.submit(|reply| Command::Publish(Box::new(cut), commits, reply))
     }
 
     /// Where uploads of the control, WAL and table stores are counted.
