@@ -57,7 +57,7 @@ pub(crate) use lifecycle::{
 };
 #[cfg(test)]
 pub(crate) use pending_commit::post_apply_durability_error;
-pub(crate) use pending_commit::{CommitObserver, Confirmation, PendingCommit};
+pub(crate) use pending_commit::{AnswerNotice, CommitObserver, Confirmation, PendingCommit};
 pub(crate) use protocol::next_request_id;
 #[cfg(test)]
 pub use protocol::CompactionPlan;

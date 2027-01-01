@@ -3,7 +3,9 @@
 use crate::diagnostics::{RuntimeDiagnostics, WriteAdmissionRejection};
 use crate::engine::ingest::IngestCoordinator;
 use crate::runtime::snapshot_pins::SnapshotPinRegistry;
-use crate::runtime::{CommitObserver, RuntimeResponse, RuntimeTransactionGuard, SentCommit};
+use crate::runtime::{
+    AnswerNotice, CommitObserver, RuntimeResponse, RuntimeTransactionGuard, SentCommit,
+};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::telemetry::metrics::CommitDurabilityKind;
 use crossbeam::channel::{Receiver, RecvTimeoutError};
@@ -21,6 +23,55 @@ pub(crate) struct CommitRelease {
     pub(crate) latency: Option<(CommitDurabilityKind, Instant)>,
     /// Filled at application, for the commit timing diagnostics.
     pub(crate) applied_at: Option<Arc<OnceLock<Instant>>>,
+    /// The span of a submitted commit, which ends with its answer.
+    pub(crate) span: Option<CommitSpan>,
+}
+
+/// A `midge.commit` span that outlives the call that made it.
+pub(crate) struct CommitSpan {
+    span: tracing::Span,
+    /// The answer also says that the WAL was synced.
+    syncs: bool,
+}
+
+impl CommitSpan {
+    pub(crate) fn new(span: tracing::Span, syncs: bool) -> Self {
+        Self { span, syncs }
+    }
+
+    /// Run `work` with the subscriber that made the span as the default.
+    ///
+    /// The engine's threads may have another one or none. An event would go
+    /// to the wrong one, and `tracing_subscriber` closes a span's parent
+    /// through the default, which panics if that never saw the parent.
+    fn in_subscriber(span: &tracing::Span, work: impl FnOnce()) {
+        match span.with_subscriber(|(_, dispatch)| dispatch.clone()) {
+            Some(dispatch) => tracing::dispatcher::with_default(&dispatch, work),
+            None => work(),
+        }
+    }
+
+    fn record(&self, response: &RuntimeResponse) {
+        Self::in_subscriber(&self.span, || match response {
+            RuntimeResponse::Error { error, .. } => {
+                cntryl_midge_core::telemetry::spans::record_failure(&self.span, error);
+            }
+            _ if self.syncs => {
+                tracing::event!(name: "midge.wal.fsync", parent: &self.span, tracing::Level::INFO, {});
+            }
+            _ => {}
+        });
+    }
+}
+
+impl Drop for CommitSpan {
+    fn drop(&mut self) {
+        let span = std::mem::replace(&mut self.span, tracing::Span::none());
+        match span.with_subscriber(|(_, dispatch)| dispatch.clone()) {
+            Some(dispatch) => tracing::dispatcher::with_default(&dispatch, || drop(span)),
+            None => drop(span),
+        }
+    }
 }
 
 impl CommitRelease {
@@ -41,6 +92,9 @@ impl CommitObserver for CommitRelease {
     }
 
     fn answered(&mut self, response: &RuntimeResponse) {
+        if let Some(span) = self.span.take() {
+            span.record(response);
+        }
         match response {
             RuntimeResponse::TransactionApplied {
                 write_stall_hint, ..
@@ -107,6 +161,8 @@ impl ExpectedCommit {
 #[must_use = "the commit's outcome is only available from its handle"]
 pub struct CommitHandle {
     state: State,
+    /// `None` for a commit that was answered by the time it was submitted.
+    notice: Option<AnswerNotice>,
 }
 
 enum State {
@@ -122,6 +178,7 @@ impl CommitHandle {
     pub(crate) fn done(result: MidgeResult<u64>) -> Self {
         Self {
             state: State::Done(result),
+            notice: None,
         }
     }
 
@@ -132,6 +189,26 @@ impl CommitHandle {
                 response_rx: sent.response_rx,
                 expected,
             },
+            notice: sent.notice,
+        }
+    }
+
+    /// Call `notify` once, as soon as [`Self::try_result`] has the answer.
+    ///
+    /// This lets one thread wait for many commits and for other work: `notify`
+    /// can send a message or wake the thread, which then asks the handle. It
+    /// is also called for a commit that failed or was cut off by a shutdown,
+    /// and it does not need the handle to be kept. If the answer is already
+    /// there, `notify` runs before this returns. Registering again replaces a
+    /// `notify` that has not run.
+    ///
+    /// `notify` usually runs on the thread that serves the whole engine, so it
+    /// must return quickly and must not call the engine, which could then wait
+    /// for itself. A panic in it is caught there and logged.
+    pub fn on_answer(&self, notify: impl FnOnce() + Send + 'static) {
+        match &self.notice {
+            Some(notice) => notice.register(Box::new(notify)),
+            None => notify(),
         }
     }
 

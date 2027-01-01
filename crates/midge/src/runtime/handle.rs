@@ -63,6 +63,8 @@ pub(crate) struct SentCommit {
     kind: &'static str,
     deadline: OperationDeadline,
     pub(crate) has_writes: bool,
+    /// Set for a submitted commit.
+    pub(crate) notice: Option<super::AnswerNotice>,
 }
 
 impl RuntimeHandle {
@@ -898,6 +900,7 @@ impl RuntimeHandle {
             self.router.set_admission_deadline(request_id, admission);
         }
         let mut wait_for_queue = admission;
+        let notice = commit.as_ref().and_then(PendingCommit::notice);
         if let Some(commit) = commit {
             if commit.is_submitted() {
                 wait_for_queue = None;
@@ -915,6 +918,7 @@ impl RuntimeHandle {
             kind,
             deadline,
             has_writes,
+            notice,
         })
     }
 

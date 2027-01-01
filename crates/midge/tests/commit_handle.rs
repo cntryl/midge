@@ -121,6 +121,8 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
         .submit(WriteOptions::sync().with_admission_timeout(HANG_LIMIT))
         .expect("submit");
     assert!(handle.try_result().is_none(), "the commit did not wait");
+    let (wake, woken) = std::sync::mpsc::channel();
+    handle.on_answer(move || wake.send(()).expect("receiver"));
 
     // Act
     let busy = engine.shutdown(HANG_LIMIT);
@@ -128,6 +130,7 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
 
     // Assert
     assert!(matches!(busy, Err(MidgeError::Busy(_))), "{busy:?}");
+    assert_eq!(woken.iter().count(), 1, "a refusal is an answer too");
     match refused {
         Err(MidgeError::WriteStall(stall)) => {
             assert_eq!(stall.reason(), WriteStallReason::ShuttingDown);
@@ -196,4 +199,103 @@ fn should_apply_without_a_false_conflict_when_a_dropped_handle_waited_for_a_rebu
     // Assert
     let read = engine.begin_tx(0, TransactionMode::ReadOnly).expect("read");
     assert!(read.get(memory_pressure::LATE).expect("get").is_some());
+}
+
+fn write(engine: &Engine, key: u32, value: &[u8]) -> cntryl_midge::Transaction {
+    let mut tx = engine
+        .begin_tx(default_cf(engine).id(), TransactionMode::ReadWrite)
+        .expect("begin");
+    tx.put(key.to_be_bytes().to_vec(), value.to_vec(), None)
+        .expect("put");
+    tx
+}
+
+#[test]
+fn should_wake_one_thread_for_each_commit_when_its_answer_is_there() {
+    const COMMITS: u32 = 64;
+    // Arrange
+    let directory = tempfile::tempdir().expect("directory");
+    let options = OpenOptions::local(directory.path())
+        .build()
+        .expect("options");
+    let engine = Engine::open(options).expect("open");
+    let (wake, woken) = std::sync::mpsc::channel();
+
+    // Act
+    let mut handles: Vec<_> = (0..COMMITS)
+        .map(|key| {
+            let handle = write(&engine, key, b"value")
+                .submit(WriteOptions::sync())
+                .expect("submit");
+            let wake = wake.clone();
+            handle.on_answer(move || wake.send(key).expect("receiver"));
+            handle
+        })
+        .collect();
+    drop(wake);
+    let mut answered = Vec::new();
+    while let Ok(key) = woken.recv_timeout(HANG_LIMIT) {
+        let result = handles[key as usize].try_result();
+        result.expect("the answer is there").expect("commit");
+        answered.push(key);
+    }
+
+    // Assert
+    answered.sort_unstable();
+    assert_eq!(answered, (0..COMMITS).collect::<Vec<_>>());
+}
+
+#[test]
+fn should_call_back_at_once_when_the_commit_was_already_answered() {
+    // Arrange
+    let engine = Engine::open(OpenOptions::in_memory().build().expect("options")).expect("open");
+    let mut answered = write(&engine, 1, b"value")
+        .submit(WriteOptions::buffered())
+        .expect("submit");
+    answer(&mut answered).expect("commit");
+    let empty = engine
+        .begin_tx(default_cf(&engine).id(), TransactionMode::ReadOnly)
+        .expect("begin")
+        .submit(WriteOptions::buffered())
+        .expect("submit");
+    let (wake, woken) = std::sync::mpsc::channel();
+
+    // Act
+    for handle in [&answered, &empty] {
+        let wake = wake.clone();
+        handle.on_answer(move || wake.send(()).expect("receiver"));
+    }
+
+    // Assert
+    drop(wake);
+    assert_eq!(woken.iter().count(), 2);
+}
+
+#[test]
+fn should_keep_serving_commits_when_an_answer_callback_panics() {
+    // Arrange: a dropped handle still calls back.
+    let engine = Engine::open(OpenOptions::in_memory().build().expect("options")).expect("open");
+    let (enter, entered) = std::sync::mpsc::channel();
+
+    // Act
+    for key in 0..32 {
+        let enter = enter.clone();
+        let handle = write(&engine, key, b"value")
+            .submit(WriteOptions::buffered())
+            .expect("submit");
+        let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.on_answer(move || {
+                enter.send(()).expect("receiver");
+                panic!("callback");
+            });
+        }));
+        drop((called, handle));
+    }
+    drop(enter);
+    let calls = entered.iter().count();
+    let after = write(&engine, 99, b"value").commit(WriteOptions::buffered());
+
+    // Assert
+    assert_eq!(calls, 32);
+    after.expect("the engine still commits");
 }

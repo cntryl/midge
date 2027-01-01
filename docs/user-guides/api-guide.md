@@ -308,6 +308,20 @@ for handle in &mut handles {
 }
 ```
 
+A thread that also has other work can be told when to ask, instead of polling
+or blocking:
+
+```rust
+let handle = tx.submit(WriteOptions::cloud_strict())?;
+let inbox = inbox.clone();
+handle.on_answer(move || {
+    let _ = inbox.try_send(Event::CommitAnswered(id));
+});
+```
+
+The callback runs once, also for a commit that failed, and usually on the
+engine's own thread. It must return quickly and must not call the engine.
+
 A scan bounded by a small `limit` fills the block cache like a point read; an
 unbounded or large scan reads through it without inserting, so it cannot evict
 the point-read working set. `Query::cache_fill(CacheFill::Normal)` or

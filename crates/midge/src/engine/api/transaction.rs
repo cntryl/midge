@@ -9,7 +9,7 @@
 use super::iterator::ScanLatencyObserver;
 use super::{Query, ScanIterator};
 use crate::engine::api::write_options::effective_wal_durability_policy;
-use crate::engine::api::{CommitRelease, ExpectedCommit};
+use crate::engine::api::{CommitRelease, CommitSpan, ExpectedCommit};
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
 use crate::runtime::read_snapshot::{SnapshotCell, SnapshotScan, BATCH_GET_CHUNK};
@@ -185,6 +185,8 @@ struct CommitRequest {
     submitted: bool,
     started: Instant,
     applied_at: Option<Arc<std::sync::OnceLock<Instant>>>,
+    /// Set for a submitted commit, whose answer ends it.
+    span: Option<tracing::Span>,
 }
 
 /// The durability a commit asked for, for latency attribution and spans.
@@ -742,19 +744,8 @@ impl Transaction {
     pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         #[cfg(feature = "otel")]
         {
-            use cntryl_midge_core::telemetry::spans::number;
-            let span = tracing::info_span!(
-                "midge.commit",
-                midge.durability = durability_kind(opts).as_str(),
-                midge.batch.operations = number(self.write_set.operation_count()),
-                midge.batch.bytes = number(self.write_set.operation_bytes()),
-                error.type = tracing::field::Empty,
-                otel.status_code = tracing::field::Empty,
-            );
-            let record_sync = !span.is_disabled()
-                && !self.memory_mode
-                && self.has_writes()
-                && (opts.is_sync() || opts.is_cloud_strict());
+            let span = self.commit_span(opts);
+            let record_sync = !span.is_disabled() && self.reports_sync(opts);
             let result = span.in_scope(|| {
                 let result = self.commit_inner(opts);
                 if record_sync && result.is_ok() {
@@ -767,6 +758,39 @@ impl Transaction {
         }
         #[cfg(not(feature = "otel"))]
         self.commit_inner(opts)
+    }
+
+    fn commit_span(&self, opts: crate::engine::api::WriteOptions) -> tracing::Span {
+        #[cfg(feature = "otel")]
+        {
+            use cntryl_midge_core::telemetry::spans::number;
+            tracing::info_span!(
+                "midge.commit",
+                midge.durability = durability_kind(opts).as_str(),
+                midge.batch.operations = number(self.write_set.operation_count()),
+                midge.batch.bytes = number(self.write_set.operation_bytes()),
+                error.type = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            )
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            let _ = (self, opts);
+            tracing::Span::none()
+        }
+    }
+
+    /// Whether the span of a successful commit reports a WAL sync.
+    fn reports_sync(&self, opts: crate::engine::api::WriteOptions) -> bool {
+        #[cfg(feature = "otel")]
+        {
+            !self.memory_mode && self.has_writes() && (opts.is_sync() || opts.is_cloud_strict())
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            let _ = (self, opts);
+            false
+        }
     }
 
     /// Hand the commit to the engine and return without waiting for it. The
@@ -795,16 +819,23 @@ impl Transaction {
         opts: crate::engine::api::WriteOptions,
     ) -> MidgeResult<crate::engine::api::CommitHandle> {
         use crate::engine::api::CommitHandle;
+        let span = self.commit_span(opts);
         let request = CommitRequest {
             opts,
             submitted: true,
             started: Instant::now(),
             applied_at: None,
+            span: (!span.is_disabled()).then(|| span.clone()),
         };
-        match self.start_commit(&request, &mut None)? {
-            Started::Done(result) => result.map(|sequence| CommitHandle::done(Ok(sequence))),
-            Started::Sent(sent, expected) => Ok(CommitHandle::open(sent, expected)),
-        }
+        // Everything the commit causes links to its span, not the caller's.
+        let result = span
+            .in_scope(|| self.start_commit(&request, &mut None))
+            .and_then(|started| match started {
+                Started::Done(result) => result.map(|sequence| CommitHandle::done(Ok(sequence))),
+                Started::Sent(sent, expected) => Ok(CommitHandle::open(sent, expected)),
+            });
+        cntryl_midge_core::telemetry::spans::record_result(&span, &result);
+        result
     }
 
     fn commit_inner(mut self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
@@ -815,6 +846,7 @@ impl Transaction {
             submitted: false,
             started: Instant::now(),
             applied_at: applied_at.clone(),
+            span: None,
         };
         let phase = CommitTiming::phase_start(timing.as_ref());
         let result = match self.start_commit(&request, &mut timing) {
@@ -922,6 +954,10 @@ impl Transaction {
             coordinator: Arc::clone(&self.coordinator),
             latency,
             applied_at: request.applied_at.clone(),
+            span: request
+                .span
+                .clone()
+                .map(|span| CommitSpan::new(span, self.reports_sync(request.opts))),
         };
         Ok(PendingCommit::new(confirmation, slot, Box::new(release)))
     }

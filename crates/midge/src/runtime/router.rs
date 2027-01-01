@@ -14,6 +14,7 @@ const ABANDONED_REQUEST_CAPACITY: usize = 1_024;
 
 #[derive(Debug)]
 struct PendingRequest {
+    // Dropped before `commit`, which then tells the caller to look.
     response_tx: Sender<RuntimeResponse>,
     request_kind: &'static str,
     registered_at: Instant,
@@ -275,6 +276,7 @@ impl ResponseRouter {
                 .commit
                 .as_ref()
                 .is_some_and(PendingCommit::is_submitted);
+            let answer = pending.commit.as_mut().and_then(PendingCommit::take_answer);
             let response = match pending.commit.take() {
                 Some(commit) => commit.finish(response),
                 None => response,
@@ -285,6 +287,7 @@ impl ResponseRouter {
             // If the receiver was independently dropped, this completion is
             // genuinely late and must still be reflected in telemetry.
             let delivered = pending.response_tx.send(response).is_ok();
+            drop(answer);
             // A submitted commit's handle may be dropped.
             if !delivered && !submitted {
                 self.late_responses_total.fetch_add(1, Ordering::Relaxed);
