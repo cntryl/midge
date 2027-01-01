@@ -289,8 +289,8 @@ fn should_resume_compaction_when_the_same_outage_interrupted_a_column_family_cre
     }
 }
 
-/// Prepare and settle each submit one control write. Delay the settlement,
-/// and during an outage also refuse every control write that follows it.
+/// A compaction is settled by one control write. Delay that write, and during
+/// an outage also refuse every control write that follows it.
 fn verify_late_settlement(outage: bool) {
     let _scenario = fail::FailScenario::setup();
     let fixture = Fixture::new();
@@ -305,7 +305,7 @@ fn verify_late_settlement(outage: bool) {
         .find(|(request, _)| request.key == CONTROL && request.operation == Operation::Put)
         .expect("control publication")
         .0;
-    settlement.occurrence += 2;
+    settlement.occurrence += 1;
     let mut faults = std::collections::BTreeMap::from([(settlement.clone(), Fate::Late)]);
     if outage {
         faults.extend((1..1_000).map(|later| {
@@ -334,11 +334,14 @@ fn verify_late_settlement(outage: bool) {
         },
         "outage={outage}: {result:?}"
     );
-    let prepared = fixture.store.object(CONTROL).unwrap();
+    let before_landing = fixture.store.object(CONTROL).unwrap();
     assert!(fixture.store.land_late(&settlement));
     // Without an outage, a repeated settlement already won, so the late copy
     // must change nothing. Otherwise recovery needs the exact staged output.
-    assert_eq!(fixture.store.object(CONTROL).unwrap() != prepared, outage);
+    assert_eq!(
+        fixture.store.object(CONTROL).unwrap() != before_landing,
+        outage
+    );
     fixture.clock.advance(Duration::from_mins(5));
     let _ = engine.shutdown(SHUTDOWN);
     drop(engine);

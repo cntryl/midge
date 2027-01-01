@@ -130,13 +130,14 @@ pub(super) fn store_with_identity(
 ) -> MidgeResult<(Reference, ObjectMetadata)> {
     let mut reference = Reference::from_bytes(kind, id, bytes, None);
     let key = key(&reference)?;
+    // This proves the stored bytes, so only their version is still unknown.
     io.put_immutable_terminal(&key, bytes)
         .map_err(unselected_error)?;
     let head = io
         .range_identity(&key)?
-        .ok_or_else(|| invalid("missing staged metadata"))?;
+        .filter(|head| head.size == reference.length)
+        .ok_or_else(|| invalid("missing or changed staged metadata"))?;
     reference.version = Some(version(&head)?);
-    verify(io, &reference, &key, head.clone())?;
     Ok((reference, head))
 }
 

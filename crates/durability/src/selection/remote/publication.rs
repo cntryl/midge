@@ -1,4 +1,9 @@
 //! Changes to family frontiers and table membership are single control edits.
+//!
+//! A `CacheOwner` selects a flush or compaction in one edit. Earlier versions
+//! selected an intent first and settled it in a second edit. `prepare_flush`,
+//! `prepare_compaction` and `commit_intent` still do that, so that tests can
+//! recover a database that such a version left between the two.
 use super::{history, Catalog, Identity, MidgeResult, OperationDeadline, Writer};
 use crate::selection::table::{FrozenFlush, VerifiedTable};
 

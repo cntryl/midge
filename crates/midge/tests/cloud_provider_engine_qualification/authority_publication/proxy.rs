@@ -22,7 +22,7 @@ pub(super) enum Boundary {
 #[derive(Clone, Copy)]
 enum Target {
     Wal,
-    IntentClearManifest,
+    CompactionManifest,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -46,8 +46,6 @@ enum Claim {
 #[derive(Default)]
 struct GateState {
     claim: Claim,
-    /// Matching requests to let through before claiming one.
-    skip: usize,
     reached: Option<Observation>,
     released: bool,
     finished: bool,
@@ -67,9 +65,7 @@ pub(super) struct Control {
 
 impl Control {
     pub fn arm(&self) {
-        let mut state = self.gate.lock().unwrap();
-        state.claim = Claim::Armed;
-        state.skip = usize::from(matches!(self.target, Target::IntentClearManifest));
+        self.gate.lock().unwrap().claim = Claim::Armed;
     }
 
     pub fn stop_renewals(&self) {
@@ -136,14 +132,9 @@ impl Control {
         let mut state = self.gate.lock().unwrap();
         let selected = match self.target {
             Target::Wal => method == "PUT" && is_wal_path(path),
-            Target::IntentClearManifest => method == "PUT" && is_manifest_path(path),
+            Target::CompactionManifest => method == "PUT" && is_manifest_path(path),
         };
-        // A compaction stages its intent's manifest first; the next one
-        // installs the outputs and clears that intent.
-        if matches!(state.claim, Claim::Armed) && selected && state.skip > 0 {
-            state.skip -= 1;
-            false
-        } else if matches!(state.claim, Claim::Armed) && selected {
+        if matches!(state.claim, Claim::Armed) && selected {
             state.claim = Claim::Claimed;
             true
         } else {
@@ -262,8 +253,8 @@ impl Proxy {
         Self::start_for(upstream, boundary, Target::Wal)
     }
 
-    pub fn start_intent_clear_manifest(upstream: SocketAddr, boundary: Boundary) -> Self {
-        Self::start_for(upstream, boundary, Target::IntentClearManifest)
+    pub fn start_compaction_manifest(upstream: SocketAddr, boundary: Boundary) -> Self {
+        Self::start_for(upstream, boundary, Target::CompactionManifest)
     }
 
     fn start_for(upstream: SocketAddr, boundary: Boundary, target: Target) -> Self {

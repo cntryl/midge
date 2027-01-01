@@ -55,20 +55,21 @@ fn check_post_publication_pins(publication: &Publication) -> MidgeResult<()> {
         }
     };
     arm.send(PauseAt::Reply).unwrap();
-    arm.send(PauseAt::Reply).unwrap();
     let response = handle.router.register(request_id, message.kind_name());
 
-    // Act: count only provider requests issued after the successful CAS.
+    // Act: split the provider requests at the successful CAS.
+    let started_at = fixture.state.lock().unwrap().requests.len();
     handle.send(message)?;
-    let (_, prepared) = held.recv_timeout(TIMEOUT).unwrap();
-    prepared.send(()).unwrap();
     let (_, committed) = held.recv_timeout(TIMEOUT).unwrap();
     let selected_at = fixture.state.lock().unwrap().requests.len();
     committed.send(()).unwrap();
     let result = response.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(result, RuntimeResponse::Ok { .. }), "{result:?}");
 
-    // Assert: the unchanged versions keep their pins. The new output still
+    // Assert: one control change selected the result. The provider confirmed
+    // each metadata upload, so none was downloaded again.
+    assert_published_once(&fixture, started_at, selected_at);
+    // The unchanged versions keep their pins. The new output still
     // needs a HEAD and a tail read before this runtime can return success.
     let (_, installed) = handle.snapshot_cache.load_family(0).unwrap();
     let names = installed.pinned_sst_names();
@@ -82,6 +83,33 @@ fn check_post_publication_pins(publication: &Publication) -> MidgeResult<()> {
     assert_eq!(installed.get(b"z", sequence)?, Some(b"live".to_vec()));
     assert!(put(&handle, b"after", DurabilityPolicy::Strict)? > sequence);
     handle.shutdown(TIMEOUT)
+}
+
+fn assert_published_once(fixture: &Fixture, started_at: usize, selected_at: usize) {
+    let requests = fixture.state.lock().unwrap().requests[started_at..].to_vec();
+    let control = fixture.dialect.path(CloudObjectLayout::LEASE_OBJECT_KEY);
+    let changes = requests
+        .iter()
+        .filter(|(verb, key)| verb == "PUT" && *key == control);
+    assert_eq!(changes.count(), 1, "{requests:?}");
+    let publishing = &requests[..selected_at - started_at];
+    let staged: Vec<_> = publishing
+        .iter()
+        .filter(|(verb, key)| {
+            verb == "PUT"
+                && ["roots/", "MANIFEST-", "INTENTS-"]
+                    .iter()
+                    .any(|name| key.contains(name))
+        })
+        .map(|(_, key)| key)
+        .collect();
+    assert_eq!(staged.len(), 3, "{publishing:?}");
+    assert!(
+        !publishing
+            .iter()
+            .any(|(verb, key)| verb == "GET" && staged.contains(&key)),
+        "{publishing:?}"
+    );
 }
 
 fn assert_provider_reopened_only_output(

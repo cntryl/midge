@@ -173,6 +173,45 @@ fn should_replay_only_the_private_suffix_when_settling_a_prepared_cloud_flush() 
     Ok(())
 }
 
+// This version selects a compaction in one step. Earlier versions could stop
+// between preparing and settling one.
+#[test]
+fn should_finish_a_prepared_cloud_compaction_when_an_older_writer_left_it() -> MidgeResult<()> {
+    // Arrange: the merge collected every row, so it has no output.
+    let fixture = Fixture::new(Dialect::GcsXml);
+    let device = CrashDevice::new();
+    let clock = SimulatedClock::new();
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(30));
+    let store = interrupted_flush(&fixture, &device, &clock, &deadline)?;
+    let memory = EngineMemory::new(&crate::OpenOptions::local(fixture.directory.path()).build()?);
+    let resume = |id| {
+        clock.advance(EXPIRED);
+        store.resume_cache(
+            Arc::new(device.fs()),
+            [id; 16],
+            memory.recovery_memtables(),
+            &deadline,
+        )
+    };
+    let (mut writer, cache, _) = resume(12)?;
+    writer.prepare_compaction([20; 16], vec![OUTPUT.table], 1, vec![], &deadline)?;
+    let selected_before = writer.catalog().tables().count();
+    drop((cache, writer));
+    device.power_loss_with(|_| 0);
+
+    // Act
+    let (writer, _cache, replay) = resume(13)?;
+
+    // Assert
+    assert_eq!(selected_before, 1);
+    assert_eq!(writer.catalog().pending_count(), 0);
+    assert_eq!(writer.catalog().tables().count(), 0);
+    assert!(writer.catalog().retired(OUTPUT.table));
+    assert_eq!(writer.catalog().family_frontier(0)?, 4);
+    assert!(replay.memtables[&0].contains_key_sequence(b"later", 6));
+    Ok(())
+}
+
 #[test]
 fn should_retain_both_selections_when_a_prepared_cloud_output_loses_its_proof() -> MidgeResult<()> {
     // Arrange

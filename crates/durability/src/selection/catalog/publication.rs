@@ -361,6 +361,18 @@ impl Catalog {
         Ok(())
     }
 
+    /// Check and settle an intent that `stage` added to this same edit. ROOT
+    /// selects the result directly, and no reader ever sees the intent.
+    /// `root` is the one that this edit replaces.
+    pub(in crate::selection) fn settle_staged(
+        &mut self,
+        id: Identity,
+        root: &Root,
+    ) -> MidgeResult<()> {
+        self.validate_intents(root)?;
+        self.settle(id)
+    }
+
     pub(in crate::selection) fn settle(&mut self, id: Identity) -> MidgeResult<()> {
         let remove_only = self.remove_only(id);
         if remove_only {
