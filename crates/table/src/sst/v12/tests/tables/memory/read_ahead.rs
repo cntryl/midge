@@ -198,9 +198,7 @@ fn should_keep_sharing_range_decodes_when_a_fetched_window_blocks_range_scratch(
     Ok(())
 }
 
-fn scan_bytes(reverse: bool) -> MidgeResult<(u64, u64)> {
-    let object = multilevel_table();
-    let size = object.len().unwrap();
+fn scan_bytes(reverse: bool) -> MidgeResult<u64> {
     let pool = ResourceBudget::new(16 * WINDOW);
     let fetched = Arc::new(AtomicU64::new(0));
     let on_read = {
@@ -211,7 +209,7 @@ fn scan_bytes(reverse: bool) -> MidgeResult<(u64, u64)> {
     };
     let reader = Reader::open(
         Box::new(RemoteObject {
-            object,
+            object: multilevel_table(),
             retained: None,
             on_read: Some(Box::new(on_read)),
         }),
@@ -224,14 +222,17 @@ fn scan_bytes(reverse: bool) -> MidgeResult<(u64, u64)> {
         .state_scan(None, None, reverse, u64::MAX, 0)?
         .try_fold(0, |rows, row| row.map(|_| rows + 1))?;
     assert_eq!(rows, 6_000);
-    Ok((fetched.load(Ordering::Relaxed), size))
+    Ok(fetched.load(Ordering::Relaxed))
 }
 
 #[test]
 fn should_download_each_byte_about_once_when_a_scan_crosses_index_pages() -> MidgeResult<()> {
+    // Arrange
+    let size = multilevel_table().len().unwrap();
+
     // Act
-    let (forward, size) = scan_bytes(false)?;
-    let (reverse, _) = scan_bytes(true)?;
+    let forward = scan_bytes(false)?;
+    let reverse = scan_bytes(true)?;
 
     // Assert
     let most = size + WINDOW as u64;
