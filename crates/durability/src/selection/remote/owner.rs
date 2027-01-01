@@ -650,13 +650,13 @@ impl Coordinator {
                     Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
                 );
                 retryable_pressure = staged.as_ref().is_err_and(|error| {
-                    // Back off only for a staging refusal that can fit when
-                    // other work releases memory. Bound this separately from
-                    // provider recovery so permanent pressure still surfaces.
+                    // Back off for a staging refusal that can fit when other
+                    // work releases memory, for as long as that takes: giving
+                    // up would stop the WAL until a restart. Writers wait or
+                    // are refused meanwhile, as in a provider outage. A body
+                    // that can never fit still surfaces.
                     matches!(error, MidgeError::ResourceLimit(_))
                         && !ResourceBudget::is_capacity_refusal(error)
-                        && pending.pressure_failures
-                            < cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries
                 });
                 staged
             });

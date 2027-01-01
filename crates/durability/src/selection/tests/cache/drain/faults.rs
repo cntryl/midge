@@ -531,6 +531,53 @@ fn should_retry_wal_upload_pressure_after_provider_errors() -> MidgeResult<()> {
     Ok(())
 }
 
+/// Other work can hold the shared memory for longer than any number of tries.
+/// The writer must not give up a cut that it can still publish (#1601).
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_publish_the_cut_when_upload_memory_stays_busy_for_many_attempts() -> MidgeResult<()> {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    };
+    const TIMEOUT: Duration = Duration::from_mins(1);
+    const BUSY_ATTEMPTS: u32 = 5;
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])?
+        .into_writer(ResourceBudget::new(1024 * 1024))?;
+    let uploads = ResourceBudget::new(1024 * 1024);
+    let owner = writer.into_cache_owner(uploads.clone(), TIMEOUT)?;
+    append_one(worker.as_ref(), 1);
+    let held = Mutex::new(Some(uploads.reserve(uploads.limit(), "other work")?));
+    let attempts = Arc::new(AtomicU32::new(0));
+    let calls = attempts.clone();
+    fail::cfg_callback("midge::cloud::before_wal_upload", move || {
+        if calls.fetch_add(1, Ordering::AcqRel) == BUSY_ATTEMPTS {
+            drop(held.lock().unwrap().take());
+        }
+    })
+    .unwrap();
+
+    // Act
+    let seal = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
+    let publication = seal.publication.recv_timeout(TIMEOUT).unwrap();
+    fail::remove("midge::cloud::before_wal_upload");
+
+    // Assert
+    let committed = publication.expect("a passing shortage must not end the publication");
+    assert_eq!(committed.next, seal.next);
+    assert_eq!(attempts.load(Ordering::Acquire), BUSY_ATTEMPTS + 1);
+    drop(worker);
+    owner.release(&deadline)
+}
+
 #[test]
 fn should_create_the_database_when_one_creation_request_fails_temporarily() -> MidgeResult<()> {
     let requests: Vec<_> = {
