@@ -283,8 +283,7 @@ fn should_pause_writes_when_a_transaction_outgrows_the_memory_kept_for_uploads()
 /// A flush gives memory back, so it must not need any that open
 /// transactions and unflushed rows can take.
 #[test]
-fn should_flush_and_accept_writes_when_open_transactions_hold_the_remaining_memory(
-) -> MidgeResult<()> {
+fn should_accept_writes_when_open_transactions_hold_the_memory_a_flush_needs() -> MidgeResult<()> {
     // Arrange: nothing can flush before the first upload ends.
     let _scenario = fail::FailScenario::setup();
     let cache = tempfile::tempdir()?;
