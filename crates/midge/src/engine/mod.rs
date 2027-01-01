@@ -584,6 +584,35 @@ impl Engine {
         }
     }
 
+    /// Wait until every commit of `cf_id` that the engine accepted before this
+    /// call was applied or rejected.
+    ///
+    /// Returns `Ok(true)` when they settled, `Ok(false)` on timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request cannot be sent or the runtime reports a failure.
+    pub fn settle_commits(&self, cf_id: ColumnFamilyId, timeout: Duration) -> MidgeResult<bool> {
+        let request_id = next_request_id()?;
+
+        let msg = RuntimeMsg::SettleCommits { request_id, cf_id };
+        match self.runtime_handle.send_and_wait_timeout(msg, timeout)? {
+            Some(RuntimeResponse::Ok { .. }) => Ok(true),
+            Some(RuntimeResponse::Error { error, .. }) => Err(error),
+            Some(other) => Err(MidgeError::Internal(format!(
+                "Unexpected response to SettleCommits: {other:?}"
+            ))),
+            None => {
+                let _ = self
+                    .runtime_handle
+                    .send(RuntimeMsg::CancelSettleCommits {
+                        wait_request_id: request_id,
+                    });
+                Ok(false)
+            }
+        }
+    }
+
     /// Shutdown the engine gracefully within `timeout`.
     ///
     /// Once shutdown begins, the engine remains in the closing state and

@@ -10823,3 +10823,6 @@ mod transaction_spill_hardening {
         crash::clear_crashed_process_acquisition_lock(db_path);
     }
 }
+
+#[path = "fault_injection/settle_commits.rs"]
+mod settle_commits;

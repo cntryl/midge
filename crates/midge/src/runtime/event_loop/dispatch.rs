@@ -52,6 +52,14 @@ impl RuntimeDispatcher {
                 event_loop.handle_cancel_wait_for_write_stall_clear(wait_request_id);
                 HandleOutcome::Continue
             }
+            RuntimeMsg::SettleCommits { request_id, .. } => {
+                event_loop.respond(
+                    request_id,
+                    crate::runtime::RuntimeResponse::Ok { request_id },
+                );
+                HandleOutcome::Continue
+            }
+            RuntimeMsg::CancelSettleCommits { .. } => HandleOutcome::Continue,
             RuntimeMsg::GetReadAmpMetrics { request_id } => {
                 event_loop.handle_get_read_amp_metrics(request_id);
                 HandleOutcome::Continue
