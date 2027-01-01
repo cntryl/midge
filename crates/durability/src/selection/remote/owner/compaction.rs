@@ -1,8 +1,9 @@
 //! Stage immutable V12 replacements without holding writer authority. The
 //! ordered owner rechecks the catalog before retiring any selected inputs.
 use super::{
-    tables::TableHandle, Arc, CacheOwner, CloudSelection, Command, Fs, Identity, MidgeError,
-    MidgeResult, OperationDeadline, ResourceBudget, Writer,
+    tables::{discard_withdrawn, TableHandle, Turn},
+    Arc, CacheOwner, CloudSelection, Command, Fs, Identity, MidgeError, MidgeResult,
+    OperationDeadline, ResourceBudget, Writer,
 };
 use crate::selection::{invalid, table::VerifiedTable};
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
@@ -89,6 +90,7 @@ impl CloudCompactionHandle {
     ) -> MidgeResult<Arc<CloudSelection>> {
         let mut pending = partitions;
         let installed = task.installed.clone();
+        let fs = task.fs.clone();
         let staged = self
             .control
             .check(&installed, &task.fs, deadline)
@@ -100,8 +102,19 @@ impl CloudCompactionHandle {
             "midge::compaction::output::{}",
             staged.family
         ));
-        self.control
-            .submit(deadline, |reply| Command::Compact(Box::new(staged), reply))
+        // The proof's charge covers this copy of the outputs.
+        let outputs = staged.outputs.clone();
+        let turn = Turn::default();
+        let published = self.control.submit(deadline, &turn, |turn, reply| {
+            Command::Compact(Box::new(staged), turn, reply)
+        });
+        if published.is_err() && turn.withdraw() {
+            discard_withdrawn(&installed, &outputs);
+            for output in &outputs {
+                let _ = installed.catalog().discard_candidate(fs.as_ref(), output);
+            }
+        }
+        published
     }
 }
 

@@ -6,12 +6,50 @@ use super::{
     Instant, Mailbox, MidgeError, MidgeResult, OperationDeadline, Sender, TrySendError, Weak,
     Writer, DEFAULT_STORAGE_IO_TIMEOUT,
 };
-use crate::selection::invalid;
+use crate::selection::{invalid, table::VerifiedTable};
 use cntryl_midge_storage::cloud::{CloudRetryPolicy, WalUploadRetryPolicy};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone)]
 pub(super) struct TableHandle {
     mailbox: Weak<Mailbox>,
+}
+
+/// Decides once whether a queued edit runs: the worker starts it, or its
+/// caller withdraws it. A withdrawn edit was certainly not published, so its
+/// caller can drop the outputs and need not treat the outcome as uncertain.
+#[derive(Clone, Default)]
+pub(super) struct Turn(Arc<AtomicU8>);
+
+impl Turn {
+    const STARTED: u8 = 1;
+    const WITHDRAWN: u8 = 2;
+
+    fn settle(&self, state: u8) -> bool {
+        let settled = self
+            .0
+            .compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire);
+        settled.map_or_else(|earlier| earlier == state, |_| true)
+    }
+
+    /// Whether the worker may run the edit. Only the worker calls this, once.
+    pub(super) fn start(&self) -> bool {
+        self.settle(Self::STARTED)
+    }
+
+    /// Whether the edit never ran and never will.
+    pub(super) fn withdraw(&self) -> bool {
+        self.settle(Self::WITHDRAWN)
+    }
+}
+
+/// Delete uploaded outputs that no edit selected. The time is short because a
+/// failure only leaves an unreachable object.
+pub(super) fn discard_withdrawn(installed: &CloudSelection, outputs: &[VerifiedTable]) {
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
+    for output in outputs {
+        output.discard_unsubmitted(&installed.stores.sst, &deadline);
+    }
 }
 
 impl CacheOwner {
@@ -31,7 +69,7 @@ impl TableHandle {
         &self,
         fs: &Arc<dyn Fs>,
         installed: &CloudSelection,
-        candidate: &crate::selection::table::VerifiedTable,
+        candidate: &VerifiedTable,
     ) -> MidgeResult<()> {
         self.check_selection(installed, fs)?;
         installed
@@ -84,11 +122,21 @@ impl TableHandle {
     pub(super) fn submit<T>(
         &self,
         deadline: &OperationDeadline,
-        command: impl FnOnce(Sender<MidgeResult<T>>) -> Command,
+        turn: &Turn,
+        command: impl FnOnce(Turn, Sender<MidgeResult<T>>) -> Command,
     ) -> MidgeResult<T> {
-        self.request(deadline, command, || {
-            MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
-        })
+        let queued = turn.clone();
+        self.request(
+            deadline,
+            |reply| command(queued, reply),
+            || {
+                if turn.withdraw() {
+                    MidgeError::Timeout("cloud table publication never got its turn".into())
+                } else {
+                    MidgeError::OutcomeUnknown("cloud table publication receipt unavailable".into())
+                }
+            },
+        )
     }
 
     pub(super) fn request<T>(
