@@ -169,11 +169,6 @@ impl EventLoop {
             return;
         };
         self.keep_submission_place(request_id, &message);
-        let behind = self
-            .take_timed_submissions_behind(request_id)
-            .into_iter()
-            .map(|message| (message, error.replay()))
-            .collect::<Vec<_>>();
         let mut commits = self.parked.0.borrow_mut();
         let retried = commits.entries.contains_key(&request_id);
         let retry_at = Instant::now()
@@ -194,10 +189,6 @@ impl EventLoop {
                 deadline,
             },
         );
-        drop(commits);
-        for (message, refusal) in behind {
-            self.park_or_refuse(message, refusal);
-        }
     }
 
     /// The refusal to park with, when `request_id` asked to wait and an earlier
@@ -217,6 +208,20 @@ impl EventLoop {
                     .earlier_refusal(request_id, &Families::of(families))
             })
             .flatten()
+    }
+
+    /// Why `request_id` was never admitted: the refusal of the first commit that
+    /// still waits ahead of it, whatever its family, since commits between them
+    /// can pass the wait on.
+    pub(super) fn refusal_of_any_earlier(&self, request_id: u64) -> MidgeError {
+        self.parked
+            .earlier_refusal(request_id, &Families::Unknown)
+            .unwrap_or_else(|| {
+                MidgeError::write_stall(
+                    WriteStallReason::Deferred,
+                    "an earlier submitted commit was not admitted in time".into(),
+                )
+            })
     }
 
     /// Whether the conditions that admission checks look open for `families`.
@@ -267,12 +272,10 @@ impl EventLoop {
         }
     }
 
-    /// How long the loop may sleep before a parked commit needs it.
+    /// How long the loop may sleep before a commit that waits for room, or for
+    /// its turn, needs it.
     pub(super) fn parked_commit_timeout(&self) -> Option<Duration> {
-        if self.parked.is_empty() {
-            return None;
-        }
-        let mut timeout = None;
+        let mut timeout = self.submission_turn_timeout();
         self.for_each_waiting(|_, due| {
             timeout = Some(timeout.map_or(due, |timeout: Duration| timeout.min(due)));
         });
@@ -282,6 +285,7 @@ impl EventLoop {
     /// Queue the parked commits that may be admitted now, and answer the ones
     /// that ran out of time or can no longer be applied.
     pub(super) fn progress_parked_commits(&mut self) {
+        self.refuse_late_submissions();
         if self.parked.is_empty() {
             return;
         }

@@ -447,3 +447,44 @@ fn should_answer_at_its_own_deadline_when_the_earlier_submission_parks_later() -
     assert!(first.is_empty(), "the earlier commit still waits");
     Ok(())
 }
+
+#[test]
+fn should_answer_at_its_own_deadline_when_an_untimed_submission_is_in_between() -> MidgeResult<()> {
+    // Arrange: the one in between names no family, so it waits for the first
+    // and holds back the third, which shares nothing with the first.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = stalled()?;
+    let hour = Some(Duration::from_hours(1));
+    let first = submit_with_handle(&mut event_loop, write(1, b"k", None), hour);
+    let mut empty = write(2, b"k", None);
+    let mut other = write(3, b"k", None);
+    if let RuntimeMsg::ApplyTransaction { ops, .. } = &mut empty {
+        ops.clear();
+    }
+    if let RuntimeMsg::ApplyTransaction { ops, .. } = &mut other {
+        if let TransactionOp::Put { cf_id, .. } = &mut ops[0] {
+            *cf_id = FAMILY + 1;
+        }
+    }
+    let between = submit_with_handle(&mut event_loop, empty, None);
+
+    // Act
+    let brief = Some(Duration::from_millis(50));
+    let third = submit_with_handle(&mut event_loop, other, brief);
+    let third = answer(&mut event_loop, &third);
+
+    // Assert
+    assert!(
+        matches!(
+            &third,
+            RuntimeResponse::Error {
+                error: MidgeError::WriteStall(_),
+                ..
+            }
+        ),
+        "{third:?}"
+    );
+    assert!(first.is_empty(), "the first commit still waits");
+    assert!(between.is_empty(), "the one in between still waits");
+    Ok(())
+}
