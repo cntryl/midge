@@ -76,6 +76,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Cloud compaction no longer fails for good when the local disk budget is small
+  compared with the data it merges. It writes several smaller SSTs instead.
+  Before, L0 stayed full and writes stopped.
 - A scan of a remote SST keeps its read-ahead window across index pages, so it
   no longer downloads the same bytes several times (#1602).
 - `Transaction::batch_get_bounded` needs about as many cloud requests as

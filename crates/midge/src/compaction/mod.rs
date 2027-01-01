@@ -820,6 +820,91 @@ mod tests {
         Ok(())
     }
 
+    /// Merge twelve 96 KiB rows on a disk that admits `room`
+    /// bytes, and return how many rows each output held.
+    fn merge_with_room(room: usize, limit: usize) -> MidgeResult<Vec<usize>> {
+        let dir = tempdir()?;
+        let fs = std::sync::Arc::new(
+            cntryl_midge_core::io::RealFs::new(dir.path()).map_err(FsError::into_midge)?,
+        );
+        let factory = crate::compaction::v12_test_factory::V12Factory::new(fs, 4096);
+        let mut plan = CompactionPlan::new(0, 0, 1).with_output_seq(99);
+        plan.target_sst_size = 64 * 1024 * 1024;
+        for index in 0..12_u8 {
+            let name = format!("input-{index}.sst");
+            let mut writer = factory.create()?;
+            let value = vec![index; 96 * 1024];
+            writer.add_with_meta(&[index], Some(&value), 1, EntryType::Put, None)?;
+            writer.finish_to_path(&dir.path().join(&name))?;
+            plan.add_test_source(name);
+        }
+        let rows = std::cell::RefCell::new(Vec::new());
+        let sink =
+            |name: &str,
+             path: &Path,
+             _budget: &cntryl_midge_core::common::resource_budget::ResourceBudget,
+             _summary: Option<&cntryl_midge_table::sst::traits::FinalizedSst>| {
+                let reader = factory.open(Path::new(name))?;
+                let found = reader.scan_range_raw_state(None, None)?;
+                rows.borrow_mut().push(found.len());
+                std::fs::remove_file(path)?;
+                Ok(())
+            };
+        let reserve = |bytes: usize| {
+            if bytes > room {
+                return Err(MidgeError::NoSpace("fixture disk is full".into()));
+            }
+            Ok(())
+        };
+        execute_compaction_at_target(
+            &plan,
+            CompactionResources {
+                target_sst_size: plan.target_sst_size,
+                source_fan_in: 16,
+                budget: cntryl_midge_core::common::resource_budget::ResourceBudget::new(
+                    64 * 1024 * 1024,
+                ),
+                grandparent_overlap_rolls: None,
+            },
+            &factory,
+            dir.path(),
+            None,
+            Some(&sink),
+            CompactionStaging {
+                output_size_limit: Some(limit),
+                reserve: Some(&reserve),
+                resident_scratch: 0,
+            },
+        )?;
+        Ok(rows.into_inner())
+    }
+
+    #[test]
+    fn should_start_another_output_when_the_disk_cannot_hold_more_of_this_one() -> MidgeResult<()> {
+        // Arrange: room for about three rows, twice, far below the size limit.
+        let room = 700 * 1024;
+
+        // Act
+        let rows = merge_with_room(room, 4 * 1024 * 1024)?;
+
+        // Assert
+        assert_eq!(rows.iter().sum::<usize>(), 12, "{rows:?}");
+        assert!(rows.len() > 1, "{rows:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn should_fail_instead_of_writing_tiny_outputs_when_the_disk_is_almost_full() {
+        // Arrange: room for one row at a time, where a file may hold hundreds.
+        let room = 300 * 1024;
+
+        // Act
+        let merged = merge_with_room(room, 64 * 1024 * 1024);
+
+        // Assert
+        assert!(matches!(merged, Err(MidgeError::NoSpace(_))), "{merged:?}");
+    }
+
     #[test]
     fn should_reject_indivisible_output_before_persisting_when_local_partition_limit_is_exceeded(
     ) -> MidgeResult<()> {
