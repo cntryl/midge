@@ -205,7 +205,7 @@ impl CompactionCoordinator {
         }
         match selected {
             SelectedReceipt::Local(cut, pins) => {
-                let budget = event_loop.state.local_view_budget()?;
+                let budget = event_loop.state.published_view_budget()?;
                 event_loop
                     .state
                     .install_local_publication(cut, &budget, &pins)

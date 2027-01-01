@@ -55,6 +55,15 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Cloud writes no longer stop for good after a slow upload on a small memory
+  budget, and a database left in that state opens again (#1601). While an upload
+  is slow, the log continues in new segments that are small enough to upload,
+  and a segment that is already too large is uploaded with less memory.
+- A shortage of memory right after a flush, compaction or family change was
+  published no longer stops the engine with "foreign private cache", "cloud
+  control worker stopped" or "a committed publication has no read view". Flushes
+  also proceed while open transactions hold the remaining memory (#1601).
+- When a cloud writer does stop, later errors include the reason (#1601).
 - The latest commit span of each column family, and its ancestors, are exported
   when they end instead of after that family's next flush (#1586). The flush
   still links to it, but no longer through a subscriber without OpenTelemetry

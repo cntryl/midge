@@ -153,6 +153,7 @@ impl Writer {
         let cut = worker.seal(deadline).inspect_err(|error| {
             if matches!(error, MidgeError::OutcomeUnknown(_)) {
                 self.fenced = true;
+                self.loss = Some(format!("private WAL seal failed: {error}"));
                 cache.fence();
             }
         })?;
@@ -250,22 +251,30 @@ impl Writer {
         memory: &ResourceBudget,
         deadline: &OperationDeadline,
     ) -> MidgeResult<CacheBarrier> {
-        self.drive_publication(cut, deadline, |_, upload| upload.stage(memory, deadline))
+        self.drive_publication(
+            cut,
+            || *deadline,
+            |_, upload, deadline| upload.stage(memory, deadline),
+        )
     }
 
+    /// Each upload and each control change runs under its own
+    /// `step_deadline`. A cut can owe any number of segments after an outage,
+    /// and a deadline they shared could end during a control change, whose
+    /// outcome would then be uncertain and fence the writer.
     pub(in crate::selection::remote) fn drive_publication(
         &mut self,
         cut: &CacheCut,
-        deadline: &OperationDeadline,
-        mut stage: impl FnMut(&mut Self, CacheUpload) -> MidgeResult<StagedCacheWal>,
+        step_deadline: impl Fn() -> OperationDeadline,
+        mut stage: impl FnMut(&mut Self, CacheUpload, &OperationDeadline) -> MidgeResult<StagedCacheWal>,
     ) -> MidgeResult<CacheBarrier> {
         let mut progress = self.cache_publication(cut)?;
         loop {
             match progress {
                 CachePublication::Selected(barrier) => return Ok(barrier),
                 CachePublication::Stage(upload) => {
-                    let staged = stage(self, upload)?;
-                    progress = self.publish_cache_upload(cut, &staged, deadline)?;
+                    let staged = stage(self, upload, &step_deadline())?;
+                    progress = self.publish_cache_upload(cut, &staged, &step_deadline())?;
                 }
             }
         }

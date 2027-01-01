@@ -5,7 +5,10 @@ use super::{
 };
 use crate::selection::table::{PinnedTable, TableId};
 use cntryl_midge_core::io::traits::ReadObserver;
-use cntryl_midge_core::{common::resource_budget::ResourceReservation, io::Fs};
+use cntryl_midge_core::{
+    common::resource_budget::{ResourceBudget, ResourceReservation},
+    io::Fs,
+};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_table::sst::read_memory::ReadMemory;
 
@@ -51,7 +54,17 @@ impl Writer {
         self.capture_selection(true)
     }
 
+    /// The selection that a catalog edit of this writer just published.
+    /// A shortage of memory must not leave the edit unresolved.
+    pub(super) fn read_edit(&self) -> MidgeResult<Arc<CloudSelection>> {
+        self.capture(false, &self.store.edit_memory.committed())
+    }
+
     fn capture_selection(&self, history: bool) -> MidgeResult<Arc<CloudSelection>> {
+        self.capture(history, &self.store.edit_memory)
+    }
+
+    fn capture(&self, history: bool, memory: &ResourceBudget) -> MidgeResult<Arc<CloudSelection>> {
         self.check()?;
         let root = &self.selected;
         let payload = usize::try_from(root.manifest.length.saturating_add(root.intents.length))
@@ -61,10 +74,7 @@ impl Writer {
             .edit_slots()
             .saturating_add(payload)
             .saturating_add(size_of::<CloudSelection>() + MAX_ROOT_BYTES);
-        let charge = self
-            .store
-            .edit_memory
-            .reserve(retained, "selected cloud catalog")?;
+        let charge = memory.reserve(retained, "selected cloud catalog")?;
         let selected = Arc::new(CloudSelection {
             stores: self.store.stores.clone(),
             namespace: self.current.namespace,
@@ -73,7 +83,7 @@ impl Writer {
             writer_epoch: self.current.epoch,
             read_cache: self.read_cache.clone(),
             read_observer: self.read_observer.clone(),
-            _cut: self.retirement.pin(root.generation, history)?,
+            _cut: self.retirement.pin_in(memory, root.generation, history)?,
             wal_through: self
                 .wal_tip()
                 .map_or(root.anchor_sequence, |tip| tip.last_sequence),

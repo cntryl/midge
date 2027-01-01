@@ -531,6 +531,53 @@ fn should_retry_wal_upload_pressure_after_provider_errors() -> MidgeResult<()> {
     Ok(())
 }
 
+/// Other work can hold the shared memory for longer than any number of tries.
+/// The writer must not give up a cut that it can still publish (#1601).
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_publish_the_cut_when_upload_memory_stays_busy_for_many_attempts() -> MidgeResult<()> {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    };
+    const TIMEOUT: Duration = Duration::from_mins(1);
+    const BUSY_ATTEMPTS: u32 = 5;
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])?
+        .into_writer(ResourceBudget::new(1024 * 1024))?;
+    let uploads = ResourceBudget::new(1024 * 1024);
+    let owner = writer.into_cache_owner(uploads.clone(), TIMEOUT)?;
+    append_one(worker.as_ref(), 1);
+    let held = Mutex::new(Some(uploads.reserve(uploads.limit(), "other work")?));
+    let attempts = Arc::new(AtomicU32::new(0));
+    let calls = attempts.clone();
+    fail::cfg_callback("midge::cloud::before_wal_upload", move || {
+        if calls.fetch_add(1, Ordering::AcqRel) == BUSY_ATTEMPTS {
+            drop(held.lock().unwrap().take());
+        }
+    })
+    .unwrap();
+
+    // Act
+    let seal = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
+    let publication = seal.publication.recv_timeout(TIMEOUT).unwrap();
+    fail::remove("midge::cloud::before_wal_upload");
+
+    // Assert
+    let committed = publication.expect("a passing shortage must not end the publication");
+    assert_eq!(committed.next, seal.next);
+    assert_eq!(attempts.load(Ordering::Acquire), BUSY_ATTEMPTS + 1);
+    drop(worker);
+    owner.release(&deadline)
+}
+
 #[test]
 fn should_create_the_database_when_one_creation_request_fails_temporarily() -> MidgeResult<()> {
     let requests: Vec<_> = {
@@ -560,5 +607,73 @@ fn should_create_the_database_when_one_creation_request_fails_temporarily() -> M
             writer.release(&deadline)?;
         }
     }
+    Ok(())
+}
+
+/// Segments sealed behind a slow upload stay publishable in order, and the
+/// open segment keeps taking writes (#1601).
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_publish_every_segment_in_order_when_the_log_sealed_twice_behind_an_upload(
+) -> MidgeResult<()> {
+    use std::sync::{mpsc, Mutex};
+    const TIMEOUT: Duration = Duration::from_mins(1);
+
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&cloud, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(TIMEOUT);
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(Arc::new(CrashDevice::new().fs()), [8; 16])?
+        .into_writer(ResourceBudget::new(1024 * 1024))?;
+    let owner = writer.into_cache_owner(ResourceBudget::new(4 * 1024 * 1024), TIMEOUT)?;
+    let (reached, upload) = mpsc::sync_channel(8);
+    let (release, gate) = mpsc::sync_channel::<()>(1);
+    let gate = Mutex::new(Some(gate));
+    fail::cfg_callback("midge::cloud::before_wal_upload", move || {
+        let _ = reached.try_send(());
+        if let Some(gate) = gate.lock().unwrap().take() {
+            let _ = gate.recv_timeout(TIMEOUT);
+        }
+    })
+    .unwrap();
+    let sealed = |owner: &CacheOwner| {
+        let receipt = owner.seal_private(TIMEOUT)?;
+        let mut select = crossbeam::channel::Select::new();
+        receipt.register(&mut select);
+        select.ready_timeout(TIMEOUT).expect("a private seal");
+        receipt.try_recv().expect("its receipt")
+    };
+    append_one(worker.as_ref(), 1);
+    let first = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
+    upload.recv_timeout(TIMEOUT).expect("the upload starts");
+
+    // Act
+    append_one(worker.as_ref(), 4);
+    let middle = sealed(&owner)?;
+    append_one(worker.as_ref(), 7);
+    let last = sealed(&owner)?;
+    append_one(worker.as_ref(), 10);
+    let waited = first.publication.try_recv().is_err();
+    release.send(()).unwrap();
+    let before = first.publication.recv_timeout(TIMEOUT).unwrap()?;
+    let after = owner.publish(last.clone(), Vec::new())?;
+    let after = after.recv_timeout(TIMEOUT).unwrap()?;
+    fail::remove("midge::cloud::before_wal_upload");
+
+    // Assert
+    assert!(waited, "the first upload was still pending");
+    let tip = |barrier: &crate::selection::remote::CacheBarrier| {
+        barrier.tip.map(|link| (link.segment, link.last_sequence))
+    };
+    let first_segment = tip(&before).unwrap().0;
+    assert_eq!(tip(&before), Some((first_segment, 3)));
+    assert_eq!(middle.next().segment_id, first_segment + 2);
+    assert_eq!(tip(&after), Some((first_segment + 2, 9)));
+    assert_eq!(after.next, last.next());
+    assert_eq!(wal_puts(&cloud), 3);
+    drop(worker);
     Ok(())
 }

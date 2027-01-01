@@ -127,10 +127,12 @@ impl RuntimeState {
             Selection::Local(selection) => Some(selection.view_protector()),
             Selection::Cloud(_) => None,
         };
+        // The switch is what frees the flushed memtable, so a shortage of
+        // memory must not prevent it.
         MemtableSwitch::new(
             memtable,
             tables,
-            self.local_view_budget()?,
+            self.published_view_budget()?,
             self.memory.clone(),
             protector,
         )
@@ -336,7 +338,7 @@ impl RuntimeState {
         let selection = Arc::clone(receipt.selected());
         let changed = receipt.family();
         let view = receipt.into_view(self.cloud_selection()?)?;
-        let budget = self.local_view_budget()?;
+        let budget = self.published_view_budget()?;
         self.install_views(
             Selection::Cloud(selection),
             &budget,
@@ -370,7 +372,7 @@ impl RuntimeState {
         {
             return Err(MidgeError::Fenced("cloud family selection mismatch".into()));
         }
-        let budget = self.local_view_budget()?;
+        let budget = self.published_view_budget()?;
         self.install_views(
             Selection::Cloud(selection.clone()),
             &budget,

@@ -412,7 +412,7 @@ impl LocalPublication {
             |_| Err(MidgeError::OutcomeUnknown("promotion receipt lost".into()))
         );
         self.catalog
-            .selected(self.deadline.remaining())
+            .published(self.deadline.remaining())
             .and_then(|selected| {
                 if result != CatalogOutcome::Published || selected.root().manifest.id != id {
                     return Err(MidgeError::Fenced("stale local promotion receipt".into()));
@@ -436,7 +436,7 @@ impl LocalPublication {
         outcome: CatalogOutcome,
         inputs: &[Identity],
     ) -> MidgeResult<LocalSelection> {
-        let selected = self.catalog.selected(self.deadline.remaining())?;
+        let selected = self.catalog.published(self.deadline.remaining())?;
         let catalog = selected.catalog();
         let family = self.token.cf_id;
         if outcome != CatalogOutcome::Published

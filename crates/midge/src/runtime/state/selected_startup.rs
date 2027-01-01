@@ -185,6 +185,11 @@ impl RuntimeState {
             None => self.wal.local_memory().cloned(),
         }
     }
+
+    /// For the view of a publication that is already selected.
+    pub(crate) fn published_view_budget(&self) -> MidgeResult<ResourceBudget> {
+        Ok(self.local_view_budget()?.committed())
+    }
 }
 
 fn selected_recovery(

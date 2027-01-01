@@ -45,14 +45,15 @@ pub use history::WalReadWindow;
 pub use inspect::CloudInspection;
 pub use owner::{
     CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
-    CloudFlushHandle, CloudReadLease, CompactionPartitions, FamilyChange, FamilyEdit, PrivateSeal,
+    CloudFlushHandle, CloudReadLease, CompactionPartitions, FamilyChange, FamilyEdit, PrivateCut,
+    PrivateCutReceipt, PrivateSeal, SegmentCommits,
 };
 pub use reads::CloudSelection;
 pub use stores::RemoteStores;
 use stores::{Purpose, StoreIo};
 #[cfg(test)]
 pub(super) use uploads::CachePublication;
-pub use uploads::{CacheBarrier, StagedWal, UploadPlan};
+pub use uploads::{uploadable_segment_bytes, CacheBarrier, StagedWal, UploadPlan};
 pub(super) use uploads::{CacheUpload, StagedCacheWal};
 
 const CONTROL: &str = CloudObjectLayout::LEASE_OBJECT_KEY;
@@ -278,6 +279,8 @@ pub struct Writer {
     read_cache: Option<Arc<cntryl_midge_storage::remote_block_cache::RemoteBlockCache>>,
     read_observer: Option<Arc<dyn cntryl_midge_core::io::traits::ReadObserver>>,
     loss_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    // What fenced this writer, for the errors that follow.
+    loss: Option<String>,
     cache_generation: u64,
     // Shared with live inspections, which need the private ROOT to stay put.
     inspections: Arc<()>,
@@ -861,6 +864,7 @@ impl ControlStore {
             read_cache: None,
             read_observer: None,
             loss_hook: None,
+            loss: None,
             cache_generation: 0,
             inspections: Arc::new(()),
             sequence_floor: if takeover {
@@ -1090,7 +1094,8 @@ impl Writer {
                 &deadline,
                 |failures| pause(&deadline, failures),
             )
-            .inspect_err(|_| {
+            .inspect_err(|error| {
+                self.loss = Some(format!("control replacement failed: {error}"));
                 if let Some(cache) = &self.cache {
                     cache.fence();
                 }
