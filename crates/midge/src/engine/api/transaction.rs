@@ -462,6 +462,11 @@ impl Transaction {
         }
     }
 
+    #[must_use]
+    pub fn staged_bytes(&self) -> usize {
+        self.write_set.staged_bytes()
+    }
+
     /// Add a put (upsert) to the transaction's write set
     ///
     /// # Errors

@@ -116,6 +116,10 @@ impl TransactionMemoryPool {
         self
     }
 
+    pub(crate) fn max_transaction_bytes(&self) -> Option<usize> {
+        self.batch_replay_limit
+    }
+
     /// Whether a transaction of this size can be logged as one WAL record.
     fn accepts_one_record(&self, batch: TxnBatchSize) -> bool {
         batch.fits_one_record()
@@ -459,6 +463,7 @@ pub(crate) struct TransactionWriteSet {
     resident_from_spill_allowance: bool,
     runs: Vec<SpillRun>,
     next_ordinal: u64,
+    naive_bytes: usize,
     /// Whether an insert-only operation was staged. One that was then refused
     /// may set it too, which only costs a check at commit.
     insert_only: bool,
@@ -491,6 +496,7 @@ impl TransactionWriteSet {
             resident_from_spill_allowance: false,
             runs: Vec::new(),
             next_ordinal: 0,
+            naive_bytes: 0,
             insert_only: false,
             #[cfg(feature = "otel")]
             operation_bytes: 0,
@@ -521,6 +527,10 @@ impl TransactionWriteSet {
     #[must_use]
     pub(crate) fn operation_bytes(&self) -> u64 {
         u64::try_from(self.operation_bytes).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn staged_bytes(&self) -> usize {
+        self.naive_bytes
     }
 
     pub(crate) fn push(&mut self, op: TransactionOp) -> MidgeResult<()> {
@@ -554,6 +564,8 @@ impl TransactionWriteSet {
             op,
         };
         let bytes = ordinal_op.estimated_resident_bytes();
+        let naive = op_heap_bytes(&ordinal_op.op);
+        self.naive_bytes += naive;
         if self.outgrows_one_record(&ordinal_op.op) {
             if let Some(spill_root) = self.spill_root.clone() {
                 if self.resident.is_empty() {

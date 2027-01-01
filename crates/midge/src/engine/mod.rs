@@ -272,6 +272,11 @@ impl Engine {
         }
     }
 
+    #[must_use]
+    pub fn max_transaction_bytes(&self) -> Option<usize> {
+        self.transaction_memory_pool.max_transaction_bytes()
+    }
+
     /// Begin a new transaction
     ///
     /// # Arguments
