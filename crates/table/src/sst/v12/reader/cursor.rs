@@ -112,10 +112,16 @@ impl PointPath {
                 self.continues = point.continues;
                 return Ok(Some(child));
             }
-            if let Some(read_ahead) = read_ahead.as_deref_mut() {
-                read_ahead.clear_scan();
-            }
-            let page = reader.read_child(child, Kind::PointIndex)?;
+            // The data pages around an index page are adjacent, so the window
+            // stays useful unless the index page needs its memory.
+            let page = match reader.read_child(child, Kind::PointIndex) {
+                Err(MidgeError::ResourceLimit(_))
+                    if read_ahead.as_deref_mut().is_some_and(ReadAhead::clear_scan) =>
+                {
+                    reader.read_child(child, Kind::PointIndex)?
+                }
+                page => page?,
+            };
             let directory = Directory::parse(&page, child.handle.offset, true)?;
             if directory.depth + 1 != depth {
                 return Err(invalid("wrong point depth"));
