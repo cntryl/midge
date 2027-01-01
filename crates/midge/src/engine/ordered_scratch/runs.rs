@@ -2,6 +2,7 @@ use super::{check_cancelled, reserve_record, OrderedScratchRecord};
 use crate::runtime::transaction_spill::SpillDiskBudget;
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{File, Fs, FsError, FsPath, OpenMode, OpenOptions};
 use std::cmp::Ordering;
@@ -117,7 +118,10 @@ impl ScratchFiles {
             })?;
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| {
-            MidgeError::ResourceLimit("ordered scratch run identifier exhausted".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Exhausted,
+                "ordered scratch run identifier exhausted".into(),
+            )
         })?;
         self.budget.admit(bytes)?;
         self.charged = total;
@@ -301,7 +305,10 @@ impl Cursor {
             ));
         }
         let size = usize::try_from(data_len).map_err(|_| {
-            MidgeError::ResourceLimit("ordered scratch record exceeds address space".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
+                "ordered scratch record exceeds address space".into(),
+            )
         })?;
         let charge = reserve_record(memory, size)?;
         check_cancelled(cancelled)?;

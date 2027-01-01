@@ -8,6 +8,7 @@ use crate::sst::page::PageBuilder;
 use crate::sst::types::{encode_range_tombstones, validate_range_tombstone_size};
 use cntryl_midge_core::codec::{CompressionAlgo, MAX_DECOMPRESSED_BLOCK_SIZE};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::types::{EntryType, RangeTombstone};
 use std::io::Write;
 
@@ -174,7 +175,8 @@ impl<W: Write> Output<W> {
             }
             level = parent;
         }
-        Err(MidgeError::ResourceLimit(
+        Err(MidgeError::resource_limit(
+            ResourceLimitReason::Exhausted,
             "V12 directory depth exceeded".into(),
         ))
     }
@@ -289,7 +291,8 @@ impl Level {
     fn push(&mut self, fence: Fence, child: Child) -> MidgeResult<()> {
         let bytes = self.bytes.saturating_add(fence.weight());
         if bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "V12 index scratch exceeds bound".into(),
             ));
         }

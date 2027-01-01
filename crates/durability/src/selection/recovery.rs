@@ -4,6 +4,7 @@ use super::{local, remote::ControlStore, wal::Transaction, Identity, Root};
 use crate::wal::encoding::TxnBatchRecord;
 use crate::wal::recovery::streaming::apply_record_with_memory;
 use crate::wal::recovery::RecoveryStats;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult, OperationDeadline};
 use cntryl_midge_core::io::ReadFs;
 use cntryl_midge_table::memtable::SkipListMemtable;
@@ -50,7 +51,8 @@ pub(super) fn materialize_bounded(
         // Keep it in the charged live pool if it fits. Encoded V12 estimates
         // include repeated index keys that are not resident in a memtable.
         if *first.get_or_insert(txn.commit) != txn.commit && memory.used() > target {
-            return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(
+            return Err(cntryl_midge_core::common::MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "recovery needs a checkpoint".into(),
             ));
         }

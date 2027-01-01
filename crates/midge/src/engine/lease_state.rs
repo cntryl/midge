@@ -1,5 +1,6 @@
 use super::ordered_scratch::OrderedScratchOwners;
 use crate::runtime::{Runtime, RuntimeHandle};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -270,9 +271,10 @@ impl LeaseState {
                 self.restore_resources(resources);
                 tracing::error!(%error, "failed to spawn fencing cleanup reaper");
                 match terminal_result {
-                    Ok(()) => Err(MidgeError::ResourceLimit(format!(
-                        "failed to spawn fencing cleanup reaper: {error}"
-                    ))),
+                    Ok(()) => Err(MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
+                        format!("failed to spawn fencing cleanup reaper: {error}"),
+                    )),
                     Err(terminal_error) => Err(terminal_error),
                 }
             }
@@ -308,9 +310,10 @@ impl LeaseState {
             Err((error, (runtime, resources))) => {
                 self.restore_resources(resources);
                 Err((
-                    MidgeError::ResourceLimit(format!(
-                        "failed to spawn runtime fencing cleanup reaper: {error}"
-                    )),
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
+                        format!("failed to spawn runtime fencing cleanup reaper: {error}"),
+                    ),
                     Box::new(runtime),
                 ))
             }

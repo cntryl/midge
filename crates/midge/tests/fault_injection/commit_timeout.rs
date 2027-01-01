@@ -112,6 +112,7 @@ fn should_keep_the_writer_open_when_a_commit_times_out_before_the_wal_queue() {
         // refusal and not an expired caller wait. Restart must find no record
         // of it to replay.
         assert!(matches!(result, Err(MidgeError::Busy(_))), "{result:?}");
+        assert!(result.is_err_and(|error| error.is_definite_refusal()));
         engine.shutdown(Duration::from_secs(5)).unwrap();
         drop(engine);
         let mut reopened = Engine::open(options()).unwrap();
@@ -165,6 +166,7 @@ fn should_classify_commit_timeout_as_outcome_unknown_given_admitted_write_when_r
     // the write it must reconcile against is durable after reopen.
     assert_eq!(error.severity(), Severity::OutcomeUnknown, "{error}");
     assert!(matches!(error, MidgeError::OutcomeUnknown(_)), "{error}");
+    assert!(!error.is_definite_refusal(), "{error}");
     fail::remove(paused);
     // Shutdown waits for the paused event loop to finish the sync and release
     // the lease; a plain drop would hand that wait to a detached reaper.
@@ -250,4 +252,47 @@ fn should_report_outcome_unknown_when_event_loop_panics_after_transaction_wal_sy
             if message.contains("runtime event loop panicked before responding")),
         "a commit lost to an event-loop panic after the WAL sync must be uncertain: {result:?}"
     );
+}
+
+#[test]
+fn should_not_report_a_definite_refusal_when_a_stall_refuses_the_seal_of_an_applied_strict_commit()
+{
+    // Arrange: the commit is applied, then the seal that must confirm it in
+    // the cloud is refused with a stall (#347).
+    let scenario = fail::FailScenario::setup();
+    let refuse = "midge::cloud::refuse_seal_request";
+    fail::cfg(refuse, "return").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(
+        OpenOptions::cloud_simulated(directory.path(), "refusal", "refused-after-apply")
+            .background_compaction(false)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let family = engine.get_column_family("default").unwrap().id();
+    let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite).unwrap();
+    tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
+
+    // Act
+    let error = tx
+        .commit(WriteOptions::cloud_strict())
+        .expect_err("the refused seal cannot confirm the commit");
+    let visible = engine
+        .begin_tx(family, TransactionMode::ReadOnly)
+        .unwrap()
+        .get(b"key")
+        .unwrap();
+
+    // Assert: the stall is reported inside an unknown outcome, never as a
+    // refusal, because the write is there.
+    assert!(
+        matches!(&error, MidgeError::OutcomeUnknown(message) if message.contains("injected seal refusal")),
+        "{error:?}"
+    );
+    assert!(!error.is_definite_refusal(), "{error}");
+    assert_eq!(visible.as_deref(), Some(&b"value"[..]));
+    fail::remove(refuse);
+    engine.shutdown(Duration::from_secs(10)).unwrap();
+    drop(scenario);
 }

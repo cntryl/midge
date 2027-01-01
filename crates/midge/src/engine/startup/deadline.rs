@@ -3,6 +3,7 @@
 use super::super::{Engine, OpenOptions};
 use super::EngineStartup;
 use crate::runtime::{StartupAdmission, StartupEvent, StartupObserver};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{DeadlineScope, MidgeError, MidgeResult, OperationDeadline};
 use crossbeam::channel::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -68,7 +69,10 @@ pub(super) fn open(opts: OpenOptions, budget: Duration) -> MidgeResult<Engine> {
             });
         })
         .map_err(|error| {
-            MidgeError::ResourceLimit(format!("cannot spawn startup worker: {error}"))
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                format!("cannot spawn startup worker: {error}"),
+            )
         })?;
 
     #[cfg(any(test, feature = "failpoints"))]

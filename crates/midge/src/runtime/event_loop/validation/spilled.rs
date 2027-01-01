@@ -11,6 +11,7 @@ use crate::runtime::state::RecentDeleteRange;
 use crate::runtime::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_core::common::{ResourceLimitReason, WriteStallReason};
 use crossbeam::channel::Receiver;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -108,7 +109,8 @@ impl EventLoop {
         families: &HashSet<u32>,
     ) -> MidgeResult<()> {
         if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
-            return Err(MidgeError::WriteStall(
+            return Err(MidgeError::write_stall(
+                WriteStallReason::QueueFull,
                 "detached transaction validation queue is full".into(),
             ));
         }
@@ -194,7 +196,8 @@ impl EventLoop {
                     "writer epoch changed during spilled validation".into(),
                 ))
             } else if self.shutdown.shutting_down {
-                Err(MidgeError::WriteStall(
+                Err(MidgeError::write_stall(
+                    WriteStallReason::ShuttingDown,
                     "runtime is shutting down before spilled validation admission".into(),
                 ))
             } else if job.deadline.is_expired() {
@@ -272,5 +275,8 @@ fn spill_retained_bytes(
 }
 
 fn spill_metadata_overflow() -> MidgeError {
-    MidgeError::ResourceLimit("spilled validation metadata overflow".into())
+    MidgeError::resource_limit(
+        ResourceLimitReason::OverCapacity,
+        "spilled validation metadata overflow".into(),
+    )
 }

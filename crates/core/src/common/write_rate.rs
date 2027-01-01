@@ -1,5 +1,6 @@
 //! One shared rate schedule for maintenance output. Call only on workers.
 
+use crate::common::ResourceLimitReason;
 use crate::common::{MidgeError, MidgeResult};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,7 +37,10 @@ impl BackgroundWriteLimiter {
             .saturating_mul(1_000_000_000)
             .div_ceil(u128::from(self.bytes_per_second));
         let duration = Duration::from_nanos(u64::try_from(nanos).map_err(|_| {
-            MidgeError::ResourceLimit("background rate interval exceeds supported duration".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "background rate interval exceeds supported duration".into(),
+            )
         })?);
         let until = {
             let mut next = self
@@ -47,7 +51,8 @@ impl BackgroundWriteLimiter {
                 .max(Instant::now())
                 .checked_add(duration)
                 .ok_or_else(|| {
-                    MidgeError::ResourceLimit(
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
                         "background rate deadline exceeds monotonic clock".into(),
                     )
                 })?;

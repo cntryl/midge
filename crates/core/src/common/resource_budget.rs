@@ -1,6 +1,8 @@
 //! Shared bounded-resource accounting used by internal streaming pipelines.
 
 use super::{MidgeError, MidgeResult};
+use crate::common::error::PoolContention;
+use crate::common::{ResourceLimit, ResourceLimitReason};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -17,10 +19,6 @@ pub use speculative::IdleReadAhead;
 /// dropped.
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Marker appended to retryable admission failures. The cause travels inside
-/// the error itself, so it survives every string-level wrap or clone and can
-/// never be consumed or erased by an unrelated reservation.
-const CONTENTION_MARKER: &str = " [admission-contention pool=";
 const CAPACITY_MARKER: &str = " [admission-over-capacity]";
 
 #[derive(Debug)]
@@ -192,9 +190,14 @@ impl ResourceBudget {
     #[doc(hidden)]
     #[must_use]
     pub fn capacity_refusal(resource: &str, bytes: usize, capacity: usize) -> MidgeError {
-        MidgeError::ResourceLimit(format!(
-            "{resource} requires {bytes} bytes with effective capacity {capacity}{CAPACITY_MARKER}"
-        ))
+        ResourceLimit::new(
+            ResourceLimitReason::OverCapacity,
+            format!(
+                "{resource} requires {bytes} bytes with effective capacity {capacity}{CAPACITY_MARKER}"
+            ),
+        )
+        .as_indivisible()
+        .into()
     }
 
     /// Carries the admission result across the worker boundary on this error
@@ -202,7 +205,7 @@ impl ResourceBudget {
     #[doc(hidden)]
     #[must_use]
     pub fn is_capacity_refusal(error: &MidgeError) -> bool {
-        matches!(error, MidgeError::ResourceLimit(message) if message.ends_with(CAPACITY_MARKER))
+        matches!(error, MidgeError::ResourceLimit(limit) if limit.is_indivisible())
     }
 
     fn charge(&self, bytes: usize, resource: &'static str, headroom: usize) -> MidgeResult<()> {
@@ -213,9 +216,10 @@ impl ResourceBudget {
         let mut current = self.inner.current.load(Ordering::Acquire);
         loop {
             let Some(next) = current.checked_add(bytes) else {
-                return Err(MidgeError::ResourceLimit(format!(
-                    "{resource} reservation overflowed the byte counter"
-                )));
+                return Err(MidgeError::resource_limit(
+                    ResourceLimitReason::OverCapacity,
+                    format!("{resource} reservation overflowed the byte counter"),
+                ));
             };
             if next > limit {
                 let message = format!(
@@ -224,13 +228,28 @@ impl ResourceBudget {
                 if bytes <= limit && self.report_contention {
                     // Provenance is part of this attempt's own error. There is
                     // no shared slot for a sibling reservation to clear.
-                    return Err(MidgeError::ResourceLimit(format!(
-                        "{message}{CONTENTION_MARKER}{} release={}]",
-                        self.inner.id,
-                        next - limit
-                    )));
+                    let contention = PoolContention {
+                        pool_id: self.inner.id,
+                        required_release: next - limit,
+                    };
+                    return Err(ResourceLimit::new(
+                        ResourceLimitReason::Memory,
+                        format!(
+                            "{message} [admission-contention pool={} release={}]",
+                            contention.pool_id, contention.required_release
+                        ),
+                    )
+                    .with_contention(contention)
+                    .into());
                 }
-                return Err(MidgeError::ResourceLimit(message));
+                return Err(MidgeError::resource_limit(
+                    if bytes > limit {
+                        ResourceLimitReason::OverCapacity
+                    } else {
+                        ResourceLimitReason::Memory
+                    },
+                    message,
+                ));
             }
             match self.inner.current.compare_exchange_weak(
                 current,
@@ -344,17 +363,14 @@ impl ResourceContention {
     /// affect the answer.
     #[must_use]
     pub fn from_error(error: &MidgeError) -> Option<Self> {
-        let MidgeError::ResourceLimit(message) = error else {
+        let MidgeError::ResourceLimit(limit) = error else {
             return None;
         };
-        let start = message.rfind(CONTENTION_MARKER)?;
-        let tail = &message[start + CONTENTION_MARKER.len()..];
-        let (pool, tail) = tail.split_once(" release=")?;
-        let release = tail.strip_suffix(']')?;
+        let contention = limit.contention()?;
         Some(Self {
-            pool_id: pool.parse().ok()?,
-            required_release: release.parse().ok()?,
-            message: message.clone(),
+            pool_id: contention.pool_id,
+            required_release: contention.required_release,
+            message: limit.message().to_owned(),
         })
     }
 
@@ -420,7 +436,8 @@ impl ResourceReservation {
     /// Borrowed credit stays with this source; it is never copied to the split.
     pub fn split(&mut self, bytes: usize) -> MidgeResult<Self> {
         if bytes > self.bytes || self.credit_claimed.load(Ordering::Acquire) {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "resource reservation cannot split its owned charge".into(),
             ));
         }
@@ -478,7 +495,8 @@ impl ResourceReservation {
     /// releases the rest. Any borrowed credit remains separately owned.
     pub fn resize(&mut self, bytes: usize, resource: &'static str) -> MidgeResult<()> {
         if self.credit_claimed.load(Ordering::Acquire) {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "resource reservation cannot resize its lent charge".into(),
             ));
         }
@@ -986,10 +1004,10 @@ mod tests {
         // Arrange
         let budget = ResourceBudget::new(10).with_contention_errors();
         let _held = budget.reserve(7, "retained memory").unwrap();
-        let MidgeError::ResourceLimit(message) = budget.reserve(4, "request").unwrap_err() else {
+        let MidgeError::ResourceLimit(limit) = budget.reserve(4, "request").unwrap_err() else {
             panic!("expected resource limit");
         };
-        let wrapped = MidgeError::ResourceLimit(format!("catalog readback: {message}"));
+        let wrapped = MidgeError::from(limit.with_context("catalog readback"));
 
         // Act
         let contention = ResourceContention::from_error(&wrapped);
@@ -1021,7 +1039,10 @@ mod tests {
     #[test]
     fn should_not_report_contention_when_error_has_no_admission_marker() {
         // Arrange
-        let error = MidgeError::ResourceLimit("identity space exhausted".into());
+        let error = MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "identity space exhausted".into(),
+        );
 
         // Act
         let contention = ResourceContention::from_error(&error);

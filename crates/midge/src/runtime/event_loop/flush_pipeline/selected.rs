@@ -8,6 +8,7 @@ use crate::runtime::{
     },
     event_loop::coordination::{ManifestPublicationOwner, PublicationTurn},
 };
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, Severity};
 use cntryl_midge_durability::selection::{remote::CloudFlush, table::TableId};
 
@@ -71,7 +72,10 @@ impl EventLoop {
             Ok(true) => {}
             Ok(false) => self.fail_flush_pipeline(
                 flush_id,
-                &MidgeError::WriteStall("cloud flush awaits WAL coverage".into()),
+                &MidgeError::write_stall(
+                    WriteStallReason::CloudWal,
+                    "cloud flush awaits WAL coverage".into(),
+                ),
             ),
             Err(error) => self.fail_flush_pipeline(flush_id, &error),
         }

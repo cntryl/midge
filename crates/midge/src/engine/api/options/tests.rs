@@ -184,7 +184,7 @@ fn should_reject_persistent_configuration_when_explicit_memtables_leave_no_read_
     // Assert
     assert!(matches!(
         result,
-        Err(MidgeError::ResourceLimit(message)) if message.contains("no capacity for SST reads")
+        Err(MidgeError::ResourceLimit(message)) if message.message().contains("no capacity for SST reads")
     ));
 }
 

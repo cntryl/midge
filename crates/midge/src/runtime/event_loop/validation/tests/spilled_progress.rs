@@ -380,9 +380,9 @@ fn should_answer_held_writes_when_the_runtime_shuts_down() -> MidgeResult<()> {
             matches!(
                 &response,
                 RuntimeResponse::Error {
-                    error: MidgeError::WriteStall(_),
+                    error: MidgeError::WriteStall(stall),
                     ..
-                }
+                } if stall.reason() == cntryl_midge_core::common::WriteStallReason::ShuttingDown
             ),
             "{response:?}"
         );
@@ -415,9 +415,9 @@ fn should_refuse_writes_when_too_many_wait_for_one_hold() -> MidgeResult<()> {
     assert!(matches!(
         refused.try_recv(),
         Ok(RuntimeResponse::Error {
-            error: MidgeError::WriteStall(_),
+            error: MidgeError::WriteStall(stall),
             ..
-        })
+        }) if stall.reason() == cntryl_midge_core::common::WriteStallReason::QueueFull
     ));
     drop(passes);
     applied_sequence_of(&settle_validation_request(&mut event_loop, &checked));

@@ -1,3 +1,4 @@
+use cntryl_midge_core::common::{ResourceLimitReason, WriteStallReason};
 // Responsibilities for this WAL actor slice stay within the actor namespace.
 use super::covering_writes::{CoveringWrites, Latest};
 use super::{
@@ -656,7 +657,10 @@ impl WalActor {
             "append_transaction requires at least one operation"
         );
         let count = Self::transaction_sequences(ops_count).ok_or_else(|| {
-            MidgeError::ResourceLimit("transaction operation count exceeds sequence space".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Exhausted,
+                "transaction operation count exceeds sequence space".into(),
+            )
         })?;
         self.ensure_sequence_reservation(state, count)?;
         let range = state.allocate_sequences(count)?;
@@ -695,7 +699,8 @@ impl WalActor {
         state.wal.selected = Some(prefix);
         if let Some(grant) = Self::required_grant(state.sequence, prefix, count) {
             if state.wal.cloud_owner().is_some() {
-                return Err(MidgeError::WriteStall(
+                return Err(MidgeError::write_stall(
+                    WriteStallReason::CloudWal,
                     "private WAL awaits a shared reservation".into(),
                 ));
             }
@@ -776,12 +781,18 @@ impl WalActor {
         if payload_len > WAL_MAX_VALUE_LEN
             || frame_bound > WAL_FRAME_HEADER_LEN + WAL_MAX_RECORD_LEN
         {
-            return Err(MidgeError::ResourceLimit(format!(
-                "transaction batch {} encodes to {} bytes; WAL replay accepts at most {} bytes",
-                sequence_plan.txn_id,
-                frame_bound - WAL_FRAME_HEADER_LEN,
-                WAL_MAX_RECORD_LEN
-            )));
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::TransactionTooLarge {
+                    bytes: frame_bound - WAL_FRAME_HEADER_LEN,
+                    limit: WAL_MAX_RECORD_LEN,
+                },
+                format!(
+                    "transaction batch {} encodes to {} bytes; WAL replay accepts at most {} bytes",
+                    sequence_plan.txn_id,
+                    frame_bound - WAL_FRAME_HEADER_LEN,
+                    WAL_MAX_RECORD_LEN
+                ),
+            ));
         }
 
         let decoded_bound = cntryl_midge_durability::wal::encoding::txn_batch_decoded_bound(

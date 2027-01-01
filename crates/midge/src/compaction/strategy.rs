@@ -8,6 +8,7 @@
 //!   - Keep read amplification low by honoring key-range overlap.
 //!   - Produce deterministic compaction plans.
 
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::metadata::FileMeta;
 
@@ -851,7 +852,7 @@ impl Compactor {
             usize::from(!source_files.is_empty())
         };
         if active_streams > limit {
-            return Err(MidgeError::ResourceLimit(format!(
+            return Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
                 "compaction L{source_level}->L{target_level} for column family {cf_id} requires {active_streams} simultaneous source streams, exceeding the configured safety limit {limit}",
             )));
         }

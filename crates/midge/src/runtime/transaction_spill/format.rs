@@ -6,6 +6,7 @@ use super::{
 };
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::stream::{FileReader, FileWriter};
 use cntryl_midge_core::io::{File, Fs, FsError, FsPath, OpenMode, OpenOptions};
@@ -32,7 +33,12 @@ fn spill_frame_limit(ops: &[OrdinalOp]) -> MidgeResult<usize> {
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(64))
         .map(|bytes| bytes.min(MAX_FRAME_BYTES))
-        .ok_or_else(|| MidgeError::ResourceLimit("transaction spill decode bound overflow".into()))
+        .ok_or_else(|| {
+            MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
+                "transaction spill decode bound overflow".into(),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -1209,7 +1215,13 @@ pub(super) fn read_op_primary_key_frame(file: &mut RunFile) -> MidgeResult<(Byte
 
 fn write_frame(file: &mut FileWriter, payload: &[u8]) -> MidgeResult<()> {
     let length = u32::try_from(payload.len()).map_err(|_| {
-        MidgeError::ResourceLimit("transaction spill frame exceeds u32 length".to_string())
+        MidgeError::resource_limit(
+            ResourceLimitReason::TransactionTooLarge {
+                bytes: payload.len(),
+                limit: MAX_FRAME_BYTES,
+            },
+            "transaction spill frame exceeds u32 length".to_string(),
+        )
     })?;
     file.write_all(&length.to_le_bytes())?;
     file.write_all(&crc32c::crc32c(payload).to_le_bytes())?;
@@ -1220,16 +1232,29 @@ fn write_frame(file: &mut FileWriter, payload: &[u8]) -> MidgeResult<()> {
 pub(super) fn write_frame_parts(file: &mut FileWriter, parts: &[&[u8]]) -> MidgeResult<()> {
     let payload_len = parts.iter().try_fold(0_usize, |total, part| {
         total.checked_add(part.len()).ok_or_else(|| {
-            MidgeError::ResourceLimit("transaction spill frame length overflow".to_string())
+            MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
+                "transaction spill frame length overflow".to_string(),
+            )
         })
     })?;
     if payload_len > MAX_FRAME_BYTES {
-        return Err(MidgeError::ResourceLimit(format!(
-            "transaction spill frame length {payload_len} exceeds WAL frame limit"
-        )));
+        return Err(MidgeError::resource_limit(
+            ResourceLimitReason::TransactionTooLarge {
+                bytes: payload_len,
+                limit: MAX_FRAME_BYTES,
+            },
+            format!("transaction spill frame length {payload_len} exceeds WAL frame limit"),
+        ));
     }
     let payload_len_u32 = u32::try_from(payload_len).map_err(|_| {
-        MidgeError::ResourceLimit("transaction spill frame exceeds u32 length".to_string())
+        MidgeError::resource_limit(
+            ResourceLimitReason::TransactionTooLarge {
+                bytes: payload_len,
+                limit: MAX_FRAME_BYTES,
+            },
+            "transaction spill frame exceeds u32 length".to_string(),
+        )
     })?;
     let crc = parts
         .iter()
@@ -1249,9 +1274,15 @@ fn write_sparse_frame(file: &mut FileWriter, key: &[u8], offset: u64) -> MidgeRe
 }
 
 pub(super) fn field_len_bytes(length: usize) -> MidgeResult<[u8; 4]> {
-    u32::try_from(length)
-        .map(u32::to_le_bytes)
-        .map_err(|_| MidgeError::ResourceLimit("transaction spill field is too large".to_string()))
+    u32::try_from(length).map(u32::to_le_bytes).map_err(|_| {
+        MidgeError::resource_limit(
+            ResourceLimitReason::TransactionTooLarge {
+                bytes: length,
+                limit: u32::MAX as usize,
+            },
+            "transaction spill field is too large".to_string(),
+        )
+    })
 }
 
 pub(super) fn read_frame_header(file: &mut RunFile) -> MidgeResult<(usize, u32)> {
@@ -1281,9 +1312,10 @@ pub(super) fn read_crc_bytes(
     let reservation = reserve_decoded(file, length)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| {
-        MidgeError::ResourceLimit(format!(
-            "transaction spill cannot allocate {length} bytes for one operation field"
-        ))
+        MidgeError::resource_limit(
+            ResourceLimitReason::Memory,
+            format!("transaction spill cannot allocate {length} bytes for one operation field"),
+        )
     })?;
     bytes.resize(length, 0);
     read_crc_exact(file, &mut bytes, crc)?;
@@ -1295,9 +1327,10 @@ fn read_frame(file: &mut RunFile) -> MidgeResult<(Bytes, u64)> {
     let reservation = reserve_decoded(file, length)?;
     let mut payload = Vec::new();
     payload.try_reserve_exact(length).map_err(|_| {
-        MidgeError::ResourceLimit(format!(
-            "transaction spill cannot allocate {length} bytes for an index frame"
-        ))
+        MidgeError::resource_limit(
+            ResourceLimitReason::Memory,
+            format!("transaction spill cannot allocate {length} bytes for an index frame"),
+        )
     })?;
     payload.resize(length, 0);
     file.read_exact(&mut payload)?;
@@ -1327,7 +1360,10 @@ fn reserve_decoded(file: &RunFile, length: usize) -> MidgeResult<Option<Resource
             let bytes = length
                 .checked_add(size_of::<DecodedSpillBytes>())
                 .ok_or_else(|| {
-                    MidgeError::ResourceLimit("spill decoded ownership overflow".into())
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::OverCapacity,
+                        "spill decoded ownership overflow".into(),
+                    )
                 })?;
             budget.reserve(bytes, "decoded spill field")
         })
@@ -1369,8 +1405,12 @@ pub(super) fn read_u64_at(bytes: &[u8], offset: usize) -> MidgeResult<u64> {
 }
 
 pub(super) fn usize_to_u64(value: usize) -> MidgeResult<u64> {
-    u64::try_from(value)
-        .map_err(|_| MidgeError::ResourceLimit("transaction spill count exceeds u64".to_string()))
+    u64::try_from(value).map_err(|_| {
+        MidgeError::resource_limit(
+            ResourceLimitReason::Exhausted,
+            "transaction spill count exceeds u64".to_string(),
+        )
+    })
 }
 
 pub(super) fn u64_to_usize(value: u64) -> MidgeResult<usize> {

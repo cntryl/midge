@@ -65,7 +65,9 @@ pub fn commit_with_backpressure(
                 observations.successful_commits += 1;
                 return Ok(());
             }
-            Err(MidgeError::WriteStall(detail)) => observations.record_stall(detail),
+            Err(MidgeError::WriteStall(stall)) => {
+                observations.record_stall(stall.to_string());
+            }
             Err(error) => return Err(error),
         }
         loop {
@@ -85,7 +87,7 @@ pub fn commit_with_backpressure(
                 Ok(false) => observations.wait_timeouts += 1,
                 Err(MidgeError::WriteStall(detail)) => {
                     observations.wait_write_stalls += 1;
-                    observations.last_stall = Some(detail);
+                    observations.last_stall = Some(detail.to_string());
                 }
                 Err(error) => return Err(error),
             }

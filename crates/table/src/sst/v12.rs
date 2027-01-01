@@ -8,6 +8,7 @@ use cntryl_midge_core::codec::{
     MAX_DECOMPRESSED_BLOCK_SIZE,
 };
 use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::sync::Arc;
 
@@ -94,7 +95,8 @@ fn write_frame(
     policy: &CompressionPolicy,
 ) -> MidgeResult<usize> {
     if !(1..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&page.len()) {
-        return Err(MidgeError::ResourceLimit(
+        return Err(MidgeError::resource_limit(
+            ResourceLimitReason::OverCapacity,
             "V12 page outside decoded extent limit".into(),
         ));
     }

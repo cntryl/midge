@@ -361,6 +361,7 @@ fn exit_code_for_health(health: EngineHealth) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cntryl_midge::{ResourceLimitReason, WriteStallReason};
 
     #[test]
     fn should_refuse_a_populated_legacy_store_when_verifying_a_local_path() {
@@ -407,7 +408,7 @@ mod tests {
         let errors = [
             MidgeError::Busy("publication turn is active".into()),
             MidgeError::Timeout("deadline exhausted".into()),
-            MidgeError::WriteStall("memtable full".into()),
+            MidgeError::write_stall(WriteStallReason::Deferred, "memtable full".into()),
             MidgeError::NoSpace("device full".into()),
         ];
 
@@ -426,7 +427,10 @@ mod tests {
     #[test]
     fn should_report_internal_when_verification_hits_a_permanent_resource_limit() {
         // Arrange
-        let error = MidgeError::ResourceLimit("identity space exhausted".into());
+        let error = MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "identity space exhausted".into(),
+        );
 
         // Act
         let outcome = outcome_for_verification_error(&error, OutputFormat::Plain);

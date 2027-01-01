@@ -1,6 +1,7 @@
 //! Iterator API - lazy, fallible range scans.
 
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::ops::ControlFlow;
 
@@ -103,9 +104,12 @@ impl<'a> Iterator<'a> {
     pub(crate) fn count_rows(mut self) -> MidgeResult<u64> {
         self.try_fold(0_u64, |count, row| {
             row?;
-            count
-                .checked_add(1)
-                .ok_or_else(|| MidgeError::ResourceLimit("scan count exceeds u64".into()))
+            count.checked_add(1).ok_or_else(|| {
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Exhausted,
+                    "scan count exceeds u64".into(),
+                )
+            })
         })
     }
 

@@ -2,6 +2,7 @@ use super::runs::{Item, Merge, Run, ScratchFiles, FAN_IN};
 use super::{check_cancelled, reserve_record, OrderedScratchRecord};
 use bytes::Bytes;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use std::sync::atomic::AtomicBool;
 
@@ -24,7 +25,10 @@ impl Buffer {
         memory: &ResourceBudget,
     ) -> MidgeResult<()> {
         let len = key.len().checked_add(value.len()).ok_or_else(|| {
-            MidgeError::ResourceLimit("ordered scratch record length overflow".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
+                "ordered scratch record length overflow".into(),
+            )
         })?;
         let charge = reserve_record(memory, len)?;
         if self.items.len() == self.items.capacity() {
@@ -54,13 +58,19 @@ impl Buffer {
             self.items
                 .try_reserve_exact(next.bytes() / slot_bytes - self.items.len())
                 .map_err(|error| {
-                    MidgeError::ResourceLimit(format!("ordered scratch sort slots: {error}"))
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Memory,
+                        format!("ordered scratch sort slots: {error}"),
+                    )
                 })?;
             self.memory = Some(next);
         }
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(|error| {
-            MidgeError::ResourceLimit(format!("ordered scratch record: {error}"))
+            MidgeError::resource_limit(
+                ResourceLimitReason::Memory,
+                format!("ordered scratch record: {error}"),
+            )
         })?;
         data.extend_from_slice(key);
         data.extend_from_slice(value);
@@ -92,7 +102,10 @@ impl RunList {
             self.runs
                 .try_reserve_exact(MAX_LIVE_RUNS)
                 .map_err(|error| {
-                    MidgeError::ResourceLimit(format!("ordered scratch run metadata: {error}"))
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Memory,
+                        format!("ordered scratch run metadata: {error}"),
+                    )
                 })?;
             self.memory = Some(charge);
         }
@@ -166,7 +179,10 @@ impl ScratchSort {
         cancelled: &AtomicBool,
     ) -> MidgeResult<()> {
         let next = self.next_ordinal.checked_add(1).ok_or_else(|| {
-            MidgeError::ResourceLimit("ordered scratch input ordinal exhausted".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Exhausted,
+                "ordered scratch input ordinal exhausted".into(),
+            )
         })?;
         let result = self
             .buffer

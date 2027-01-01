@@ -8,6 +8,7 @@ use crate::runtime::actors::wal::{PendingStrictIo, StrictIoCompletion};
 use crate::runtime::wal_transition::{WalAppendTicket, WalSyncTicket};
 use crate::runtime::{RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::wal::DurabilityPolicy;
 use crossbeam::channel::Select;
@@ -343,7 +344,10 @@ impl EventLoop {
         if request_id.is_some() && !shutdown && self.deferred_callers_at_limit() {
             self.reject_pipeline_message(
                 &message,
-                MidgeError::WriteStall("ordered WAL admission queue is full".into()),
+                MidgeError::write_stall(
+                    WriteStallReason::QueueFull,
+                    "ordered WAL admission queue is full".into(),
+                ),
             );
             return;
         }
@@ -358,7 +362,10 @@ impl EventLoop {
             } else {
                 self.reject_pipeline_message(
                     &message,
-                    MidgeError::WriteStall("ordered WAL admission byte limit is full".into()),
+                    MidgeError::write_stall(
+                        WriteStallReason::QueueFull,
+                        "ordered WAL admission byte limit is full".into(),
+                    ),
                 );
                 return;
             }

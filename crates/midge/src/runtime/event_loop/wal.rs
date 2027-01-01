@@ -570,6 +570,16 @@ impl WalCoordinator {
             return HandleOutcome::Continue;
         }
 
+        // A seal can be refused after its commit was already applied.
+        cntryl_midge_core::failpoints::fail_point!("midge::cloud::refuse_seal_request", |_| {
+            let error = cntryl_midge_core::common::MidgeError::write_stall(
+                cntryl_midge_core::common::WriteStallReason::Deferred,
+                "injected seal refusal".into(),
+            );
+            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
+            HandleOutcome::Continue
+        });
+
         let inflight_segment = event_loop
             .pipeline
             .durability

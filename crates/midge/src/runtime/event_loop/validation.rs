@@ -12,6 +12,7 @@ use crate::runtime::actors::wal::{CommitValidationProof, ValidationCut};
 use crate::runtime::snapshot_pins::OwnedSnapshotPin;
 use crate::runtime::{ConflictPolicy, ReadSnapshot, RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use crossbeam::channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -228,7 +229,10 @@ impl ValidationCoordinator {
             .expect("initialized validation worker")
             .try_send(task)
             .map_err(|_| {
-                MidgeError::WriteStall("detached transaction validation worker unavailable".into())
+                MidgeError::write_stall(
+                    WriteStallReason::QueueFull,
+                    "detached transaction validation worker unavailable".into(),
+                )
             })?;
         self.pending += 1;
         self.callers.insert(request_id);
@@ -322,7 +326,8 @@ impl EventLoop {
                 request.request_id,
                 RuntimeResponse::Error {
                     request_id: request.request_id,
-                    error: MidgeError::WriteStall(
+                    error: MidgeError::write_stall(
+                        WriteStallReason::ShuttingDown,
                         "runtime is shutting down before transaction validation admission".into(),
                     ),
                 },
@@ -370,7 +375,8 @@ impl EventLoop {
     fn enqueue_validation(&mut self, request: ApplyTransactionRequest) -> MidgeResult<()> {
         let request_id = request.request_id;
         if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
-            return Err(MidgeError::WriteStall(
+            return Err(MidgeError::write_stall(
+                WriteStallReason::QueueFull,
                 "detached transaction validation queue is full".into(),
             ));
         }
@@ -515,7 +521,8 @@ impl EventLoop {
                     "writer epoch changed during detached transaction validation".into(),
                 ))
             } else if self.shutdown.shutting_down {
-                Err(MidgeError::WriteStall(
+                Err(MidgeError::write_stall(
+                    WriteStallReason::ShuttingDown,
                     "runtime is shutting down before transaction validation admission".into(),
                 ))
             } else if job.deadline.is_expired() {
@@ -566,7 +573,8 @@ impl EventLoop {
                 request_id,
                 RuntimeResponse::Error {
                     request_id,
-                    error: MidgeError::WriteStall(
+                    error: MidgeError::write_stall(
+                        WriteStallReason::ShuttingDown,
                         "runtime shut down before transaction validation admission".into(),
                     ),
                 },

@@ -17,6 +17,7 @@ use crate::runtime::transaction_spill::{
 };
 use crate::runtime::{KeyAssertion, RuntimeHandle};
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::types::ConflictPolicy;
 use cntryl_midge_table::memtable::SingleSourceRows;
@@ -435,6 +436,27 @@ impl std::iter::Iterator for TransactionScan<'_> {
     }
 }
 
+/// Name the column family of a refusal that does not name one yet.
+fn name_family(error: MidgeError, family: u32) -> MidgeError {
+    match error {
+        MidgeError::ResourceLimit(limit) if limit.family().is_none() => {
+            limit.with_family(family).into()
+        }
+        other => other,
+    }
+}
+
+/// A memory pool that refuses a read or scan is the read's own shortage.
+fn read_refusal(error: MidgeError, family: u32) -> MidgeError {
+    let error = match error {
+        MidgeError::ResourceLimit(limit) if limit.reason() == ResourceLimitReason::Memory => {
+            limit.with_reason(ResourceLimitReason::ReadMemory).into()
+        }
+        other => other,
+    };
+    name_family(error, family)
+}
+
 impl Transaction {
     /// Create a new transaction with the given ID and mode.
     pub(crate) fn new(init: TransactionInit) -> Self {
@@ -496,7 +518,7 @@ impl Transaction {
                 "Cannot write in ReadOnly transaction".to_string(),
             ));
         }
-        self.write_set.push(crate::runtime::TransactionOp::Put {
+        self.stage(crate::runtime::TransactionOp::Put {
             cf_id: self.cf_id,
             key: bytes::Bytes::from(key),
             value: bytes::Bytes::from(value),
@@ -523,7 +545,7 @@ impl Transaction {
                 "Cannot write in ReadOnly transaction".to_string(),
             ));
         }
-        self.write_set.push(crate::runtime::TransactionOp::Put {
+        self.stage(crate::runtime::TransactionOp::Put {
             cf_id: self.cf_id,
             key: bytes::Bytes::from(key),
             value: bytes::Bytes::from(value),
@@ -545,7 +567,7 @@ impl Transaction {
                 "Cannot write in ReadOnly transaction".to_string(),
             ));
         }
-        self.write_set.push(crate::runtime::TransactionOp::Delete {
+        self.stage(crate::runtime::TransactionOp::Delete {
             cf_id: self.cf_id,
             key: bytes::Bytes::from(key),
         })
@@ -573,12 +595,18 @@ impl Transaction {
                 "delete_range requires start_key < end_key".to_string(),
             ));
         }
+        self.stage(crate::runtime::TransactionOp::DeleteRange {
+            cf_id: self.cf_id,
+            start_key: bytes::Bytes::from(start_key),
+            end_key: bytes::Bytes::from(end_key),
+        })
+    }
+
+    fn stage(&mut self, op: crate::runtime::TransactionOp) -> MidgeResult<()> {
+        let family = self.cf_id;
         self.write_set
-            .push(crate::runtime::TransactionOp::DeleteRange {
-                cf_id: self.cf_id,
-                start_key: bytes::Bytes::from(start_key),
-                end_key: bytes::Bytes::from(end_key),
-            })
+            .push(op)
+            .map_err(|error| name_family(error, family))
     }
 
     /// Assert that `key` has the expected value in this transaction's frozen
@@ -614,12 +642,15 @@ impl Transaction {
             .saturating_add(expected_bytes)
             .saturating_add(ASSERTION_ACCOUNTING_OVERHEAD);
         if let Err(error) = self.assertions.try_reserve(1) {
-            return Err(MidgeError::ResourceLimit(format!(
-                "cannot allocate transaction assertion: {error}"
-            )));
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Memory,
+                format!("cannot allocate transaction assertion: {error}"),
+            ));
         }
+        let family = self.cf_id;
         self.memory_pool
-            .grow(&mut self.assertion_charge, bytes, "transaction assertions")?;
+            .grow(&mut self.assertion_charge, bytes, "transaction assertions")
+            .map_err(|error| name_family(error, family))?;
         self.assertions.push((key, expected));
         Ok(())
     }
@@ -764,7 +795,8 @@ impl Transaction {
         if record_latency {
             self.record_commit_latency(opts, commit_started);
         }
-        result
+        let family = self.cf_id;
+        result.map_err(|error| name_family(error, family))
     }
 
     fn commit_action(&self, opts: crate::WriteOptions) -> MidgeResult<CommitAction> {
@@ -1025,12 +1057,14 @@ impl Transaction {
         if !sampled {
             return self
                 .runtime_handle
-                .read_with_authority(|| self.get_value(key));
+                .read_with_authority(|| self.get_value(key))
+                .map_err(|error| read_refusal(error, self.cf_id));
         }
         let started = Instant::now();
         let result = self
             .runtime_handle
-            .read_with_authority(|| self.get_value(key));
+            .read_with_authority(|| self.get_value(key))
+            .map_err(|error| read_refusal(error, self.cf_id));
         let elapsed = started.elapsed();
         self.runtime_handle
             .diagnostics
@@ -1076,10 +1110,12 @@ impl Transaction {
                     values.push(self.get(key)?);
                     Ok(values)
                 }
-                Err(error) => self.runtime_handle.read_with_authority(|| Err(error)),
+                Err(error) => self
+                    .runtime_handle
+                    .read_with_authority(|| Err(read_refusal(error, self.cf_id))),
             };
         }
-        self.runtime_handle.read_with_authority(|| {
+        let read = self.runtime_handle.read_with_authority(|| {
             let mut result = crate::interfaces::batch_result_buffer(keys.len())?;
             result.resize_with(keys.len(), || None);
             let snapshot = self.snapshot()?;
@@ -1090,7 +1126,8 @@ impl Transaction {
                 self.batch_get_chunk(&snapshot, chunk, output)?;
             }
             Ok(result)
-        })
+        });
+        read.map_err(|error| read_refusal(error, self.cf_id))
     }
 
     /// Read a prefix of `keys` at this transaction's snapshot, including its own writes.
@@ -1118,7 +1155,7 @@ impl Transaction {
         keys: &[&[u8]],
         max_bytes: usize,
     ) -> MidgeResult<Vec<Option<Bytes>>> {
-        self.runtime_handle.read_with_authority(|| {
+        let read = self.runtime_handle.read_with_authority(|| {
             let mut batch = crate::interfaces::BoundedBatch::new(max_bytes);
             let mut values: [Option<Bytes>; BATCH_GET_CHUNK] = std::array::from_fn(|_| None);
             let mut count = 1;
@@ -1150,7 +1187,8 @@ impl Transaction {
                     .clamp(1, BATCH_GET_CHUNK);
             }
             Ok(batch.into_values())
-        })
+        });
+        read.map_err(|error| read_refusal(error, self.cf_id))
     }
 
     fn batch_get_chunk(
@@ -1290,7 +1328,9 @@ impl Transaction {
     fn open_scan(&self, query: &Query) -> MidgeResult<(ScanSource<'_>, ScanLatencyObserver)> {
         let started = Instant::now();
         let handle = &self.runtime_handle;
-        let source = handle.read_with_authority(|| self.build_scan(query))?;
+        let source = handle
+            .read_with_authority(|| self.build_scan(query))
+            .map_err(|error| read_refusal(error, self.cf_id))?;
         Ok((
             source,
             ScanLatencyObserver::new(&handle.diagnostics, started),
@@ -1361,10 +1401,11 @@ impl Transaction {
     ) -> super::iterator::Iterator<'a> {
         // Keep even the advance that reaches the limit inside the lease check.
         let handle = &self.runtime_handle;
+        let family = self.cf_id;
         super::iterator::Iterator::from_iter(
             std::iter::from_fn(
                 move || match handle.read_with_authority(|| Ok(scan.next())) {
-                    Ok(row) => row,
+                    Ok(row) => row.map(|row| row.map_err(|error| read_refusal(error, family))),
                     Err(error) => Some(Err(error)),
                 },
             ),
@@ -1396,19 +1437,25 @@ fn post_apply_durability_error(error: MidgeError, sequence: u64) -> MidgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cntryl_midge_core::common::WriteStallReason;
     #[test]
     fn should_report_unknown_outcome_when_durability_step_fails_after_apply_with_retryable_error() {
         // Arrange
         let retryable = [
             MidgeError::Busy("engine is shutting down".into()),
-            MidgeError::WriteStall("older CloudAsync WAL segments are awaiting upload".into()),
+            MidgeError::write_stall(
+                WriteStallReason::Deferred,
+                "older CloudAsync WAL segments are awaiting upload".into(),
+            ),
             MidgeError::NoSpace("upload queue full".into()),
+            MidgeError::resource_limit(ResourceLimitReason::Memory, "upload memory".into()),
         ];
         for error in retryable {
             // Act
             let reported = post_apply_durability_error(error, 42);
 
             // Assert
+            assert!(!reported.is_definite_refusal(), "{reported:?}");
             assert!(
                 matches!(&reported, MidgeError::OutcomeUnknown(message) if message.contains("applied")),
                 "an applied commit must not look retryable: {reported:?}"

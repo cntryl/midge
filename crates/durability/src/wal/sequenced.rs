@@ -7,6 +7,7 @@
 use super::encoding::{self, txn_batch_views, TxnBatchEncodeRecord};
 use super::{WalOpKind, WalRecord};
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 
 #[derive(Debug, Clone)]
@@ -32,7 +33,12 @@ impl SequencedWalUnit {
             .checked_mul(6)
             .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>()))
             .and_then(|bytes| bytes.checked_add(metadata))
-            .ok_or_else(|| MidgeError::ResourceLimit("WAL encode memory bound overflow".into()))
+            .ok_or_else(|| {
+                MidgeError::resource_limit(
+                    ResourceLimitReason::OverCapacity,
+                    "WAL encode memory bound overflow".into(),
+                )
+            })
     }
 
     pub fn frame_size_bound(&self) -> MidgeResult<usize> {
@@ -41,7 +47,12 @@ impl SequencedWalUnit {
         super::encoding::record_frame_size_bound(&template)?
             .checked_add(5)
             .and_then(|size| size.checked_add(payload))
-            .ok_or_else(|| MidgeError::ResourceLimit("WAL frame bound overflow".into()))
+            .ok_or_else(|| {
+                MidgeError::resource_limit(
+                    ResourceLimitReason::OverCapacity,
+                    "WAL frame bound overflow".into(),
+                )
+            })
     }
 
     pub fn nested_payload_len(&self) -> MidgeResult<usize> {

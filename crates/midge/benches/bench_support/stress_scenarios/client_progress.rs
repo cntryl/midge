@@ -344,8 +344,14 @@ mod progress_tests {
             |attempt, _, _| {
                 elapsed.set(elapsed.get() + Duration::from_micros(100));
                 match attempt {
-                    0 => Err(MidgeError::WriteStall("scripted".into())),
-                    1 => Err(MidgeError::ResourceLimit("scripted".into())),
+                    0 => Err(MidgeError::write_stall(
+                        cntryl_midge::WriteStallReason::Deferred,
+                        "scripted".into(),
+                    )),
+                    1 => Err(MidgeError::resource_limit(
+                        cntryl_midge::ResourceLimitReason::Other,
+                        "scripted".into(),
+                    )),
                     _ => {
                         stop.store(true, Ordering::Release);
                         Ok((Some(0), 1, 1, false))
@@ -410,7 +416,10 @@ mod progress_tests {
             },
             |_, _, _| {
                 elapsed.set(elapsed.get() + Duration::from_micros(100));
-                Err(MidgeError::WriteStall("scripted".into()))
+                Err(MidgeError::write_stall(
+                    cntryl_midge::WriteStallReason::Deferred,
+                    "scripted".into(),
+                ))
             },
             || panic!("rejection cannot advance progress"),
             |_, _| {},
@@ -542,10 +551,19 @@ mod progress_tests {
         let elapsed = Cell::new(Duration::ZERO);
         let progress_units = Cell::new(0_u64);
         let mut outcomes: VecDeque<OperationResult> = VecDeque::from([
-            Err(MidgeError::WriteStall("held pressure".into())),
-            Err(MidgeError::ResourceLimit("held budget".into())),
+            Err(MidgeError::write_stall(
+                cntryl_midge::WriteStallReason::Deferred,
+                "held pressure".into(),
+            )),
+            Err(MidgeError::resource_limit(
+                cntryl_midge::ResourceLimitReason::Other,
+                "held budget".into(),
+            )),
             Ok((Some(0), 32, 32, false)),
-            Err(MidgeError::WriteStall("temporary pressure".into())),
+            Err(MidgeError::write_stall(
+                cntryl_midge::WriteStallReason::Deferred,
+                "temporary pressure".into(),
+            )),
             Ok((Some(0), 32, 32, false)),
         ]);
 
@@ -617,9 +635,15 @@ mod progress_tests {
             |attempt, _sequences, _account| {
                 elapsed.set(elapsed.get() + Duration::from_secs(1));
                 if attempt.is_multiple_of(2) {
-                    Err(MidgeError::WriteStall("held pressure".into()))
+                    Err(MidgeError::write_stall(
+                        cntryl_midge::WriteStallReason::Deferred,
+                        "held pressure".into(),
+                    ))
                 } else {
-                    Err(MidgeError::ResourceLimit("held budget".into()))
+                    Err(MidgeError::resource_limit(
+                        cntryl_midge::ResourceLimitReason::Other,
+                        "held budget".into(),
+                    ))
                 }
             },
             || progress_units.set(progress_units.get() + 1),
@@ -668,7 +692,10 @@ mod progress_tests {
         let mut snapshots = Vec::new();
         let mut outcomes = VecDeque::from([
             Ok((Some(0), 32, 32, false)),
-            Err(MidgeError::ResourceLimit("temporary pressure".into())),
+            Err(MidgeError::resource_limit(
+                cntryl_midge::ResourceLimitReason::Other,
+                "temporary pressure".into(),
+            )),
             Err(MidgeError::Internal("fatal fixture".into())),
         ]);
 
@@ -770,7 +797,10 @@ mod progress_tests {
             },
             |_attempt, _sequences, _account| {
                 elapsed.set(elapsed.get() + Duration::from_secs(1));
-                Err(MidgeError::ResourceLimit("held resource allowance".into()))
+                Err(MidgeError::resource_limit(
+                    cntryl_midge::ResourceLimitReason::Other,
+                    "held resource allowance".into(),
+                ))
             },
             || panic!("a fenced retry cannot advance successful progress"),
             |_result, _report| {},

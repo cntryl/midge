@@ -6,6 +6,7 @@
 //! and verifies the complete ordered digest after crash recovery and clean reopen.
 
 use bytes::Bytes;
+use cntryl_midge::ResourceLimitReason;
 use cntryl_midge::{
     init_benchmark_telemetry, Engine, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions,
     Query, TransactionMode, WorkloadProfile, WriteOptions,
@@ -370,10 +371,13 @@ fn validate_partition_layout(
         ));
     }
     if files.len() < 2 {
-        return Err(MidgeError::ResourceLimit(format!(
+        return Err(MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            format!(
             "qualification expected multiple compaction outputs at target {target}, observed {}",
             files.len()
-        )));
+        ),
+        ));
     }
     let allowance =
         u64::try_from(block_size.saturating_add(16 * 1024).saturating_add(64)).unwrap_or(u64::MAX);
@@ -382,12 +386,15 @@ fn validate_partition_layout(
         .iter()
         .find(|file| file.size_bytes > target.saturating_add(allowance))
     {
-        return Err(MidgeError::ResourceLimit(format!(
-            "partition {} is {} bytes, above target plus allowance {}",
-            file.name,
-            file.size_bytes,
-            target.saturating_add(allowance)
-        )));
+        return Err(MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            format!(
+                "partition {} is {} bytes, above target plus allowance {}",
+                file.name,
+                file.size_bytes,
+                target.saturating_add(allowance)
+            ),
+        ));
     }
     let sizes = files.iter().map(|file| file.size_bytes).collect::<Vec<_>>();
     let total = layout.levels.iter().map(|level| level.total_bytes).sum();
@@ -570,11 +577,21 @@ fn preflight_disk(base_records: u64, path: &Path) -> MidgeResult<(u64, u64)> {
     let available = available_disk_bytes(parent)?;
     let logical_dataset_bytes = base_records
         .checked_mul(LOGICAL_BYTES_PER_BASE)
-        .ok_or_else(|| MidgeError::ResourceLimit("logical dataset size overflow".to_string()))?;
+        .ok_or_else(|| {
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "logical dataset size overflow".to_string(),
+            )
+        })?;
     let required = logical_dataset_bytes
         .checked_mul(DISK_SAFETY_MULTIPLIER)
         .and_then(|bytes| bytes.checked_add(DISK_HEADROOM_BYTES))
-        .ok_or_else(|| MidgeError::ResourceLimit("disk preflight size overflow".to_string()))?;
+        .ok_or_else(|| {
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "disk preflight size overflow".to_string(),
+            )
+        })?;
     if available < required {
         return Err(MidgeError::NoSpace(format!(
             "qualification requires {required} free bytes, only {available} are available"
