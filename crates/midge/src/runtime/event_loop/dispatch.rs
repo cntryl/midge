@@ -200,13 +200,8 @@ impl RuntimeDispatcher {
             RuntimeMsg::WaitCloudDurable {
                 request_id,
                 sequence,
-                asserted_family,
-            } => WalCoordinator::wait_cloud_durable(
-                event_loop,
-                request_id,
-                sequence,
-                asserted_family,
-            ),
+                scope,
+            } => WalCoordinator::wait_cloud_durable(event_loop, request_id, sequence, scope),
             _ => unreachable!("other message routed to request_cloud_durability"),
         }
     }

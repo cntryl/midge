@@ -304,8 +304,9 @@ The three write options say when a write becomes safe. They are valid on every
 storage, and each is as safe as that storage can make it. In-memory storage
 keeps nothing after it closes.
 
-The table describes transactions with writes. On local storage, an empty
-read-write commit with `strict()` still establishes an fsync barrier. See [read-only transactions](#read-only-transactions)
+The table describes transactions with writes. An empty read-write
+commit with `strict()` makes every earlier `buffered()` commit as safe as a
+`strict()` one: synced on local storage, uploaded on cloud storage. See [read-only transactions](#read-only-transactions)
 for the snapshot release contract.
 
 | Write option | `commit()` returns after | Local durability at return | Crash outcome | Recovery source on restart |
@@ -380,7 +381,7 @@ at or below its sequence. If its column family also holds `best_effort()`
 commits that no published flush covers yet, `commit()` returns the retryable
 `MidgeError::Busy` at once: flush the family, then retry. Unflushed commits of
 other families do not matter. An empty cloud-backed `strict()` transaction
-writes no WAL record and waits for nothing.
+waits for the same logged commits, and ignores `best_effort()` ones.
 
 #### Exact local WAL boundary
 

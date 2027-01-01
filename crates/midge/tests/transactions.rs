@@ -236,6 +236,42 @@ mod transaction_basic {
     }
 
     #[test]
+    fn should_wait_for_earlier_buffered_commits_when_an_empty_strict_cloud_commit_returns() {
+        // Arrange
+        let opts = opts_for_mode("cloud");
+        let engine = open_with_mode(&opts, "cloud");
+        let cf = engine.create_column_family("test").expect("create cf");
+        let begin = || {
+            engine
+                .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
+                .expect("begin tx")
+        };
+        let mut last = 0;
+        for key in 0..8_u8 {
+            let mut txn = begin();
+            txn.put(vec![key], vec![key], None).expect("put");
+            last = txn
+                .commit_with_sequence(WriteOptions::buffered())
+                .expect("buffered commit");
+        }
+        // An unlogged write is not part of the barrier, as on local storage.
+        let mut unlogged = begin();
+        unlogged.put(vec![9], vec![9], None).expect("put");
+        unlogged
+            .commit(WriteOptions::best_effort())
+            .expect("best-effort commit");
+
+        // Act
+        begin()
+            .commit(WriteOptions::strict())
+            .expect("empty commit");
+
+        // Assert
+        let durable = engine.cloud_durable_sequence().expect("frontier");
+        assert!(durable >= last, "{durable} < {last}");
+    }
+
+    #[test]
     fn should_commit_with_every_option_when_storage_is_memory_local_or_cloud() {
         for_each_storage_mode(&all_storage_modes_new(), |mode, opts| {
             // Arrange

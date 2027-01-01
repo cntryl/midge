@@ -34,6 +34,10 @@ where that is not acceptable; it also waits for the upload. To confirm a
 No option is refused for its storage any more, so code that expected
 `InvalidArgument` for a mismatch no longer gets it.
 
+An empty read-write commit with `strict()` now waits on cloud storage until
+every earlier logged commit is uploaded, as it already synced them on local
+storage. With `cloud_strict()` it waited for nothing.
+
 Dashboards change too. The `midge.durability` attribute is `strict`,
 `buffered` or `best_effort`: `sync` and `cloud_strict` became `strict`, and
 `cloud_async` is gone. In `RuntimeMetricsSnapshot::latency`, `commit_sync` and

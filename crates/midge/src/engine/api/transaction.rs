@@ -15,7 +15,9 @@ use crate::runtime::read_snapshot::{SnapshotCell, SnapshotScan, BATCH_GET_CHUNK}
 use crate::runtime::transaction_spill::{
     IntentEntry, IntentKeyScan, IntentLookup, TransactionMemoryPool, TransactionWriteSet,
 };
-use crate::runtime::{Confirmation, KeyAssertion, PendingCommit, RuntimeHandle, SentCommit};
+use crate::runtime::{
+    CloudWaitScope, Confirmation, KeyAssertion, PendingCommit, RuntimeHandle, SentCommit,
+};
 use bytes::Bytes;
 use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
@@ -686,14 +688,13 @@ impl Transaction {
 
     /// Commit this transaction with the provided durability options.
     ///
-    /// A read-only commit validates the options against the storage mode and
-    /// releases its snapshot without syncing the WAL or waiting for cloud
-    /// durability. This also applies to `sync()` and `cloud_strict()` where valid.
+    /// A read-only commit releases its snapshot without syncing the WAL or
+    /// waiting for cloud durability, also with `strict()`. An empty read-write
+    /// commit with `strict()` makes every earlier logged commit as safe as a
+    /// `strict()` one.
     ///
     /// # Errors
     ///
-    /// Returns `MidgeError::InvalidArgument` for options incompatible with the
-    /// storage mode, including on a read-only commit.
     /// Returns an error when commit coordination, WAL durability, or cloud durability
     /// confirmation fails.
     ///
@@ -978,15 +979,18 @@ impl Transaction {
             return CommitAction::ReleaseSnapshot;
         }
         if !self.has_writes() && self.assertions.is_empty() {
-            return if opts.is_strict() && !self.cloud_mode {
-                CommitAction::SyncEmpty
-            } else {
-                CommitAction::ReleaseSnapshot
+            return match (opts.is_strict(), self.cloud_mode) {
+                (true, false) => CommitAction::SyncEmpty,
+                (true, true) => CommitAction::Submit {
+                    policy,
+                    confirmation: Confirmation::CoverEarlier(CloudWaitScope::Logged),
+                },
+                _ => CommitAction::ReleaseSnapshot,
             };
         }
         let confirmation = match (opts.is_strict(), self.cloud_mode, self.has_writes()) {
             (true, true, true) => Confirmation::CoverWrite,
-            (true, true, false) => Confirmation::CoverAssertions(self.cf_id),
+            (true, true, false) => Confirmation::CoverEarlier(CloudWaitScope::Asserted(self.cf_id)),
             (true, false, false) => Confirmation::SyncAssertions,
             _ => Confirmation::AtApplication,
         };
