@@ -55,9 +55,7 @@ impl EventLoop {
         {
             return true;
         }
-        if !self.publication.publication_gate.is_active()
-            && self.pipeline.validation.has_ready_result()
-        {
+        if self.pipeline.validation.has_ready_result() {
             return true;
         }
 

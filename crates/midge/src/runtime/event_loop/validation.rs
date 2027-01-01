@@ -452,10 +452,12 @@ impl EventLoop {
             .then(|| self.pipeline.validation.completions.clone())
     }
 
+    /// A publication does not block: flush and compaction change where rows
+    /// are kept, not what a family holds, so a check's cut stays valid. A
+    /// resident proof carries what it read, and a streamed one is read again
+    /// once the new sources are installed. DDL waits behind the gate.
     fn validation_completion_blocked(&self) -> bool {
-        self.wal_group_in_flight()
-            || self.publication.publication_gate.is_active()
-            || self.publication.verification_barrier.is_active()
+        self.wal_group_in_flight() || self.publication.verification_barrier.is_active()
     }
 
     pub(super) fn handle_validation_completion(
