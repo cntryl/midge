@@ -10,7 +10,7 @@
 //! 2. **How much memory?** (`MemoryBudget::Auto` | `MemoryBudget::Bytes(n)`)
 //!
 //! All other parameters (buffer sizes, compaction triggers, cache allocation, etc.)
-//! are **derived automatically** from these three inputs plus optional workload hints.
+//! are **derived automatically** from these two inputs.
 //! Advanced callers can also override runtime memtable sizing explicitly while
 //! leaving `MemoryBudget` semantics unchanged.
 //!
@@ -913,6 +913,8 @@ impl OpenOptionsBuilder {
     /// A commit, flush or other call that misses it returns an error, which
     /// for a commit may be [`MidgeError::OutcomeUnknown`]. One storage request
     /// gets half of it, so a slow request fails before the call that needs it.
+    /// A submitted commit has no such limit: the engine keeps working on it, and
+    /// its handle says when to stop waiting.
     /// Allowed are 2 milliseconds to `u64::MAX` milliseconds.
     #[must_use]
     pub fn operation_timeout(mut self, timeout: Duration) -> Self {

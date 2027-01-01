@@ -650,7 +650,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns `MidgeError::Busy` while transactions remain active,
+    /// Returns `MidgeError::Busy` while transactions remain active, submitted
+    /// commits that were not answered included,
     /// `MidgeError::Timeout` when the deadline elapses, or a durability error
     /// reported by the runtime during its final flush. Returns
     /// `MidgeError::ResourceLimit` if the fencing cleanup worker cannot start.
