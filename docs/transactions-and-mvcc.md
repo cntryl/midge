@@ -198,13 +198,13 @@ A snapshot lives as long as the `Transaction` struct that holds it. When the `Tr
 
 A transaction does not keep a flushed memtable for its whole life. When the flush publishes its table, Midge replaces the memtable in each open transaction with that table, so an idle reader does not hold memtable memory and stall writers. The replacement keeps the transaction's other memtables and tables, its sequence and its read time, and it shows the same rows. The transaction keeps the new table on disk until it ends, even after compaction replaces it. A later read of those rows reads the table, so it can do storage I/O, needs read memory, and on cloud storage can fail with a provider error.
 
-An in-memory database never flushes. Under memtable pressure it copies the rows that are still needed into a new memtable and moves open transactions to that copy. The copy keeps every version, and every row not yet expired, that an open transaction can see, so a transaction that stays open still limits how much can be freed. An open iterator keeps the old memtable until it ends.
-
 Three cases keep the memtable:
 
 - an iterator that is already open keeps it until the iterator is dropped;
 - a dropped column family has no table to move to;
 - if the replacement cannot be built, for example without memory for its index, the transaction keeps reading the memtable and Midge logs a warning.
+
+An in-memory database never flushes. Under memtable pressure it copies the rows that are still needed into a new memtable and moves open transactions to that copy. The copy keeps every version, and every row not yet expired, that an open transaction can see, so a transaction that stays open still limits how much can be freed. An open iterator keeps the old memtable until it ends.
 
 Transactions are registered in `RuntimeState.active_snapshots` during `begin_tx` and unregistered on commit, rollback, or drop. Each registration includes sequence and pinned SST names used by compaction/GC retention logic.
 

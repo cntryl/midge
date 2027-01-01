@@ -366,7 +366,11 @@ fn should_still_find_a_conflict_when_the_open_transaction_moved_to_the_copy() ->
     let error = tx
         .commit(WriteOptions::best_effort())
         .expect_err("the other writer committed first");
-    assert!(matches!(error, MidgeError::WriteConflict(_)), "{error:?}");
+    // Not the refusal for dropped history: the copy still holds the delete.
+    assert!(
+        matches!(&error, MidgeError::WriteConflict(message) if !message.contains("reclaimed history")),
+        "{error:?}"
+    );
     assert_eq!(latest(&engine, b"contested")?, None);
     Ok(())
 }
