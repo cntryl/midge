@@ -199,12 +199,13 @@ impl CommitHandle {
     /// can send a message or wake the thread, which then asks the handle. It
     /// is also called for a commit that failed or was cut off by a shutdown,
     /// and it does not need the handle to be kept. If the answer is already
-    /// there, `notify` runs before this returns. Registering again replaces a
-    /// `notify` that has not run.
+    /// there, `notify` runs at once, here or on the engine's thread.
+    /// Registering again replaces a `notify` that has not run.
     ///
     /// `notify` usually runs on the thread that serves the whole engine, so it
     /// must return quickly and must not call the engine, which could then wait
-    /// for itself. A panic in it is caught there and logged.
+    /// for itself. A panic in it is caught there and logged, but one on this
+    /// thread reaches the caller.
     pub fn on_answer(&self, notify: impl FnOnce() + Send + 'static) {
         match &self.notice {
             Some(notice) => notice.register(Box::new(notify)),
