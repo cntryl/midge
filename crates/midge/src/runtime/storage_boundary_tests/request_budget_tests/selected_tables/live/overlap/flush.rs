@@ -51,13 +51,10 @@ fn check_failed_pin(publication: Publication) -> MidgeResult<()> {
         .cloned()
         .collect();
     arm.send(PauseAt::Reply).unwrap();
-    arm.send(PauseAt::Reply).unwrap();
     let receipt = handle.router.register(request_id, msg.kind_name());
 
     // Act
     handle.send(msg)?;
-    let (_, prepared) = held.recv_timeout(TIMEOUT).unwrap();
-    prepared.send(()).unwrap();
     let (_, committed) = held.recv_timeout(TIMEOUT).unwrap();
     // The conditional commit is already visible. Simulate a changed
     // generation only during the worker's subsequent open.

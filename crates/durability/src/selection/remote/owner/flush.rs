@@ -532,18 +532,12 @@ impl Writer {
         let through = staged.through;
         // The verified private snapshot had no unpublished transactions for
         // this family through the cut. The live pin excludes new ones until
-        // prepare selects the frontier. A later seal may extend the WAL.
+        // the frontier is selected. A later seal may extend the WAL.
         let selected = self.publish_table_edit(
             &staged.read.selected,
             &deadline,
             Some(&staged.wal),
-            |writer, intent| {
-                writer.edit_catalog(intent, &deadline, |catalog| {
-                    catalog.stage(intent, vec![], 0, Some(through), staged.outputs.clone())
-                })?;
-                staged.read.pin.commit();
-                Ok(())
-            },
+            |catalog, id| catalog.stage(id, vec![], 0, Some(through), staged.outputs.clone()),
             |selected| {
                 if selected.catalog().family_frontier(id.family)? != through {
                     return Err(invalid("cloud flush receipt mismatch"));
@@ -556,6 +550,7 @@ impl Writer {
                 Ok(())
             },
         )?;
+        staged.read.pin.commit();
         Ok((selected, id))
     }
 }

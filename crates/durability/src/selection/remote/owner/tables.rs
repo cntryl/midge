@@ -1,6 +1,6 @@
 //! Flushes and compactions share one admission path and one ordered
-//! prepare/commit protocol. Only the live writer can select staged outputs.
-use super::super::WalRetirement;
+//! publication. Only the live writer can select staged outputs.
+use super::super::{Catalog, WalRetirement};
 use super::{
     bounded, stopped, thread, Arc, CacheOwner, CloudSelection, Command, Duration, Fs, Identity,
     Instant, Mailbox, MidgeError, MidgeResult, OperationDeadline, Sender, TrySendError, Weak,
@@ -139,62 +139,40 @@ impl Writer {
         Ok(())
     }
 
+    /// Select the result of `stage` with one control change. Until then no
+    /// reader can see any part of the edit, so a refused attempt leaves the
+    /// writer as it was.
     pub(super) fn publish_table_edit(
         &mut self,
         installed: &CloudSelection,
         deadline: &OperationDeadline,
         checked: Option<&super::super::history::CheckedWal>,
-        prepare: impl FnOnce(&mut Self, Identity) -> MidgeResult<()>,
+        stage: impl Fn(&mut Catalog, Identity) -> MidgeResult<()>,
         verify: impl FnOnce(&CloudSelection) -> MidgeResult<()>,
     ) -> MidgeResult<Arc<CloudSelection>> {
         self.check_table_edit(installed, deadline)?;
-        let intent = *uuid::Uuid::new_v4().as_bytes();
-        if let Err(error) = prepare(self, intent) {
-            return Err(if self.fenced {
-                self.unresolved_table_edit(&error)
-            } else {
-                error
-            });
-        }
-        // Once prepare may be selected, any missing final proof requires
-        // recovery before either the writer or its private cache can advance.
-        let flush = self.catalog.is_flush(intent);
-        if flush {
-            cntryl_midge_core::failpoints::fail_point!(
-                "midge::flush::after_publication_intent_before_manifest"
-            );
-        }
-        let remove_only = self.catalog.remove_only(intent);
-        let publication = self.settle_table_edit(intent, checked, deadline)?;
-        if remove_only {
-            cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_committed");
-        }
-        self.table_receipt(publication, verify)
-    }
-
-    /// The selected intent keeps this writer from doing anything else, so
-    /// stage its settlement again while no control change is uncertain.
-    fn settle_table_edit(
-        &mut self,
-        intent: Identity,
-        checked: Option<&super::super::history::CheckedWal>,
-        deadline: &OperationDeadline,
-    ) -> MidgeResult<Identity> {
         let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
         let mut failures = 0_u32;
-        loop {
+        let (publication, remove_only) = loop {
             let publication = *uuid::Uuid::new_v4().as_bytes();
             let retirement = checked.map_or(WalRetirement::Keep, WalRetirement::Checked);
+            let root = self.selected.clone();
             let result = self.publish_catalog(publication, deadline, retirement, |catalog| {
-                catalog.settle(intent)
+                stage(catalog, publication)?;
+                let remove_only = catalog.remove_only(publication);
+                catalog.settle_staged(publication, &root)?;
+                Ok(remove_only)
             });
-            let Err(error) = result else {
-                return Ok(publication);
+            let error = match result {
+                Ok(remove_only) => break (publication, remove_only),
+                Err(error) if self.fenced => return Err(self.unresolved_table_edit(&error)),
+                Err(error) => error,
             };
+            // The outputs are already uploaded. Try again, not upload again.
             failures = failures.saturating_add(1);
             let delay = policy.delay_after(failures);
-            if self.fenced || !super::super::is_temporary(&error) || deadline.remaining() <= delay {
-                return Err(self.unresolved_table_edit(&error));
+            if !super::super::is_temporary(&error) || deadline.remaining() <= delay {
+                return Err(error);
             }
             // Wait like an idle worker, which keeps renewing the lease.
             let idle = crossbeam::channel::never::<()>();
@@ -202,9 +180,12 @@ impl Writer {
                 &idle,
                 DEFAULT_STORAGE_IO_TIMEOUT,
                 Some(Instant::now() + delay),
-            )
-            .map_err(|error| self.unresolved_table_edit(&error))?;
+            )?;
+        };
+        if remove_only {
+            cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_committed");
         }
+        self.table_receipt(publication, verify)
     }
 
     pub(super) fn table_receipt(

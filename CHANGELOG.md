@@ -31,6 +31,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   from those versions stay on disk (#1564).
 - Replaced local SSTs are hashed on a worker thread before deletion, so commits
   do not wait for it (#1564).
+- A cloud flush or compaction is selected with one control change instead of
+  two, and metadata is not downloaded again after the provider confirms it. A
+  failure before that change no longer stops the writer (#1565).
 - Cloud writers delete replaced roots and WAL history without waiting for a
   flush, and delete what an earlier writer left behind (#1547, #1548).
 - Cloud flush publication has its own storage budget, and an SST above the

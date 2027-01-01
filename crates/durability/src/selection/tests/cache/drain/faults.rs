@@ -288,6 +288,36 @@ fn publish(owner: &CacheOwner) -> MidgeResult<()> {
 }
 
 #[test]
+fn should_publish_a_cloud_flush_once_when_its_output_is_staged() -> MidgeResult<()> {
+    // Arrange
+    let ready = ready_to_flush()?;
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let before = ready.cloud.trace().len();
+
+    // Act
+    let (selected, _) = ready
+        .owner
+        .flush_handle()
+        .publish(ready.task, &ready.memory, &deadline)?;
+
+    // Assert: one ROOT, selected by one control change.
+    let trace = ready.cloud.trace();
+    let puts = |name: &str| {
+        trace[before..]
+            .iter()
+            .filter(|(request, _)| {
+                request.operation == Operation::Put && request.key.contains(name)
+            })
+            .count()
+    };
+    let control = cntryl_midge_core::CloudObjectLayout::LEASE_OBJECT_KEY;
+    assert_eq!((puts("roots/"), puts(control)), (1, 1), "{trace:?}");
+    assert!(!selected.has_pending_intents());
+    assert_eq!(selected.catalog().tables().count(), 1);
+    Ok(())
+}
+
+#[test]
 fn should_keep_the_writer_when_one_flush_request_fails_temporarily() -> MidgeResult<()> {
     // Arrange: a run without a fault lists the requests to fail.
     let (control, requests) = flushed(None)?;

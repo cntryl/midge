@@ -301,22 +301,21 @@ impl Writer {
                 )
             });
         }
+        let store = self.store.clone();
         self.publish_table_edit(
             &staged.installed,
             &deadline,
             None,
-            |writer, intent| {
+            |catalog, id| {
                 cntryl_midge_core::failpoints::fail_point!(
                     "midge::intent::inject_no_space_on_save",
                     |_| Err(MidgeError::NoSpace("compaction intent write failed".into()))
                 );
-                writer.prepare_compaction(
-                    intent,
-                    staged.inputs.clone(),
-                    staged.level,
-                    staged.outputs.clone(),
-                    &deadline,
-                )
+                let mut outputs = staged.outputs.clone();
+                for output in &mut outputs {
+                    output.verify_destination(&store.stores.sst, &deadline, &store.edit_memory)?;
+                }
+                catalog.stage(id, staged.inputs.clone(), staged.level, None, outputs)
             },
             |selected| staged.verify(selected),
         )

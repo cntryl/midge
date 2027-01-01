@@ -309,7 +309,7 @@ const OVERLAP_CRASH_ENV: &str = "MIDGE_OVERLAP_PUBLICATION_CRASH_ROOT";
 const OVERLAP_CRASH_PHASE_ENV: &str = "MIDGE_OVERLAP_PUBLICATION_CRASH_PHASE";
 const OVERLAP_CRASH_CHILD: &str =
     "compaction_deadline::should_hold_overlapping_publications_for_crash_parent";
-const FLUSH_INTENT_HOOK: &str = "midge::flush::after_publication_intent_before_manifest";
+const FLUSH_UPLOADED_HOOK: &str = "midge::cloud::after_metadata_chain_upload_before_pointer_cas";
 const FLUSH_INSTALLED_HOOK: &str = "midge::flush_worker::after_control_metadata_publication";
 
 fn crash_overlap_options(path: &Path, restart: bool) -> OpenOptions {
@@ -387,10 +387,10 @@ fn should_hold_overlapping_publications_for_crash_parent() {
     let hook = if after_install {
         FLUSH_INSTALLED_HOOK
     } else {
-        FLUSH_INTENT_HOOK
+        FLUSH_UPLOADED_HOOK
     };
     fail::cfg_callback(hook, move || {
-        // This hook fires only after durable prepare or committed receipt.
+        // The flush is either uploaded but not selected, or has its receipt.
         // The compaction outputs were captured before the flush began.
         let temporary_marker = marker.with_extension("tmp");
         std::fs::write(&temporary_marker, serde_json::to_vec(&outputs).unwrap()).unwrap();
@@ -408,13 +408,13 @@ fn should_hold_overlapping_publications_for_crash_parent() {
     }
     // Assert: the parent must kill the child at the selected boundary.
     drop(scenario);
-    panic!("expected parent to terminate child at overlapping intents");
+    panic!("expected parent to terminate child at overlapping publications");
 }
 
 #[test]
 fn should_recover_acknowledged_rows_when_killed_with_overlapping_publications() {
     // Arrange
-    let phase = "intent";
+    let phase = "uploaded";
     // Act
     assert_overlap_crash_recovery(phase);
     // Assert: the helper checks recovery and authoritative output.
@@ -468,7 +468,10 @@ fn assert_overlap_crash_recovery(phase: &str) {
             Err(error) => panic!("reopen after overlapping publication crash: {error}"),
         }
     };
-    // Assert: every cloud-acknowledged value remains visible after recovery.
+    // Assert: every cloud-acknowledged value remains visible after recovery,
+    // and neither publication left a prepared edit to finish.
+    let recovery = recovered.metrics().get_recovery_metrics().unwrap();
+    assert_eq!(recovery.intent_log_entries_replayed, 0);
     let cf = recovered.get_column_family("default").unwrap();
     let authoritative_names = manifest_names(&recovered).unwrap();
     assert!(
