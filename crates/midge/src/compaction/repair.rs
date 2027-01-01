@@ -60,7 +60,7 @@ impl RepairScratch {
     ) -> MidgeResult<Self> {
         if admitted_bytes == 0 {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "overlap repair has no admitted local scratch capacity".into(),
             ));
         }
@@ -96,7 +96,7 @@ impl RepairScratch {
     ) -> MidgeResult<Vec<String>> {
         if fan_in < 2 {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "overlap repair requires at least two admitted merge streams".into(),
             ));
         }
@@ -131,14 +131,14 @@ impl RepairScratch {
                 let size = self.fs.metadata(&key).map_err(FsError::into_midge)?.len;
                 let size = usize::try_from(size).map_err(|_| {
                     MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::OverCapacity,
                         "overlap repair scratch size overflow".into(),
                     )
                 })?;
                 self.used_bytes = self.used_bytes.saturating_add(size);
                 if self.used_bytes > self.admitted_bytes {
                     return Err(MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::OverCapacity,
                         "overlap repair scratch exceeds admitted local capacity".into(),
                     ));
                 }
@@ -208,7 +208,7 @@ fn admitted_local_capacity(available_bytes: u64) -> MidgeResult<usize> {
     let admitted = usize::try_from(available_bytes / 8).unwrap_or(usize::MAX);
     if admitted == 0 {
         return Err(MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::OverCapacity,
             "overlap repair has no admitted local scratch capacity".into(),
         ));
     }

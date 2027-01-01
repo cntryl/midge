@@ -35,7 +35,7 @@ impl SequencedWalUnit {
             .and_then(|bytes| bytes.checked_add(metadata))
             .ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     "WAL encode memory bound overflow".into(),
                 )
             })
@@ -49,7 +49,7 @@ impl SequencedWalUnit {
             .and_then(|size| size.checked_add(payload))
             .ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     "WAL frame bound overflow".into(),
                 )
             })

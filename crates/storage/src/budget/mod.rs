@@ -18,7 +18,7 @@ const WAL_APPEND_REFUSED: &str = "ephemeral local disk budget cannot admit WAL a
 fn write_capacity_error(result: actor::ReservationResult, operation: &str) -> MidgeError {
     if result == actor::ReservationResult::WaitForCloudUpload {
         MidgeError::write_stall(
-            WriteStallReason::Deferred,
+            WriteStallReason::LocalDisk,
             format!("{operation}; waiting for WAL, flush or compaction to free local disk space"),
         )
     } else {

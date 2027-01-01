@@ -31,7 +31,7 @@ impl WalReadWindow {
     pub fn new(bytes: usize, reservation: ResourceReservation) -> MidgeResult<Self> {
         if !(1..=Self::MAX_BYTES).contains(&bytes) || reservation.bytes() / 4 < bytes {
             return Err(cntryl_midge_core::MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "cloud WAL read window exceeds its reservation".into(),
             ));
         }

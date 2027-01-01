@@ -981,7 +981,7 @@ impl RuntimeState {
                     "extend the journal sequence reservation before allocating".into(),
                 )),
                 None => Err(MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "sequence space exhausted".into(),
                 )),
             };
@@ -993,7 +993,7 @@ impl RuntimeState {
                 Ok(range)
             }
             _ => Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "sequence space exhausted".into(),
             )),
         }
@@ -1033,7 +1033,7 @@ impl RuntimeState {
     pub fn next_txn_id(&mut self) -> MidgeResult<u64> {
         let next = self.transaction.next_id.checked_add(1).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "transaction ID space exhausted".to_string(),
             )
         })?;

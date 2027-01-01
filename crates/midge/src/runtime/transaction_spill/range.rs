@@ -148,7 +148,7 @@ pub(super) fn write_range_index_file(
     file.write_all(&[0; RANGE_HEADER_LEN])?;
     let table_bytes = range_tables_len(nodes.len()).ok_or_else(|| {
         MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::OverCapacity,
             "transaction range index table overflow".to_string(),
         )
     })?;

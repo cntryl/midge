@@ -199,7 +199,7 @@ impl SnapshotPinRegistry {
             })
             .map_err(|_| {
                 cntryl_midge_core::common::MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "validation pin identity space exhausted".into(),
                 )
             })?;

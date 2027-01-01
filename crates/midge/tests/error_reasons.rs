@@ -103,10 +103,8 @@ fn should_report_compaction_debt_when_pending_bytes_reach_the_hard_limit() -> Mi
     let refused = write(&engine, 5);
 
     // Assert
-    assert_eq!(
-        stall_of(refused),
-        (WriteStallReason::CompactionDebt, Some(0))
-    );
+    // Debt belongs to the whole engine, so no family is named.
+    assert_eq!(stall_of(refused), (WriteStallReason::CompactionDebt, None));
     Ok(())
 }
 

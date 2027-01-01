@@ -176,7 +176,7 @@ impl<W: Write> Output<W> {
             level = parent;
         }
         Err(MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::Exhausted,
             "V12 directory depth exceeded".into(),
         ))
     }
@@ -292,7 +292,7 @@ impl Level {
         let bytes = self.bytes.saturating_add(fence.weight());
         if bytes > MAX_DECOMPRESSED_BLOCK_SIZE {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "V12 index scratch exceeds bound".into(),
             ));
         }

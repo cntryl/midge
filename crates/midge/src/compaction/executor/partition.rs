@@ -195,7 +195,7 @@ fn finish_partition(
             .remove_file(&fs_path)
             .map_err(FsError::into_midge)?;
         return Err(cntryl_midge_core::common::MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::OverCapacity,
             "encoded compaction partition exceeds its local staging limit".into(),
         ));
     }
@@ -647,7 +647,7 @@ fn ensure_output_fits_local_staging(
             )
         })?;
         if encoded_bound > limit {
-            return Err(cntryl_midge_core::common::MidgeError::resource_limit(ResourceLimitReason::Other, format!(
+            return Err(cntryl_midge_core::common::MidgeError::resource_limit(ResourceLimitReason::OverCapacity, format!(
                 "compaction partition requires {encoded_bound} encoded bytes, exceeding local staging limit {limit}"
             )));
         }
@@ -900,7 +900,7 @@ impl<'a> PartitionRoller<'a> {
                 tombstones.partition_pending_bytes(),
             )?;
             if bound > limit {
-                return Err(cntryl_midge_core::common::MidgeError::resource_limit(ResourceLimitReason::Other, format!(
+                return Err(cntryl_midge_core::common::MidgeError::resource_limit(ResourceLimitReason::OverCapacity, format!(
                     "indivisible compaction key group requires {bound} encoded bytes, exceeding local staging limit {limit}",
                 )));
             }
@@ -967,7 +967,7 @@ impl<'a> PartitionRoller<'a> {
         if partition_emitted {
             self.identity.ordinal = self.identity.ordinal.checked_add(1).ok_or_else(|| {
                 cntryl_midge_core::common::MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "compaction partition ordinal space exhausted".to_string(),
                 )
             })?;

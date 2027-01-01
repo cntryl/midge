@@ -354,7 +354,7 @@ impl EventLoop {
         }
         current.checked_add(1).map(Some).ok_or_else(|| {
             cntryl_midge_core::common::MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "WAL durability generation space exhausted".to_string(),
             )
         })
@@ -1147,8 +1147,8 @@ mod tests {
         // Assert
         assert!(matches!(
             error,
-            cntryl_midge_core::common::MidgeError::ResourceLimit(message)
-                if message.message().contains("generation space exhausted")
+            cntryl_midge_core::common::MidgeError::ResourceLimit(limit)
+                if limit.reason() == cntryl_midge_core::common::ResourceLimitReason::Exhausted && limit.message().contains("generation space exhausted")
         ));
         assert_eq!(event_loop.pipeline.durability.current_key(), u64::MAX);
         assert_eq!(event_loop.state.wal.frontiers.local_durable(), 0);

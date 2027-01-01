@@ -288,6 +288,7 @@ pub struct ResourceLimit {
     family: Option<u32>,
     message: String,
     contention: Option<PoolContention>,
+    indivisible: bool,
 }
 
 impl ResourceLimit {
@@ -299,6 +300,7 @@ impl ResourceLimit {
             family: None,
             message,
             contention: None,
+            indivisible: false,
         }
     }
 
@@ -328,6 +330,21 @@ impl ResourceLimit {
     pub fn with_contention(mut self, contention: PoolContention) -> Self {
         self.contention = Some(contention);
         self
+    }
+
+    /// Mark a refusal of one request that can never be split, for the
+    /// internal callers that then shrink or abandon that request.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn as_indivisible(mut self) -> Self {
+        self.indivisible = true;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_indivisible(&self) -> bool {
+        self.indivisible
     }
 
     #[must_use]
@@ -857,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn should_keep_reason_family_and_text_when_replaying_a_write_stall() {
+    fn should_keep_a_write_stall_whole_when_it_is_replayed() {
         // Arrange
         let stall =
             super::WriteStall::new(WriteStallReason::L0Slots, "no slot".into()).with_family(3);
@@ -872,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn should_keep_reason_and_text_when_context_is_added_to_a_resource_limit() {
+    fn should_keep_a_resource_limit_whole_when_context_is_added() {
         // Arrange
         let limit =
             ResourceLimit::new(ResourceLimitReason::Memory, "pool is full".into()).with_family(2);
@@ -947,5 +964,22 @@ mod tests {
         assert!(ResourceLimitReason::Memory.can_clear());
         assert!(WriteStallReason::L0Slots.can_clear());
         assert!(!WriteStallReason::ShuttingDown.can_clear());
+    }
+
+    #[test]
+    fn should_not_decide_from_the_message_when_a_text_names_a_reason() {
+        // Arrange: text that once drove internal decisions (#489, #832).
+        let limit = MidgeError::resource_limit(
+            ResourceLimitReason::Memory,
+            "x [admission-contention pool=1 release=1] [admission-over-capacity]".into(),
+        );
+
+        // Act
+        let contention = crate::common::resource_budget::ResourceContention::from_error(&limit);
+        let capacity = crate::common::resource_budget::ResourceBudget::is_capacity_refusal(&limit);
+
+        // Assert
+        assert!(contention.is_none());
+        assert!(!capacity);
     }
 }

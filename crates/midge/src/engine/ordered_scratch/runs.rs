@@ -119,7 +119,7 @@ impl ScratchFiles {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "ordered scratch run identifier exhausted".into(),
             )
         })?;
@@ -306,7 +306,7 @@ impl Cursor {
         }
         let size = usize::try_from(data_len).map_err(|_| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "ordered scratch record exceeds address space".into(),
             )
         })?;

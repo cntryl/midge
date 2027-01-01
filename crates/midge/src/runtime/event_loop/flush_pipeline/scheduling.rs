@@ -77,9 +77,12 @@ impl EventLoop {
                 m.record_write_stall_memory();
             });
             self.refresh_write_stall_timing();
-            return Err(cntryl_midge_core::common::MidgeError::write_stall(
-                WriteStallReason::Deferred,
-                format!("immutable memtable queue is full for column family {cf_id}"),
+            return Err(cntryl_midge_core::common::MidgeError::from(
+                cntryl_midge_core::common::WriteStall::new(
+                    WriteStallReason::MemtableMemory,
+                    format!("immutable memtable queue is full for column family {cf_id}"),
+                )
+                .with_family(cf_id),
             ));
         }
 
@@ -106,7 +109,7 @@ impl EventLoop {
             .track_new_immutable_flush_for(cf_id, Arc::clone(&frozen), sequence, origin)
             .ok_or_else(|| {
                 cntryl_midge_core::common::MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "flush identity space exhausted".to_string(),
                 )
             })?;

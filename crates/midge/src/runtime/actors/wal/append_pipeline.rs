@@ -194,7 +194,7 @@ impl WalActor {
                 .checked_add(u64::try_from(unit.frame_size_bound()?).unwrap_or(u64::MAX))
                 .ok_or_else(|| {
                     MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::OverCapacity,
                         "WAL append admission overflow".into(),
                     )
                 })

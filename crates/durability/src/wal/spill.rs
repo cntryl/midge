@@ -104,7 +104,7 @@ impl PendingSpill {
         let charge = if let Some(workspace) = &self.workspace {
             if workspace.bytes() < frame.saturating_mul(2) {
                 return Err(MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     "spill row exceeds admitted workspace".into(),
                 ));
             }

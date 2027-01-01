@@ -96,7 +96,7 @@ fn write_frame(
 ) -> MidgeResult<usize> {
     if !(1..=MAX_DECOMPRESSED_BLOCK_SIZE).contains(&page.len()) {
         return Err(MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::OverCapacity,
             "V12 page outside decoded extent limit".into(),
         ));
     }

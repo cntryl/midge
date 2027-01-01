@@ -283,7 +283,10 @@ fn encode_into_inner(record: &WalRecord, buf: &mut Vec<u8>) -> MidgeResult<()> {
         // length here or an acknowledged record fails every later replay.
         if v.len() > crate::wal::frame::WAL_MAX_VALUE_LEN {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::TransactionTooLarge {
+                    bytes: v.len(),
+                    limit: crate::wal::frame::WAL_MAX_VALUE_LEN,
+                },
                 format!(
                     "WAL record value is {} bytes; replay accepts at most {} bytes",
                     v.len(),

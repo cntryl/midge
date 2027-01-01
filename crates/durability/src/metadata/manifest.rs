@@ -335,7 +335,7 @@ impl Manifest {
             .checked_add(1)
             .ok_or_else(|| {
                 cntryl_midge_core::common::MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "column family id space exhausted".to_string(),
                 )
             })

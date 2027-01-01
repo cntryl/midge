@@ -190,12 +190,14 @@ impl ResourceBudget {
     #[doc(hidden)]
     #[must_use]
     pub fn capacity_refusal(resource: &str, bytes: usize, capacity: usize) -> MidgeError {
-        MidgeError::resource_limit(
+        ResourceLimit::new(
             ResourceLimitReason::OverCapacity,
             format!(
-                "{resource} requires {bytes} bytes with effective capacity {capacity} {CAPACITY_MARKER}"
+                "{resource} requires {bytes} bytes with effective capacity {capacity}{CAPACITY_MARKER}"
             ),
         )
+        .as_indivisible()
+        .into()
     }
 
     /// Carries the admission result across the worker boundary on this error
@@ -203,8 +205,7 @@ impl ResourceBudget {
     #[doc(hidden)]
     #[must_use]
     pub fn is_capacity_refusal(error: &MidgeError) -> bool {
-        matches!(error, MidgeError::ResourceLimit(limit)
-            if limit.reason() == ResourceLimitReason::OverCapacity)
+        matches!(error, MidgeError::ResourceLimit(limit) if limit.is_indivisible())
     }
 
     fn charge(&self, bytes: usize, resource: &'static str, headroom: usize) -> MidgeResult<()> {
@@ -216,7 +217,7 @@ impl ResourceBudget {
         loop {
             let Some(next) = current.checked_add(bytes) else {
                 return Err(MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     format!("{resource} reservation overflowed the byte counter"),
                 ));
             };
@@ -232,7 +233,7 @@ impl ResourceBudget {
                         required_release: next - limit,
                     };
                     return Err(ResourceLimit::new(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::Memory,
                         format!(
                             "{message} [admission-contention pool={} release={}]",
                             contention.pool_id, contention.required_release
@@ -242,7 +243,11 @@ impl ResourceBudget {
                     .into());
                 }
                 return Err(MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    if bytes > limit {
+                        ResourceLimitReason::OverCapacity
+                    } else {
+                        ResourceLimitReason::Memory
+                    },
                     message,
                 ));
             }

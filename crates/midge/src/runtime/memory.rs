@@ -51,7 +51,10 @@ impl CheckpointLimit {
         let encoded = size_bound::FIXED_SST_BYTES.saturating_add(bytes);
         if encoded > limit {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::TransactionTooLarge {
+                    bytes: encoded,
+                    limit,
+                },
                 format!("transaction needs {encoded} checkpoint bytes, recovery permits {limit}"),
             ));
         }
@@ -227,7 +230,18 @@ impl MemtableGrowthBound {
             })),
             Err(error) => {
                 state.memtable_admission_blocked = true;
-                Err(error)
+                Err(match error {
+                    // This transaction's rows alone do not fit the memtables.
+                    MidgeError::ResourceLimit(refusal)
+                        if refusal.reason() == ResourceLimitReason::OverCapacity =>
+                    {
+                        let limit = engine.memtables.limit();
+                        refusal
+                            .with_reason(ResourceLimitReason::TransactionTooLarge { bytes, limit })
+                            .into()
+                    }
+                    other => other,
+                })
             }
         }
     }

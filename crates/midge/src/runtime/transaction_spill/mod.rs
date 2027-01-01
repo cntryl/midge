@@ -581,8 +581,20 @@ impl TransactionWriteSet {
         }
 
         let Some(spill_root) = self.spill_root.clone() else {
+            // Only an excess that is this write set's own can never clear.
+            let own = self
+                .resident_charge
+                .as_ref()
+                .map_or(0, ResourceReservation::bytes)
+                .saturating_add(bytes);
+            let limit = resident_budget.limit();
+            let reason = if own > limit {
+                ResourceLimitReason::TransactionTooLarge { bytes: own, limit }
+            } else {
+                ResourceLimitReason::Memory
+            };
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                reason,
                 format!("transaction memory pool cannot admit {bytes} additional bytes"),
             ));
         };
@@ -845,7 +857,7 @@ impl TransactionOpSource {
             .and_then(|bytes| bytes.checked_add(128 * 1024))
             .ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     "spill streaming memory bound overflow".into(),
                 )
             })

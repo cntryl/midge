@@ -1315,13 +1315,13 @@ impl OpenOptionsBuilder {
         // Leave at least 1 MiB there for the writer's fixed workspace.
         if bytes < 4 * 1024 * 1024 {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "cloud WAL recovery memory requires at least 4 MiB".into(),
             ));
         }
         if let Some(shared) = &self.shared_memory_budget {
             if bytes > shared.limit_bytes() {
-                return Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
+                return Err(MidgeError::resource_limit(ResourceLimitReason::OverCapacity, format!(
                     "cloud WAL recovery allowance ({bytes} bytes) exceeds shared memory limit ({} bytes)",
                     shared.limit_bytes()
                 )));
@@ -1372,7 +1372,7 @@ impl OpenOptionsBuilder {
         };
         if total_memory < 3 {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "memory budget must hold two memtable generations and a transaction pool"
                     .to_string(),
             ));
@@ -1391,7 +1391,7 @@ impl OpenOptionsBuilder {
             ));
         }
         if transaction_memory_pool_size > total_memory {
-            return Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
+            return Err(MidgeError::resource_limit(ResourceLimitReason::OverCapacity, format!(
                 "transaction memory pool ({transaction_memory_pool_size} bytes) exceeds total budget ({total_memory} bytes)"
             )));
         }
@@ -1409,7 +1409,7 @@ impl OpenOptionsBuilder {
         );
         if compaction_memory_pool_size == 0 {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "memory budget leaves no capacity for bounded compaction".to_string(),
             ));
         }
@@ -1428,7 +1428,7 @@ impl OpenOptionsBuilder {
         let max_memtable_size = read_and_memtable_bytes.saturating_sub(automatic_read_share) / 2;
         if max_memtable_size == 0 {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "memory budget leaves no capacity for memtables".to_string(),
             ));
         }
@@ -1444,7 +1444,7 @@ impl OpenOptionsBuilder {
             block_cache_size = block_cache_size.min(256 * 1024 * 1024);
         }
         if block_cache_size == 0 && !matches!(self.storage, Storage::InMemory) {
-            return Err(MidgeError::resource_limit(ResourceLimitReason::Other,
+            return Err(MidgeError::resource_limit(ResourceLimitReason::OverCapacity,
                 "memory budget leaves no capacity for SST reads after the configured memtables and worker pools"
                     .to_string(),
             ));
@@ -1478,7 +1478,7 @@ impl OpenOptionsBuilder {
             Some(0) => Err(MidgeError::InvalidArgument(
                 "memtable size limit must be greater than zero".to_string(),
             )),
-            Some(bytes) if bytes > max_memtable_size => Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
+            Some(bytes) if bytes > max_memtable_size => Err(MidgeError::resource_limit(ResourceLimitReason::OverCapacity, format!(
                 "two {bytes}-byte memtables plus transaction and compaction memory exceed the {total_memory}-byte budget"
             ))),
             Some(bytes) => Ok(bytes),

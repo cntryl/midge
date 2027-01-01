@@ -848,8 +848,9 @@ fn should_report_compaction_debt_when_pending_bytes_reach_the_hard_limit(
     let cleared = handle.check_ingest_write_stall(0);
 
     // Assert
-    assert!(matches!(stalled, Err(MidgeError::WriteStall(message))
-        if message.message().contains("pending compaction debt") && !message.message().contains("memory")));
+    // Memory pressure would be named first, so this also excludes it.
+    assert!(matches!(stalled, Err(MidgeError::WriteStall(stall))
+        if stall.reason() == cntryl_midge_core::common::WriteStallReason::CompactionDebt));
     assert!(cleared.is_ok());
     assert_eq!(
         handle
@@ -887,8 +888,8 @@ fn should_count_ingest_hint_origin_once_when_pressure_flags_overlap() {
     });
 
     // Assert: overlapping causes describe one rejected preflight.
-    assert!(matches!(&rejected, Err(MidgeError::WriteStall(message))
-        if message.message().contains("memtable memory pressure") && message.message().contains("cloud storage capacity")));
+    assert!(matches!(&rejected, Err(MidgeError::WriteStall(stall))
+        if stall.reason() == cntryl_midge_core::common::WriteStallReason::MemtableMemory && stall.family() == Some(0) && stall.message().contains("cloud storage capacity")));
     let counts = handle.diagnostics.write_admission_snapshot();
     assert_eq!(counts.ingest_hint_total, 1);
     assert_eq!(counts.hint_memory_total, 1);
@@ -958,7 +959,8 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
 
     // Assert
     assert!(
-        matches!(&rejected, Err(MidgeError::WriteStall(message)) if message.message() == "write stalled for CF 0"),
+        matches!(&rejected, Err(MidgeError::WriteStall(stall))
+            if stall.reason() == cntryl_midge_core::common::WriteStallReason::Deferred && stall.family() == Some(0) && stall.message() == "write stalled for CF 0"),
         "{rejected:?}"
     );
     assert!(matches!(

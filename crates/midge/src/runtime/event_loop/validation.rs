@@ -230,7 +230,7 @@ impl ValidationCoordinator {
             .try_send(task)
             .map_err(|_| {
                 MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::QueueFull,
                     "detached transaction validation worker unavailable".into(),
                 )
             })?;
@@ -327,7 +327,7 @@ impl EventLoop {
                 RuntimeResponse::Error {
                     request_id: request.request_id,
                     error: MidgeError::write_stall(
-                        WriteStallReason::Deferred,
+                        WriteStallReason::ShuttingDown,
                         "runtime is shutting down before transaction validation admission".into(),
                     ),
                 },
@@ -376,7 +376,7 @@ impl EventLoop {
         let request_id = request.request_id;
         if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
             return Err(MidgeError::write_stall(
-                WriteStallReason::Deferred,
+                WriteStallReason::QueueFull,
                 "detached transaction validation queue is full".into(),
             ));
         }
@@ -520,7 +520,7 @@ impl EventLoop {
                 ))
             } else if self.shutdown.shutting_down {
                 Err(MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::ShuttingDown,
                     "runtime is shutting down before transaction validation admission".into(),
                 ))
             } else if job.deadline.is_expired() {
@@ -572,7 +572,7 @@ impl EventLoop {
                 RuntimeResponse::Error {
                     request_id,
                     error: MidgeError::write_stall(
-                        WriteStallReason::Deferred,
+                        WriteStallReason::ShuttingDown,
                         "runtime shut down before transaction validation admission".into(),
                     ),
                 },

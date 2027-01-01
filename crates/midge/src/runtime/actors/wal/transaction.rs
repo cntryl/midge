@@ -658,7 +658,7 @@ impl WalActor {
         );
         let count = Self::transaction_sequences(ops_count).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "transaction operation count exceeds sequence space".into(),
             )
         })?;
@@ -700,7 +700,7 @@ impl WalActor {
         if let Some(grant) = Self::required_grant(state.sequence, prefix, count) {
             if state.wal.cloud_owner().is_some() {
                 return Err(MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::CloudWal,
                     "private WAL awaits a shared reservation".into(),
                 ));
             }
@@ -782,7 +782,10 @@ impl WalActor {
             || frame_bound > WAL_FRAME_HEADER_LEN + WAL_MAX_RECORD_LEN
         {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::TransactionTooLarge {
+                    bytes: frame_bound - WAL_FRAME_HEADER_LEN,
+                    limit: WAL_MAX_RECORD_LEN,
+                },
                 format!(
                     "transaction batch {} encodes to {} bytes; WAL replay accepts at most {} bytes",
                     sequence_plan.txn_id,

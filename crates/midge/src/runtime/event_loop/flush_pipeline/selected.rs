@@ -73,7 +73,7 @@ impl EventLoop {
             Ok(false) => self.fail_flush_pipeline(
                 flush_id,
                 &MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::CloudWal,
                     "cloud flush awaits WAL coverage".into(),
                 ),
             ),

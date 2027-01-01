@@ -550,7 +550,7 @@ fn enqueue(
     }
     requests.try_send(request).map_err(|error| match error {
         TrySendError::Full(_) => {
-            MidgeError::write_stall(WriteStallReason::Deferred, "journal worker is busy".into())
+            MidgeError::write_stall(WriteStallReason::QueueFull, "journal worker is busy".into())
         }
         TrySendError::Disconnected(_) => MidgeError::Fenced("journal worker stopped".into()),
     })

@@ -208,7 +208,7 @@ impl Reader<'_> {
 
 fn route_allocation_error() -> MidgeError {
     MidgeError::resource_limit(
-        ResourceLimitReason::Other,
+        ResourceLimitReason::ReadMemory,
         "V12 batch route allocation".into(),
     )
 }

@@ -26,7 +26,7 @@ impl Buffer {
     ) -> MidgeResult<()> {
         let len = key.len().checked_add(value.len()).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "ordered scratch record length overflow".into(),
             )
         })?;
@@ -59,7 +59,7 @@ impl Buffer {
                 .try_reserve_exact(next.bytes() / slot_bytes - self.items.len())
                 .map_err(|error| {
                     MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::Memory,
                         format!("ordered scratch sort slots: {error}"),
                     )
                 })?;
@@ -68,7 +68,7 @@ impl Buffer {
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(|error| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Memory,
                 format!("ordered scratch record: {error}"),
             )
         })?;
@@ -103,7 +103,7 @@ impl RunList {
                 .try_reserve_exact(MAX_LIVE_RUNS)
                 .map_err(|error| {
                     MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::Memory,
                         format!("ordered scratch run metadata: {error}"),
                     )
                 })?;
@@ -180,7 +180,7 @@ impl ScratchSort {
     ) -> MidgeResult<()> {
         let next = self.next_ordinal.checked_add(1).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "ordered scratch input ordinal exhausted".into(),
             )
         })?;

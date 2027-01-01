@@ -345,7 +345,7 @@ impl EventLoop {
             self.reject_pipeline_message(
                 &message,
                 MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::QueueFull,
                     "ordered WAL admission queue is full".into(),
                 ),
             );
@@ -363,7 +363,7 @@ impl EventLoop {
                 self.reject_pipeline_message(
                     &message,
                     MidgeError::write_stall(
-                        WriteStallReason::Deferred,
+                        WriteStallReason::QueueFull,
                         "ordered WAL admission byte limit is full".into(),
                     ),
                 );

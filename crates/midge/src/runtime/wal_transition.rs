@@ -244,7 +244,7 @@ impl WalTransitionProtocol {
         let operation_id = self.next_operation_id;
         self.next_operation_id = operation_id.checked_add(1).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "WAL append operation ids exhausted".into(),
             )
         })?;

@@ -115,9 +115,9 @@ impl EventLoop {
                     self.state.diagnostics.record_write_admission_rejection(
                         crate::diagnostics::WriteAdmissionRejection::CloudGeneration,
                     );
-                    return Err(MidgeError::write_stall(WriteStallReason::Deferred, format!(
+                    return Err(MidgeError::from(cntryl_midge_core::common::WriteStall::new(WriteStallReason::MemtableMemory, format!(
                         "column family {cf_id} must publish an immutable before admitting another cloud generation"
-                    )));
+                    )).with_family(cf_id)));
                 }
                 freeze.push(cf_id);
             }

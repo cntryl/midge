@@ -52,7 +52,7 @@ pub(super) fn materialize_bounded(
         // include repeated index keys that are not resident in a memtable.
         if *first.get_or_insert(txn.commit) != txn.commit && memory.used() > target {
             return Err(cntryl_midge_core::common::MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "recovery needs a checkpoint".into(),
             ));
         }

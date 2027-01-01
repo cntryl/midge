@@ -42,7 +42,7 @@ fn cursor_charge(state: &RuntimeState, plan: &CompactionPlan) -> MidgeResult<Opt
                     })
                     .ok_or_else(|| {
                         MidgeError::resource_limit(
-                            ResourceLimitReason::Other,
+                            ResourceLimitReason::OverCapacity,
                             "compaction cursor size overflow".into(),
                         )
                     })?,

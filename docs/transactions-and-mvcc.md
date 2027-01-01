@@ -147,7 +147,7 @@ transaction therefore does not change what `assert_value` validates. The guard
 is installed only when `assert_value` returns `Ok(())`; callers must not ignore
 its result. Assertion storage and resident write intents share the bounded
 engine-wide transaction memory pool, and either consumer can receive
-`ResourceLimit` when concurrent transactions exhaust that pool.
+`ResourceLimit` with reason `Memory` when concurrent transactions exhaust that pool.
 
 Write intents leave that pool for spill files on the local disk when it is full,
 or when the transaction outgrows one WAL record. In-memory databases have no WAL

@@ -652,7 +652,7 @@ pub(crate) fn merge_repair_inputs_to_run(
             .is_none_or(|bytes| bytes > byte_limit)
         {
             return Err(cntryl_midge_core::common::MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "repair scratch run exceeds admitted local capacity".into(),
             ));
         }

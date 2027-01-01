@@ -108,7 +108,7 @@ impl CompactionJobs {
         }
         let id = state.next_id.checked_add(1).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "compaction job identity exhausted".into(),
             )
         })?;

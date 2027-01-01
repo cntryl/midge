@@ -690,7 +690,7 @@ impl Writer {
         if self.cache_worker(deadline)?.needs_segment_after(limit) {
             let next = limit.checked_add(1024).ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "cloud WAL segment space exhausted".into(),
                 )
             })?;

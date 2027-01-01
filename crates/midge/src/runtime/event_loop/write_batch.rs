@@ -133,7 +133,7 @@ impl EventLoop {
                 cntryl_midge_core::telemetry::metrics::Metrics::record_write_stall_compaction,
             );
             return Err(MidgeError::write_stall(
-                WriteStallReason::Deferred,
+                WriteStallReason::CompactionDebt,
                 format!(
                     "pending compaction debt reached its configured hard limit ({} bytes)",
                     self.state.write_pressure.admission.pending_bytes()
@@ -144,9 +144,12 @@ impl EventLoop {
             if self.state.retired_memtables.used() != 0
                 && self.state.is_total_memtable_hard_limit_exceeded()
             {
-                return Err(MidgeError::write_stall(
-                    WriteStallReason::Deferred,
-                    "memtable memory is held by retired generations".into(),
+                return Err(MidgeError::from(
+                    cntryl_midge_core::common::WriteStall::new(
+                        WriteStallReason::MemtableMemory,
+                        "memtable memory is held by retired generations".into(),
+                    )
+                    .with_family(*cf_id),
                 ));
             }
             if self.state.l0_write_slot_unavailable(*cf_id) {
@@ -156,13 +159,16 @@ impl EventLoop {
                 self.state.diagnostics.record(|m| {
                     m.record_write_stall_compaction();
                 });
-                return Err(MidgeError::write_stall(
-                    WriteStallReason::Deferred,
-                    format!(
-                        "column family {cf_id} has no free L0 slot ({}/{})",
-                        self.state.l0_slot_usage(*cf_id),
-                        self.state.l0_hard_ceiling()
-                    ),
+                return Err(MidgeError::from(
+                    cntryl_midge_core::common::WriteStall::new(
+                        WriteStallReason::L0Slots,
+                        format!(
+                            "column family {cf_id} has no free L0 slot ({}/{})",
+                            self.state.l0_slot_usage(*cf_id),
+                            self.state.l0_hard_ceiling()
+                        ),
+                    )
+                    .with_family(*cf_id),
                 ));
             }
         }

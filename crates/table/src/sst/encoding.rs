@@ -21,7 +21,7 @@ pub fn validate_entry_size(key_len: usize, value_len: usize) -> MidgeResult<()> 
         .and_then(|n| n.checked_add(value_len))
         .is_none_or(|size| size > cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE)
     {
-        return Err(MidgeError::resource_limit(ResourceLimitReason::Other, format!(
+        return Err(MidgeError::resource_limit(ResourceLimitReason::TransactionTooLarge { bytes: header.saturating_add(key_len).saturating_add(value_len), limit: cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE }, format!(
             "SST entry with {key_len} key bytes and {value_len} value bytes exceeds the 64 MiB decoded block limit"
         )));
     }
@@ -132,7 +132,7 @@ pub(crate) fn prepare_entry<'a>(
         .and_then(|n| n.checked_add(value_len as usize))
         .ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "encoded SST entry length exceeds address space".into(),
             )
         })?;
@@ -209,13 +209,13 @@ pub fn decode(data: &[u8], offset: usize) -> MidgeResult<(EntryView<'_>, usize)>
 fn checked_lengths(key: usize, value: usize) -> MidgeResult<(u32, u32)> {
     let key = u32::try_from(key).map_err(|_| {
         MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::OverCapacity,
             "SST key delta exceeds 4 GiB format limit".into(),
         )
     })?;
     let value = u32::try_from(value).map_err(|_| {
         MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::OverCapacity,
             "SST value exceeds 4 GiB format limit".into(),
         )
     })?;

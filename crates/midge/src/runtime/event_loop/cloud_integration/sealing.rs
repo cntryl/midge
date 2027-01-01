@@ -122,7 +122,7 @@ impl EventLoop {
                     .retain(|queued| router.registered_at(queued.request_id).is_some());
                 if publication.following.len() >= MAX_DEFERRED_CALLERS {
                     return Err(cntryl_midge_core::common::MidgeError::write_stall(
-                        WriteStallReason::Deferred,
+                        WriteStallReason::QueueFull,
                         "deferred cloud seal queue full".into(),
                     ));
                 }
@@ -416,7 +416,7 @@ impl EventLoop {
         ) {
             let Some(drifted_generation) = receipt.next_segment().checked_add(100) else {
                 return Err(cntryl_midge_core::common::MidgeError::resource_limit(
-                    cntryl_midge_core::common::ResourceLimitReason::Other,
+                    cntryl_midge_core::common::ResourceLimitReason::Exhausted,
                     "injected WAL coordinator generation overflow".to_string(),
                 ));
             };

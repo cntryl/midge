@@ -48,7 +48,10 @@ impl TransactionBounds {
         let size = record_memtable_bytes(&row);
         if size.saturating_add(FIXED_SST_BYTES) > limits.max_memtable_encoded_bytes {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::TransactionTooLarge {
+                    bytes: size.saturating_add(FIXED_SST_BYTES),
+                    limit: limits.max_memtable_encoded_bytes,
+                },
                 "selected WAL row exceeds the recovery checkpoint limit".into(),
             ));
         }
@@ -59,7 +62,10 @@ impl TransactionBounds {
         ));
         if self.pending_bytes > limits.max_pending_txn_bytes {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::TransactionTooLarge {
+                    bytes: self.pending_bytes,
+                    limit: limits.max_pending_txn_bytes,
+                },
                 "selected WAL transaction exceeds the recovery buffer".into(),
             ));
         }

@@ -565,7 +565,7 @@ impl WalActor {
             .for_each_bounded(context.memory, |ordinal, op| {
                 let sequence = plan.first_op_seq.checked_add(ordinal).ok_or_else(|| {
                     MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::Exhausted,
                         "transaction spill sequence allocation overflow".into(),
                     )
                 })?;
@@ -579,7 +579,7 @@ impl WalActor {
                         )?;
                         bytes = bytes.checked_add(size as u64).ok_or_else(|| {
                             MidgeError::resource_limit(
-                                ResourceLimitReason::Other,
+                                ResourceLimitReason::OverCapacity,
                                 "WAL transaction size overflow".into(),
                             )
                         })?;
@@ -603,7 +603,10 @@ impl WalActor {
             let encoded = encoding::encode(record)?.len();
             frame::encoded_frame_len(encoded).map_err(|_| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::TransactionTooLarge {
+                        bytes: encoded,
+                        limit: frame::WAL_MAX_RECORD_LEN,
+                    },
                     format!(
                     "an entry encodes to a WAL record of {encoded} bytes; the largest is {} bytes",
                     frame::WAL_MAX_RECORD_LEN
@@ -615,7 +618,7 @@ impl WalActor {
             .checked_add(u64::try_from(size).unwrap_or(u64::MAX))
             .ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     "WAL transaction size overflow".into(),
                 )
             })
@@ -697,7 +700,7 @@ impl WalActor {
                     .checked_add(ordinal)
                     .ok_or_else(|| {
                         MidgeError::resource_limit(
-                            ResourceLimitReason::Other,
+                            ResourceLimitReason::Exhausted,
                             "transaction spill sequence allocation overflow".to_string(),
                         )
                     })?;
@@ -778,7 +781,7 @@ impl WalActor {
             .for_each_bounded(context.memory, |ordinal, op| {
                 let seq = plan.first_op_seq.checked_add(ordinal).ok_or_else(|| {
                     MidgeError::resource_limit(
-                        ResourceLimitReason::Other,
+                        ResourceLimitReason::Exhausted,
                         "spill sequence exhausted".into(),
                     )
                 })?;

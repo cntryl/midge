@@ -6,8 +6,8 @@ use super::{
     RuntimeLifecycleState, RuntimeMsg, RuntimeResponse, RuntimeTransactionGuard,
     SpilledTransactionSubmission, TransactionSubmission,
 };
-use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
+use cntryl_midge_core::common::{WriteStall, WriteStallReason};
 use cntryl_midge_durability::selection::remote::CloudReadLease;
 use crossbeam::channel::Sender;
 use std::sync::{atomic::Ordering, Arc};
@@ -73,7 +73,7 @@ impl RuntimeHandle {
                 }
                 drop(message);
                 MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::QueueFull,
                     "runtime request queue is full".to_string(),
                 )
             }
@@ -858,19 +858,36 @@ fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8)
         PRESSURE_CLOUD_CAPACITY, PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
     };
     let causes = [
-        (PRESSURE_MEMORY, "memtable memory pressure"),
-        (PRESSURE_L0, "no free L0 slot"),
-        (PRESSURE_COMPACTION_DEBT, "pending compaction debt"),
-        (PRESSURE_CLOUD_CAPACITY, "cloud storage capacity"),
+        (
+            PRESSURE_MEMORY,
+            WriteStallReason::MemtableMemory,
+            "memtable memory pressure",
+        ),
+        (PRESSURE_L0, WriteStallReason::L0Slots, "no free L0 slot"),
+        (
+            PRESSURE_COMPACTION_DEBT,
+            WriteStallReason::CompactionDebt,
+            "pending compaction debt",
+        ),
+        (
+            PRESSURE_CLOUD_CAPACITY,
+            WriteStallReason::LocalDisk,
+            "cloud storage capacity",
+        ),
     ];
-    let reasons: Vec<_> = causes
+    let active: Vec<_> = causes
         .into_iter()
-        .filter_map(|(bit, cause)| (mask & bit != 0).then_some(cause))
+        .filter(|(bit, ..)| mask & bit != 0)
         .collect();
     let mut message = format!("write stalled for CF {cf_id}");
-    if !reasons.is_empty() {
+    if !active.is_empty() {
+        let names: Vec<_> = active.iter().map(|(.., cause)| *cause).collect();
         message.push_str(" due to ");
-        message.push_str(&reasons.join(", "));
+        message.push_str(&names.join(", "));
     }
-    MidgeError::write_stall(WriteStallReason::Deferred, message)
+    // The message names every cause; the reason is the first of them.
+    let reason = active
+        .first()
+        .map_or(WriteStallReason::Deferred, |(_, reason, _)| *reason);
+    WriteStall::new(reason, message).with_family(cf_id).into()
 }

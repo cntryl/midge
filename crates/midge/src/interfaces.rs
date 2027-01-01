@@ -21,7 +21,7 @@ pub(crate) fn batch_result_buffer(len: usize) -> MidgeResult<Vec<Option<Bytes>>>
     let mut result = Vec::new();
     result.try_reserve_exact(len).map_err(|_| {
         MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::ReadMemory,
             "batch get result allocation".into(),
         )
     })?;
@@ -64,7 +64,7 @@ impl BoundedBatch {
         }
         self.values.try_reserve(1).map_err(|_| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::ReadMemory,
                 "batch get result allocation".into(),
             )
         })?;

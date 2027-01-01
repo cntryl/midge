@@ -99,9 +99,9 @@ impl EventLoop {
                 request_id,
                 RuntimeResponse::Error {
                     request_id,
-                    error: cntryl_midge_core::common::MidgeError::write_stall(WriteStallReason::Deferred, format!(
+                    error: MidgeError::from(cntryl_midge_core::common::WriteStall::new(WriteStallReason::Deferred, format!(
                         "flush column family {cf_id} before backup: unflushed best_effort writes have no WAL record"
-                    )),
+                    )).with_family(cf_id)),
                 },
             );
             return HandleOutcome::Continue;

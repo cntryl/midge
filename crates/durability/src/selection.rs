@@ -187,7 +187,7 @@ impl Root {
             let old = *limit;
             *limit = old.checked_add(count).ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "reservation exhausted".into(),
                 )
             })?;

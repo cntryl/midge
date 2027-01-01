@@ -177,7 +177,7 @@ impl EventLoop {
             RuntimeResponse::Error {
                 request_id,
                 error: MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::QueueFull,
                     "too many writes wait for a commit check of their column family".into(),
                 ),
             },

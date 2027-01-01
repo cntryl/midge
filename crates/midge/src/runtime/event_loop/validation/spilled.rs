@@ -110,7 +110,7 @@ impl EventLoop {
     ) -> MidgeResult<()> {
         if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
             return Err(MidgeError::write_stall(
-                WriteStallReason::Deferred,
+                WriteStallReason::QueueFull,
                 "detached transaction validation queue is full".into(),
             ));
         }
@@ -197,7 +197,7 @@ impl EventLoop {
                 ))
             } else if self.shutdown.shutting_down {
                 Err(MidgeError::write_stall(
-                    WriteStallReason::Deferred,
+                    WriteStallReason::ShuttingDown,
                     "runtime is shutting down before spilled validation admission".into(),
                 ))
             } else if job.deadline.is_expired() {
@@ -276,7 +276,7 @@ fn spill_retained_bytes(
 
 fn spill_metadata_overflow() -> MidgeError {
     MidgeError::resource_limit(
-        ResourceLimitReason::Other,
+        ResourceLimitReason::OverCapacity,
         "spilled validation metadata overflow".into(),
     )
 }

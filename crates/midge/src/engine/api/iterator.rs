@@ -106,7 +106,7 @@ impl<'a> Iterator<'a> {
             row?;
             count.checked_add(1).ok_or_else(|| {
                 MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::Exhausted,
                     "scan count exceeds u64".into(),
                 )
             })

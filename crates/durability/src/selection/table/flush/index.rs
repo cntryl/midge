@@ -55,7 +55,7 @@ impl<'a> FlushRows<'a> {
                     )?;
                     points.try_reserve(additional).map_err(|error| {
                         cntryl_midge_core::common::MidgeError::resource_limit(
-                            ResourceLimitReason::Other,
+                            ResourceLimitReason::Memory,
                             error.to_string(),
                         )
                     })?;

@@ -59,7 +59,7 @@ impl<R: Read> Frames<'_, R> {
         }
         if length > workspace {
             return Err(MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::OverCapacity,
                 "selected WAL frame exceeds the recovery decoder limit".into(),
             ));
         }

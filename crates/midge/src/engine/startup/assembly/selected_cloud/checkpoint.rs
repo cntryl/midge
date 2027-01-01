@@ -53,7 +53,7 @@ pub(super) fn publish(
         };
         state.next_flush_id = state.next_flush_id.checked_add(1).ok_or_else(|| {
             MidgeError::resource_limit(
-                ResourceLimitReason::Other,
+                ResourceLimitReason::Exhausted,
                 "recovery flush identities exhausted".into(),
             )
         })?;

@@ -130,7 +130,7 @@ impl PageBuilder {
         {
             let offset = u32::try_from(self.current_block.len()).map_err(|_| {
                 cntryl_midge_core::common::MidgeError::resource_limit(
-                    ResourceLimitReason::Other,
+                    ResourceLimitReason::OverCapacity,
                     "SST restart offset exceeds u32".into(),
                 )
             })?;

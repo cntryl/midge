@@ -32,7 +32,10 @@ pub fn validate_range_tombstone_size(
         .and_then(|size| size.checked_add(20));
     if encoded_len.is_none_or(|size| size > cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE) {
         return Err(cntryl_midge_core::common::MidgeError::resource_limit(
-            ResourceLimitReason::Other,
+            ResourceLimitReason::TransactionTooLarge {
+                bytes: encoded_len.unwrap_or(usize::MAX),
+                limit: cntryl_midge_core::codec::MAX_DECOMPRESSED_BLOCK_SIZE,
+            },
             "SST range tombstone exceeds the 64 MiB decoded block limit".to_string(),
         ));
     }
