@@ -1038,7 +1038,8 @@ pub(crate) fn ingest_stall_error(
     mask: u8,
 ) -> MidgeError {
     use crate::runtime::write_admission::{
-        PRESSURE_CLOUD_CAPACITY, PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
+        PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_WAL, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
+        PRESSURE_MEMORY,
     };
     let causes = [
         (
@@ -1051,6 +1052,11 @@ pub(crate) fn ingest_stall_error(
             PRESSURE_COMPACTION_DEBT,
             WriteStallReason::CompactionDebt,
             "pending compaction debt",
+        ),
+        (
+            PRESSURE_CLOUD_WAL,
+            WriteStallReason::CloudWal,
+            "a cloud WAL upload that must catch up",
         ),
         (
             PRESSURE_CLOUD_CAPACITY,

@@ -125,8 +125,7 @@ impl Submission {
         );
     }
 
-    fn selected(&self) -> MidgeResult<LocalSelection> {
-        let current = self.task.catalog.selected(self.deadline.remaining())?;
+    fn checked(&self, current: LocalSelection) -> MidgeResult<LocalSelection> {
         let expected = self.task.installed.root();
         let root = current.root();
         if !current.belongs_to(&self.fs)
@@ -145,7 +144,7 @@ impl Submission {
 
     fn execute(&self, budget: &ResourceBudget) -> MidgeResult<LocalFlushReceipt> {
         let task = &self.task;
-        let current = self.selected()?;
+        let current = self.checked(task.catalog.selected(self.deadline.remaining())?)?;
         let expected = task.installed.root();
         let root = current.root();
         let family = task.identity.cf_id;
@@ -200,7 +199,7 @@ impl Submission {
         outcome: CatalogOutcome,
         table: TableId,
     ) -> MidgeResult<LocalSelection> {
-        let selected = self.selected()?;
+        let selected = self.checked(self.task.catalog.published(self.deadline.remaining())?)?;
         if outcome != CatalogOutcome::Published
             || selected.root().manifest.id != publication
             || selected.root().intents.id != publication

@@ -32,6 +32,15 @@ impl WalActor {
             MidgeResult<cntryl_midge_durability::selection::remote::PrivateSeal>,
         >,
     > {
+        self.check_seal_ticket(state, ticket)?;
+        self.submit_seal(state, ticket, |owner| owner.seal(commits))
+    }
+
+    fn check_seal_ticket(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSealTicket,
+    ) -> MidgeResult<()> {
         self.ensure_transition_authority(state)?;
         if let Err(error) = self.check_cloud_position(state) {
             self.fence_transition(state, error.to_string());
@@ -45,12 +54,36 @@ impl WalActor {
             self.fence_transition(state, error.to_string());
             return Err(error);
         }
+        Ok(())
+    }
+
+    /// Seal the open segment in the private log alone.
+    pub(crate) fn submit_private_seal(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSealTicket,
+        timeout: std::time::Duration,
+    ) -> MidgeResult<cntryl_midge_durability::selection::remote::PrivateCutReceipt> {
+        self.check_seal_ticket(state, ticket)?;
+        self.submit_seal(state, ticket, |owner| match owner.seal_private(timeout) {
+            // A full journal queue took nothing, like a full control queue.
+            Err(MidgeError::WriteStall(stall)) => Err(MidgeError::Busy(stall.to_string())),
+            result => result,
+        })
+    }
+
+    fn submit_seal<T>(
+        &mut self,
+        state: &mut RuntimeState,
+        ticket: &WalSealTicket,
+        submit: impl FnOnce(&cntryl_midge_durability::selection::remote::CacheOwner) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
         let owner = state
             .wal
             .cloud_owner()
             .ok_or_else(|| MidgeError::Fenced("missing cloud owner".into()))?;
         self.begin_io_transition(WalTransitionOperation::CloudFlush)?;
-        match owner.seal(commits) {
+        match submit(owner) {
             Ok(reply) => Ok(reply),
             Err(error @ MidgeError::Busy(_)) => {
                 self.cancel_reversible_cloud_flush(ticket)?;
