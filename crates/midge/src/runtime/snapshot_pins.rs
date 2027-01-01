@@ -1,12 +1,13 @@
 //! Concurrent snapshot pin registry shared by API threads and the runtime.
 
+use crate::runtime::read_snapshot::{FlushSwitch, SnapshotCell};
 use cntryl_midge_core::types::SnapshotPinSnapshot;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::{RwLock, RwLockReadGuard};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Number of owners of a registered pin. A pin is registered by exactly one
@@ -79,6 +80,9 @@ struct SnapshotPin {
     sequence: u64,
     created_at: Instant,
     pinned_ssts: Arc<HashSet<String>>,
+    /// The sources of a transaction, which a flush can replace. Empty for an
+    /// internal read job, which keeps what it captured.
+    reader: Weak<SnapshotCell>,
 }
 
 #[derive(Default)]
@@ -91,6 +95,11 @@ pub(crate) struct SnapshotPinRegistry {
     /// by acquisition token. The compaction horizon must not pass them.
     inflight_floors: DashMap<u64, u64, IdBuildHasher>,
     next_acquisition: std::sync::atomic::AtomicU64,
+    /// Published flushes whose memtable is still alive. A reader that captured
+    /// it before the publication can register after the sweep and takes its
+    /// replacement from here. Only the holder of the write lock replaces a
+    /// reader's sources. Lock order: this, then `active`.
+    switches: RwLock<Vec<FlushSwitch>>,
     /// Test-only step that runs once between the two scans of a horizon
     /// sample, so a test can let a reader start exactly there.
     #[cfg(test)]
@@ -125,11 +134,85 @@ impl SnapshotPinRegistry {
         )
     }
 
+    /// A pin without sources, for tests of the registry itself.
+    #[cfg(test)]
     pub(crate) fn register_while_acquired(
         &self,
         snapshot_id: u64,
         sequence: u64,
         pinned_ssts: Arc<HashSet<String>>,
+    ) -> bool {
+        self.insert(snapshot_id, sequence, pinned_ssts, Weak::new())
+    }
+
+    /// Register a transaction and bring its sources up to date with the
+    /// flushes published since it captured them.
+    ///
+    /// The pin is inserted before `switches` is read, and a sweep holds that
+    /// lock while it walks the pins. So each sweep either finds this pin or
+    /// is found here.
+    pub(crate) fn register_reader_while_acquired(
+        &self,
+        snapshot_id: u64,
+        sequence: u64,
+        reader: &Arc<SnapshotCell>,
+    ) -> bool {
+        let pinned_ssts = reader.load().pinned_sst_names();
+        if !self.insert(snapshot_id, sequence, pinned_ssts, Arc::downgrade(reader)) {
+            return false;
+        }
+        if !self.switches.read().is_empty() {
+            let mut switches = self.switches.write();
+            switches.retain(FlushSwitch::is_live);
+            if let Some(mut pin) = self.active.get_mut(&PinId::Transaction(snapshot_id)) {
+                for switch in switches.iter() {
+                    Self::switch_reader(&mut pin, switch, &mut HashMap::new());
+                }
+            }
+        }
+        true
+    }
+
+    /// Move every registered reader of a flushed memtable to its table.
+    pub(crate) fn switch_readers(&self, switch: FlushSwitch) {
+        let mut switches = self.switches.write();
+        switches.retain(FlushSwitch::is_live);
+        let mut replacements = HashMap::new();
+        for mut pin in self.active.iter_mut() {
+            Self::switch_reader(&mut pin, &switch, &mut replacements);
+        }
+        switches.push(switch);
+    }
+
+    /// `replacements` lets readers of the same sources share one replacement.
+    fn switch_reader(
+        pin: &mut SnapshotPin,
+        switch: &FlushSwitch,
+        replacements: &mut HashMap<usize, crate::runtime::read_snapshot::Replacement>,
+    ) {
+        let Some(cell) = pin.reader.upgrade() else {
+            return;
+        };
+        let snapshot = cell.load_full();
+        if !switch.applies_to(&snapshot) {
+            return;
+        }
+        let replacement = replacements
+            .entry(snapshot.sources_id())
+            .or_insert_with(|| switch.replacement(&snapshot));
+        if let Some(replaced) = replacement.apply(&snapshot) {
+            // Name the new table before a read can open it.
+            pin.pinned_ssts = replaced.pinned_sst_names();
+            cell.store(Arc::new(replaced));
+        }
+    }
+
+    fn insert(
+        &self,
+        snapshot_id: u64,
+        sequence: u64,
+        pinned_ssts: Arc<HashSet<String>>,
+        reader: Weak<SnapshotCell>,
     ) -> bool {
         match self.active.entry(PinId::Transaction(snapshot_id)) {
             Entry::Occupied(_) => false,
@@ -138,6 +221,7 @@ impl SnapshotPinRegistry {
                     sequence,
                     created_at: Instant::now(),
                     pinned_ssts,
+                    reader,
                 });
                 true
             }
@@ -147,10 +231,17 @@ impl SnapshotPinRegistry {
     /// A transaction drops this pin only after it has stopped using the
     /// captured snapshot. Its read view owns the files it can still open.
     pub(crate) fn unregister(&self, snapshot_id: u64) -> bool {
-        let _guard = self.acquisition.read();
-        self.active
-            .remove(&PinId::Transaction(snapshot_id))
-            .is_some()
+        let removed = {
+            let _guard = self.acquisition.read();
+            self.active
+                .remove(&PinId::Transaction(snapshot_id))
+                .is_some()
+        };
+        // The last reader of a flushed memtable releases its table here.
+        if !self.switches.read().is_empty() {
+            self.switches.write().retain(FlushSwitch::is_live);
+        }
+        removed
     }
 
     fn contains_generation(
@@ -207,6 +298,7 @@ impl SnapshotPinRegistry {
                 sequence,
                 created_at: Instant::now(),
                 pinned_ssts,
+                reader: Weak::new(),
             },
         );
         Ok(OwnedSnapshotPin {

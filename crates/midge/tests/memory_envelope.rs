@@ -93,24 +93,32 @@ fn verify_pinned_flush_admission(options: cntryl_midge::OpenOptionsBuilder, poli
         transaction.commit(policy)
     };
 
-    // Act
-    let mut snapshots = Vec::new();
-    for byte in 1..=4 {
-        write(byte).unwrap();
-        snapshots.push(
-            engine
-                .begin_tx(family.id(), TransactionMode::ReadOnly)
-                .unwrap(),
-        );
-        engine.flush_cf(&family).unwrap();
-    }
+    // Act: an open iterator keeps its memtable across the flush. An idle
+    // reader would move to the flushed table and release it.
+    let query = Query::new();
+    let readers: [std::cell::OnceCell<cntryl_midge::Transaction>; 4] = Default::default();
+    let scans = (1..=4)
+        .zip(&readers)
+        .map(|(byte, reader)| {
+            write(byte).unwrap();
+            let scan = reader
+                .get_or_init(|| {
+                    engine
+                        .begin_tx(family.id(), TransactionMode::ReadOnly)
+                        .unwrap()
+                })
+                .scan(&query)
+                .unwrap();
+            engine.flush_cf(&family).unwrap();
+            scan
+        })
+        .collect::<Vec<_>>();
     let blocked = write(5);
     let retained = engine.metrics().get_runtime_metrics().unwrap();
-    let rows = snapshots
-        .iter()
-        .map(|snapshot| snapshot.get(b"key").unwrap().unwrap())
+    let rows = scans
+        .into_iter()
+        .map(|mut scan| scan.next().unwrap().unwrap().1)
         .collect::<Vec<_>>();
-    drop(snapshots);
     let resumed = write(6);
     let released = engine.metrics().get_runtime_metrics().unwrap();
 

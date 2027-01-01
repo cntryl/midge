@@ -28,7 +28,7 @@ pub(in crate::selection) use cache::{CacheClaim, CacheReservation, PreparedCache
 pub use group::AppendedGroup;
 pub use replay::LocalReplay;
 pub(in crate::selection) use worker::CacheHandle;
-pub use worker::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
+pub use worker::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, ViewProtector};
 
 #[must_use]
 pub fn segment_path(id: u64) -> FsPath {

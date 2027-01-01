@@ -333,13 +333,11 @@ impl Engine {
             ),
         };
 
-        let read_snapshot = Arc::new(
+        let read_snapshot = Arc::new(crate::runtime::read_snapshot::SnapshotCell::from_pointee(
             (*read_snapshot)
                 .clone()
                 .with_read_time_millis(self.ttl_clock.now_millis()),
-        );
-
-        let pinned_sst_names = read_snapshot.pinned_sst_names();
+        ));
         #[cfg(test)]
         tests::snapshot_publication::pause_before_registration();
 
@@ -350,7 +348,7 @@ impl Engine {
         if !self.runtime_handle.register_snapshot_pin_while_acquiring(
             txn_id,
             start_sequence,
-            pinned_sst_names,
+            &read_snapshot,
         ) {
             return Err(MidgeError::Internal(format!(
                 "snapshot {txn_id} is already registered"

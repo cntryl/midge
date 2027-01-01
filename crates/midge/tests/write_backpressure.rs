@@ -524,33 +524,42 @@ fn assert_l0_history_after_reopen(reopened: &cntryl_midge::Engine) {
 
 #[test]
 fn should_keep_every_family_writable_when_an_idle_reader_outlives_a_flush() {
+    // Arrange
     let directory = tempfile::tempdir().expect("temporary directory");
+    // Act
+    // Assert: the fixture writes past the limit and checks the old rows.
     verify_idle_reader_keeps_writes_open(
         OpenOptions::local(directory.path()),
         WriteOptions::buffered(),
+        4 << 20,
     );
 }
 
 #[test]
 fn should_keep_every_family_writable_when_an_idle_cloud_reader_outlives_a_flush() {
+    // Arrange
     let directory = tempfile::tempdir().expect("temporary directory");
+    // Act
+    // Assert: as above, with tables held as cloud objects.
     verify_idle_reader_keeps_writes_open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "idle-reader")
             .local_storage_budget(256 * 1024 * 1024),
         WriteOptions::cloud_async(),
+        512 << 10,
     );
 }
 
 fn verify_idle_reader_keeps_writes_open(
     options: cntryl_midge::OpenOptionsBuilder,
     write_options: WriteOptions,
+    limit: usize,
 ) {
     // Arrange: the reader captures a memtable that later writes will flush.
-    const LIMIT: usize = 4 << 20;
-    const ROWS: u32 = 6_000;
+    // Three limits' worth of rows is past the shared hard limit of two.
+    let rows = u32::try_from(3 * limit / 2_000).expect("row count");
     let options = options
-        .with_memtable_size_limit(LIMIT)
-        .with_memtable_flush_threshold(LIMIT)
+        .with_memtable_size_limit(limit)
+        .with_memtable_flush_threshold(limit)
         .build()
         .expect("valid options");
     let engine = Engine::open(options).expect("open engine");
@@ -582,7 +591,7 @@ fn verify_idle_reader_keeps_writes_open(
         .expect("begin reader");
 
     // Act: write several times the shared memtable limit.
-    for row in 0..ROWS {
+    for row in 0..rows {
         put(read.id(), &format!("row{row:06}"), vec![7; 4_000]);
     }
     put(read.id(), "first", b"after".to_vec());
@@ -845,32 +854,44 @@ fn should_keep_the_new_table_when_compaction_retires_it_under_a_switched_reader(
         }
         tx.commit(WriteOptions::buffered())
     };
+    put(&[b"mine"], b"older")?;
+    engine.flush_cf(&family)?;
+    let older = table_files(directory.path());
     put(&[b"mine"], b"value")?;
     let reader = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
     engine.flush_cf(&family)?;
     let retained = retired_memtable_bytes(&engine);
-    let switched = table_files(directory.path());
+    let switched: Vec<_> = table_files(directory.path())
+        .difference(&older)
+        .cloned()
+        .collect();
     put(&[b"later", b"mine"], b"newer")?;
     engine.flush_cf(&family)?;
     let later: Vec<_> = table_files(directory.path())
-        .difference(&switched)
-        .cloned()
+        .into_iter()
+        .filter(|table| !older.contains(table) && !switched.contains(table))
         .collect();
 
-    // Act: compaction replaces both tables. The one that no reader holds
+    // Act: compaction replaces every table. The one that no reader holds
     // disappears, which shows that reclamation has run.
     engine.compact_all()?;
-    assert_eq!((switched.len(), later.len()), (1, 1));
+    assert_eq!((older.len(), switched.len(), later.len()), (1, 1, 1));
     wait_until_removed(&later[0]);
 
     // Assert
-    let mine = switched.iter().next().expect("flushed table");
+    let mine = &switched[0];
+    let older = older.iter().next().expect("first table");
     assert_eq!(retained, 0);
-    assert!(mine.exists(), "a table of a live reader was deleted");
+    assert!(mine.exists(), "the switched reader's new table was deleted");
+    assert!(
+        older.exists(),
+        "the switched reader's old table was deleted"
+    );
     assert_eq!(reader.get(b"mine")?.as_deref(), Some(b"value".as_slice()));
     assert_eq!(reader.get(b"later")?, None);
     assert_eq!(all_rows(&reader).len(), 1);
     drop(reader);
     wait_until_removed(mine);
+    wait_until_removed(older);
     Ok(())
 }

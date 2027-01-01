@@ -70,12 +70,16 @@ mod selected;
 #[cfg(test)]
 mod selected_tests;
 mod snapshot;
+mod switch;
 #[cfg(test)]
 pub(crate) mod table_fixture;
 
 pub(crate) use batch::BATCH_GET_CHUNK;
 pub(crate) use scan::SnapshotScan;
-pub(crate) use selected::{KnownTables, OutputPins, PreparedCloudView, SelectedTables};
+pub(crate) use selected::{
+    KnownTables, OutputPins, PreparedCloudView, SelectedTable, SelectedTables,
+};
+pub(crate) use switch::{FlushSwitch, Replacement, SnapshotCell};
 
 impl std::fmt::Debug for ReadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

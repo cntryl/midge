@@ -43,6 +43,21 @@ struct CheckedFlush {
     retirement: history::FlushRetirement,
 }
 
+/// Protects table names of this writer for as long as their set is alive.
+#[derive(Clone)]
+pub struct ViewProtector(Arc<Views>);
+
+impl ViewProtector {
+    /// As [`LocalSelection::protect_view`]. Call it while the tables are still
+    /// protected by another view.
+    ///
+    /// # Errors
+    /// Returns a resource limit if the pin cannot be retained.
+    pub fn protect(&self, names: &Arc<std::collections::HashSet<String>>) -> MidgeResult<()> {
+        self.0.track(names)
+    }
+}
+
 /// A verified cut remains immutable across later WAL and catalog publications.
 pub struct LocalSelection {
     views: Arc<Views>,
@@ -77,6 +92,12 @@ impl LocalSelection {
     /// Returns a resource limit if the pin cannot be retained.
     pub fn protect_view(&self, names: &Arc<std::collections::HashSet<String>>) -> MidgeResult<()> {
         self.views.track(names)
+    }
+
+    /// A handle that protects tables without keeping this catalog cut pinned.
+    #[must_use]
+    pub fn view_protector(&self) -> ViewProtector {
+        ViewProtector(self.views.clone())
     }
 
     fn read(

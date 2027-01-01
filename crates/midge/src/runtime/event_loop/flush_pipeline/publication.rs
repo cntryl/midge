@@ -69,6 +69,29 @@ impl EventLoop {
         Ok(())
     }
 
+    /// Replace a flushed memtable with its table in the readers that hold it,
+    /// so an idle reader does not keep it charged. On any failure the readers
+    /// keep the memtable.
+    ///
+    /// Call this only once no new capture can reach `memtable`.
+    fn move_readers_to_table(
+        &self,
+        cf_id: cntryl_midge_core::types::ColumnFamilyId,
+        memtable: &Arc<cntryl_midge_table::memtable::SkipListMemtable>,
+        name: &str,
+    ) {
+        // Nothing else holds it, so nothing can hand it out again.
+        if Arc::strong_count(memtable) == 1 {
+            return;
+        }
+        match self.state.flush_switch(cf_id, memtable, name) {
+            Ok(switch) => self.state.snapshot_pins.switch_readers(switch),
+            Err(error) => {
+                tracing::warn!(%error, cf_id, "readers keep a flushed memtable");
+            }
+        }
+    }
+
     pub(super) fn settle_installed_flush(
         &mut self,
         identity: FlushIdentity,
@@ -86,7 +109,8 @@ impl EventLoop {
         let observed_attempt = self
             .state
             .finish_flush_publication_attempt(identity.flush_id, false);
-        if let Some(removed_size) = self.state.complete_immutable_flush(cf_id, &frozen) {
+        let completed = self.state.complete_immutable_flush(cf_id, &frozen);
+        if let Some(removed_size) = completed {
             if let Some(started) = accounting.started {
                 self.state.metadata_accounting().flush_committed(
                     accounting.origin,
@@ -119,6 +143,11 @@ impl EventLoop {
         }
         self.actors.flush_actor.finish_pipeline(identity.flush_id);
         self.publish_snapshot();
+        // Before the waiters wake: they look at what readers still hold.
+        if completed.is_some() {
+            self.move_readers_to_table(cf_id, &frozen, name);
+        }
+        drop(frozen);
         self.refresh_write_stall_timing();
         self.wake_write_stall_waiters();
         self.complete_flush_waiters(cf_id);
