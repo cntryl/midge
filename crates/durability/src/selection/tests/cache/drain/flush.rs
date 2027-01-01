@@ -821,3 +821,70 @@ fn should_keep_the_lease_when_a_flush_reads_more_wal_than_one_ttl_allows() -> Mi
     drop(worker);
     owner.release(&deadline)
 }
+
+/// Once the control write selects a table, a shortage must not turn the
+/// publication into an unresolved one: that ends the writer.
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_keep_the_writer_when_memory_runs_out_right_after_a_flush_is_selected() -> MidgeResult<()>
+{
+    const SELECTED: &str = "midge::selection::after_control_put";
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let cloud = SimulatedObjectStore::versioned(Schedule::Eager);
+    let edits = ResourceBudget::new(1024 * 1024);
+    let store = control(&cloud, &SimulatedClock::new()).with_catalog_budget(&edits);
+    let deadline = OperationDeadline::from_budget(DEFAULT_STORAGE_IO_TIMEOUT);
+    let memory = ResourceBudget::new(1024 * 1024);
+    let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline)?;
+    let worker = writer
+        .start_cache(fs.clone(), [8; 16])?
+        .into_writer(memory.clone())?;
+    append_one(worker.as_ref(), 1);
+    writer.drain_cache(&memory, &deadline)?;
+    let installed = writer.read_selection()?;
+    let owner = writer.into_cache_owner(memory.clone(), DEFAULT_STORAGE_IO_TIMEOUT)?;
+    let source = Arc::new(SkipListMemtable::new());
+    source.put_with_seq(b"key".to_vec(), Vec::new(), 2, None)?;
+    let task = CloudFlush {
+        installed,
+        fs,
+        family: 0,
+        through: 3,
+        memtable: source,
+        page_bytes: 4096,
+        compression: CompressionPolicy::None,
+    };
+    let held = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (budget, holder) = (edits.clone(), held.clone());
+    fail::cfg_callback(SELECTED, move || {
+        let free = budget.limit() - budget.used();
+        holder
+            .lock()
+            .extend(budget.reserve(free, "everything that is left"));
+    })
+    .unwrap();
+
+    // Act
+    let flushed = owner.flush_handle().publish(task, &memory, &deadline);
+    fail::remove(SELECTED);
+    held.lock().clear();
+    append_one(worker.as_ref(), 4);
+    let sealed = owner
+        .seal(None)
+        .and_then(|sealed| sealed.recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT).unwrap());
+
+    // Assert
+    let (selected, _) = flushed?;
+    assert_eq!(selected.catalog().family_frontier(0)?, 3);
+    sealed?
+        .publication
+        .recv_timeout(DEFAULT_STORAGE_IO_TIMEOUT)
+        .unwrap()?;
+    drop((selected, worker));
+    owner.release(&deadline)?;
+    assert_eq!(edits.used(), 0);
+    Ok(())
+}

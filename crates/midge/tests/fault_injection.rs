@@ -62,6 +62,9 @@ mod lease_loss_release;
 #[path = "fault_injection/overlapped_sync.rs"]
 mod overlapped_sync;
 
+#[path = "fault_injection/wal_upload_memory.rs"]
+mod wal_upload_memory;
+
 #[path = "fault_injection/validation_during_publication.rs"]
 mod validation_during_publication;
 

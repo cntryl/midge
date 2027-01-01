@@ -139,6 +139,10 @@ struct PipelineCoordination {
     wal_transition: crate::runtime::wal_transition::WalTransitionProtocol,
     pending_cloud_seal: Option<cloud_integration::sealing::PendingCloudSeal>,
     selected_publication: Option<cloud_integration::sealing::SelectedPublication>,
+    /// The newest segments sealed behind `selected_publication`.
+    private_cut: Option<cloud_integration::sealing::SealedBehind>,
+    /// The newest sealed segment that the WAL's own memory cannot upload.
+    oversized_segment: Option<u64>,
     flush_worker_result_rx: crossbeam::channel::Receiver<FlushWorkerResult>,
     deferred_flush_results: std::collections::VecDeque<FlushWorkerResult>,
     /// Commits of each WAL segment, linked to the span that publishes it.
@@ -315,6 +319,8 @@ impl EventLoop {
                 wal_transition: crate::runtime::wal_transition::WalTransitionProtocol::new(),
                 pending_cloud_seal: None,
                 selected_publication: None,
+                private_cut: None,
+                oversized_segment: None,
                 flush_worker_result_rx,
                 deferred_flush_results: std::collections::VecDeque::new(),
                 commit_links: SegmentCommitLinks::default(),

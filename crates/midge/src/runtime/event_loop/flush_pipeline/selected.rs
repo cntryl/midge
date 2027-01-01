@@ -254,7 +254,7 @@ impl EventLoop {
         let bytes = match selected {
             FlushSelection::Local(receipt) => {
                 self.settle_buffered_seal()?;
-                let budget = self.state.local_view_budget()?;
+                let budget = self.state.published_view_budget()?;
                 self.state
                     .install_local_publication(receipt.selection, &budget, &receipt.pins)?;
                 selected_bytes

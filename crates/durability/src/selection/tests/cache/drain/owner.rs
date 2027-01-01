@@ -411,10 +411,15 @@ fn should_retry_every_unpublished_segment_when_the_upload_pool_recovers() -> Mid
 
     // Act
     let first = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
-    let denied = first.publication.recv_timeout(TIMEOUT).unwrap();
+    while !owner.retrying_upload() && !deadline.is_expired() {
+        std::thread::yield_now();
+    }
+    let retrying = owner.retrying_upload();
+    let unpublished = first.publication.try_recv();
     let after_refusal = store.read(&deadline)?;
     append_one(worker.as_ref(), 4);
     drop(held);
+    let recovered_first = first.publication.recv_timeout(TIMEOUT).unwrap()?;
     let second = owner.seal(None)?.recv_timeout(TIMEOUT).unwrap()?;
     let committed = second.publication.recv_timeout(TIMEOUT).unwrap()?;
     drop(worker);
@@ -427,7 +432,10 @@ fn should_retry_every_unpublished_segment_when_the_upload_pool_recovers() -> Mid
 
     // Assert
     assert_eq!(first.next.through, 3);
-    assert!(matches!(denied, Err(MidgeError::ResourceLimit(_))));
+    assert!(retrying, "the refused cut must stay with its owner");
+    assert!(unpublished.is_err(), "a refused cut must not be published");
+    assert_eq!(recovered_first.next, first.next);
+    assert_eq!(recovered_first.tip.unwrap().last_sequence, 3);
     assert_eq!(after_refusal, original);
     assert_eq!(second.next.through, 6);
     assert_eq!(committed.next, second.next);

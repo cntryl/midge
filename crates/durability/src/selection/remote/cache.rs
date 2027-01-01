@@ -357,6 +357,7 @@ impl Writer {
             // update may have occurred after the local selector changed.
             if !matches!(error, MidgeError::WriteStall(_)) {
                 self.fenced = true;
+                self.loss = Some(format!("private cache update failed: {error}"));
                 if let Some(cache) = &self.cache {
                     cache.fence();
                 }

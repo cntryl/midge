@@ -177,6 +177,40 @@ impl DurabilityCoordinator {
         }
     }
 
+    /// Whether the open segment stays below its seal size with `bytes`.
+    pub(crate) fn segment_has_room(&self, bytes: usize) -> bool {
+        !self.is_cloud_async || bytes < self.cloud_runtime_policy.wal_seal.min_segment_bytes
+    }
+
+    /// Whether the open segment should be sealed although an earlier one is
+    /// still being published. Only size counts: each seal costs a history
+    /// entry, and time alone makes no segment harder to upload.
+    pub(crate) fn should_seal_behind_publication(&self, bytes_buffered: usize) -> bool {
+        self.is_cloud_async
+            && bytes_buffered >= self.cloud_runtime_policy.wal_seal.min_segment_bytes
+            && (!self.cloud_seal_retry_needed || self.cloud_seal_retry_due())
+    }
+
+    /// The sealed segments through `segment`, oldest first.
+    pub(crate) fn inflight_through(
+        &self,
+        segment: u64,
+    ) -> Vec<cntryl_midge_durability::wal::publish::OwedSegment> {
+        let mut owed: Vec<_> = self
+            .inflight
+            .iter()
+            .filter(|(&segment_id, _)| segment_id <= segment)
+            .map(
+                |(&segment_id, info)| cntryl_midge_durability::wal::publish::OwedSegment {
+                    segment_id,
+                    max_sequence: info.max_sequence,
+                },
+            )
+            .collect();
+        owed.sort_unstable_by_key(|owed| owed.segment_id);
+        owed
+    }
+
     /// Queue a waiter for later completion.
     pub fn queue_waiter(&self, waiter: DurabilityWaiter) {
         if let Some(waiters) = &self.waiters {

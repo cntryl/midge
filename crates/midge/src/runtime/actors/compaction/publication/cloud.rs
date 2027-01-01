@@ -86,7 +86,7 @@ impl CloudPublication {
                     selected,
                     token.cf_id,
                     &previous,
-                    &memory.foreground,
+                    &memory.foreground.committed(),
                 )
             } else {
                 PreparedCloudView::open(

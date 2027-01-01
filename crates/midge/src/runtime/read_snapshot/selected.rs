@@ -257,7 +257,7 @@ impl SelectedTables {
             catalog,
             family,
             0,
-            &memory.foreground,
+            &memory.foreground.committed(),
             Some(memory),
             None,
             |_, _| {
@@ -409,17 +409,22 @@ impl SelectedTables {
             Ok(())
         };
         check()?;
-        let pinned = if let Some((view, old)) = previous {
+        // With a previous view, this one shows a publication that is already
+        // selected, and a shortage of memory must not hide it.
+        let (pinned, budget) = if let Some((view, old)) = previous {
             check_read_authority(old, selected)?;
-            Pinned::new(view, old.catalog())
+            (
+                Pinned::new(view, old.catalog()),
+                memory.foreground.committed(),
+            )
         } else {
-            None
+            (None, memory.foreground.clone())
         };
         let view = Self::open_pinned(
             selected.catalog(),
             family,
             replayed_through,
-            &memory.foreground,
+            &budget,
             Some(memory),
             pinned.as_ref(),
             |table, _| selected.pin(table.id(), fs.clone(), deadline),
@@ -467,12 +472,20 @@ impl SelectedTables {
                 (Cow::Borrowed(file), pin, None)
             } else {
                 let pin = pin(table, &memory)?;
-                let reader = pin.reader(memory.clone())?;
-                (
-                    Cow::Owned(file_meta(&name, family, level, &reader)?),
-                    pin,
-                    Some(reader),
-                )
+                match pin.reader(memory.clone()) {
+                    // Only the bounds are needed to show a table that is
+                    // already published. Its reader opens on the first lookup.
+                    Err(MidgeError::ResourceLimit(_)) if budget.is_committed() => {
+                        let reader = pin.reader(budget.clone().into())?;
+                        let file = file_meta(&name, family, level, &reader)?;
+                        (Cow::Owned(file), pin, None)
+                    }
+                    reader => {
+                        let reader = reader?;
+                        let file = file_meta(&name, family, level, &reader)?;
+                        (Cow::Owned(file), pin, Some(reader))
+                    }
+                }
             };
             // The reader slot, immutable FileMeta and GC pin set each own a name.
             let key = |key: &Option<Vec<u8>>| key.as_ref().map_or(0, Vec::len);

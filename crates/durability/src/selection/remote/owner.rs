@@ -13,10 +13,10 @@ use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_core::telemetry::{CommitLinks, CounterSink};
-use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
+use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Weak,
+    Arc, OnceLock, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,7 +39,44 @@ pub struct PrivateSeal {
     pub publication: Receiver<MidgeResult<CacheBarrier>>,
 }
 
+/// Segments sealed in the private log while an earlier publication was still
+/// pending. The cut stays publishable after later appends and seals, and the
+/// newest one covers every older one.
+#[derive(Clone)]
+pub struct PrivateCut(super::CacheCut);
+
+impl PrivateCut {
+    #[must_use]
+    pub fn next(&self) -> SelectedWalPrefix {
+        self.0.next()
+    }
+}
+
+/// The receipt of [`CacheOwner::seal_private`].
+pub struct PrivateCutReceipt(Receiver<MidgeResult<super::CacheCut>>);
+
+impl PrivateCutReceipt {
+    /// # Errors
+    /// Reports a receipt that is not there yet or can never arrive.
+    pub fn try_recv(&self) -> Result<MidgeResult<PrivateCut>, TryRecvError> {
+        self.0.try_recv().map(|cut| cut.map(PrivateCut))
+    }
+
+    /// Wake `select` when the receipt arrives.
+    pub fn register<'a>(&'a self, select: &mut crossbeam::channel::Select<'a>) {
+        select.recv(&self.0);
+    }
+}
+
+/// The traced commits of each sealed segment.
+pub type SegmentCommits = Vec<(u64, Arc<CommitLinks>)>;
+
 enum Command {
+    Publish(
+        Box<PrivateCut>,
+        SegmentCommits,
+        Sender<MidgeResult<CacheBarrier>>,
+    ),
     Seal(Option<Arc<CommitLinks>>, Sender<MidgeResult<PrivateSeal>>),
     Inspect(
         Box<CloudCheckpoint>,
@@ -49,9 +86,14 @@ enum Command {
     Backup(Box<BackupCapture>, Sender<MidgeResult<CloudBackupCut>>),
     Family(FamilyEdit, Sender<MidgeResult<Arc<CloudSelection>>>),
     ReadFlush(Box<flush::ReadRequest>, Sender<MidgeResult<flush::Read>>),
-    Flush(Box<flush::Checked>, Sender<MidgeResult<flush::Receipt>>),
+    Flush(
+        Box<flush::Checked>,
+        tables::Turn,
+        Sender<MidgeResult<flush::Receipt>>,
+    ),
     Compact(
         Box<compaction::Staged>,
+        tables::Turn,
         Sender<MidgeResult<Arc<CloudSelection>>>,
     ),
     Reserve {
@@ -87,7 +129,11 @@ impl CloudReadLease {
     /// Refuses a stopped owner and an expired or fenced cache grant.
     pub fn check(&self) -> MidgeResult<()> {
         let owner = self.0.upgrade().ok_or_else(stopped)?;
-        owner.authority.upgrade().ok_or_else(stopped)?.check()
+        owner
+            .authority
+            .upgrade()
+            .ok_or_else(|| owner.stopped())?
+            .check()
     }
 }
 
@@ -98,6 +144,8 @@ struct Mailbox {
     namespace: Identity,
     database: Identity,
     requests: Sender<Command>,
+    /// Why the control worker ended, once it lost its authority.
+    lost: Arc<OnceLock<String>>,
 }
 
 impl Drop for CacheOwner {
@@ -155,6 +203,35 @@ impl CacheOwner {
         commits: Option<Arc<CommitLinks>>,
     ) -> MidgeResult<Receiver<MidgeResult<PrivateSeal>>> {
         self.submit(|reply| Command::Seal(commits, reply))
+    }
+
+    /// Seal the open segment in the private log alone, so that it cannot grow
+    /// while an earlier publication is pending. [`Self::publish`] the newest
+    /// cut when that publication is complete.
+    ///
+    /// # Errors
+    /// Refuses a stopped owner or a busy journal before admission. The
+    /// receipt reports `Busy` if the segment stayed open and can be sealed
+    /// later.
+    pub fn seal_private(&self, timeout: Duration) -> MidgeResult<PrivateCutReceipt> {
+        let owner = self.mailbox.as_ref().ok_or_else(stopped)?;
+        let cache = owner.authority.upgrade().ok_or_else(stopped)?;
+        cache.check()?;
+        let worker = cache.worker.get().ok_or_else(stopped)?;
+        worker.submit_seal(timeout).map(PrivateCutReceipt)
+    }
+
+    /// Publish every segment through `cut` in order. Each upload links to its
+    /// own entry of `commits`.
+    ///
+    /// # Errors
+    /// Refuses a closed owner or a full control queue before admission.
+    pub fn publish(
+        &self,
+        cut: PrivateCut,
+        commits: SegmentCommits,
+    ) -> MidgeResult<Receiver<MidgeResult<CacheBarrier>>> {
+        self.submit(|reply| Command::Publish(Box::new(cut), commits, reply))
     }
 
     /// Where uploads of the control, WAL and table stores are counted.
@@ -254,10 +331,16 @@ fn stopped() -> MidgeError {
 }
 
 impl Mailbox {
+    fn stopped(&self) -> MidgeError {
+        match self.lost.get() {
+            Some(reason) => MidgeError::Fenced(format!("cloud control worker stopped: {reason}")),
+            None => stopped(),
+        }
+    }
+
     fn check(&self, fs: &Arc<dyn Fs>, epoch: u64) -> MidgeResult<()> {
-        let cache = self
-            .authority
-            .upgrade()
+        let cache = self.authority.upgrade().ok_or_else(|| self.stopped())?;
+        let cache = Some(cache)
             .filter(|cache| epoch == self.epoch && Arc::ptr_eq(&cache.fs, fs))
             .ok_or_else(|| MidgeError::Fenced("foreign private cache".into()))?;
         cache.check()?;
@@ -277,7 +360,7 @@ impl Mailbox {
             .try_send(command(response))
             .map_err(|error| match error {
                 TrySendError::Full(_) => MidgeError::Busy("cloud control queue full".into()),
-                TrySendError::Disconnected(_) => stopped(),
+                TrySendError::Disconnected(_) => self.stopped(),
             })?;
         Ok(receipt)
     }
@@ -371,6 +454,7 @@ impl Writer {
                 .ok_or_else(|| MidgeError::Fenced("no private WAL cache".into()))?,
         );
         let (requests, receiver) = bounded(1);
+        let lost = Arc::new(OnceLock::new());
         let mailbox = Arc::new(Mailbox {
             authority,
             epoch,
@@ -378,6 +462,7 @@ impl Writer {
             namespace: self.current.namespace,
             database: self.selected.database,
             requests,
+            lost: lost.clone(),
         });
         let (uploads, work) = bounded::<Body>(1);
         let gate = cntryl_midge_core::failpoints::worker_gate();
@@ -403,6 +488,7 @@ impl Writer {
                         uploads,
                         timeout,
                         retrying: status,
+                        lost,
                     }
                     .run(&receiver);
                 });
@@ -427,11 +513,32 @@ struct Body {
 struct PendingCut {
     cut: super::CacheCut,
     // Telemetry only. Kept with the cut so a retry links to the same commits.
-    commits: Option<Arc<CommitLinks>>,
+    commits: SegmentCommits,
     completed: Sender<MidgeResult<CacheBarrier>>,
     failures: u32,
     pressure_failures: u32,
     due: Instant,
+    /// A segment was just published and more are owed. One waiting request
+    /// goes first, so neither side can starve the other.
+    yielding: bool,
+}
+
+impl PendingCut {
+    fn new(
+        cut: super::CacheCut,
+        commits: SegmentCommits,
+        completed: Sender<MidgeResult<CacheBarrier>>,
+    ) -> Self {
+        Self {
+            cut,
+            commits,
+            completed,
+            failures: 0,
+            pressure_failures: 0,
+            due: Instant::now(),
+            yielding: false,
+        }
+    }
 }
 
 impl Command {
@@ -445,6 +552,9 @@ impl Command {
             | Self::Compact(..)
             | Self::Reserve { .. }) => return Some(work),
             Self::Seal(_, reply) => {
+                let _ = reply.send(Err(busy));
+            }
+            Self::Publish(_, _, reply) => {
                 let _ = reply.send(Err(busy));
             }
             Self::Inspect(_, _, reply) => {
@@ -472,23 +582,21 @@ struct Coordinator {
     uploads: Sender<Body>,
     timeout: Duration,
     retrying: Arc<AtomicBool>,
+    lost: Arc<OnceLock<String>>,
 }
 
 impl Coordinator {
     fn run(mut self, requests: &Receiver<Command>) {
         let mut pending: Option<PendingCut> = None;
-        loop {
-            let due = pending
-                .as_ref()
-                .map(|cut| cut.due)
-                .or_else(|| self.writer.retirement.wake());
-            let Ok(request) = self.writer.receive_until(requests, self.timeout, due) else {
-                break;
+        let ended = loop {
+            let request = match self.next_request(requests, pending.as_mut()) {
+                Ok(request) => request,
+                Err(error) => break error,
             };
             let deadline = OperationDeadline::from_budget(self.timeout);
             let Some(request) = request else {
                 if let Some(cut) = pending.take() {
-                    pending = self.attempt(cut, &deadline);
+                    pending = self.attempt(cut);
                 } else {
                     self.writer.reclaim_due(&deadline);
                 }
@@ -505,6 +613,9 @@ impl Coordinator {
             match request {
                 Command::Seal(commits, reply) => {
                     pending = self.seal(commits, &reply, &deadline);
+                }
+                Command::Publish(cut, commits, completed) => {
+                    pending = self.attempt(PendingCut::new(cut.0, commits, completed));
                 }
                 Command::Inspect(checkpoint, memory, reply) => {
                     let deadline = deadline.earlier(checkpoint.deadline);
@@ -527,11 +638,13 @@ impl Coordinator {
                     let result = self.writer.read_flush(&request, deadline);
                     let _ = reply.send(result);
                 }
-                Command::Flush(staged, reply) => {
+                Command::Flush(_, turn, _) if !turn.start() => {}
+                Command::Flush(staged, _, reply) => {
                     let result = self.writer.publish_flush(*staged, deadline);
                     let _ = reply.send(result);
                 }
-                Command::Compact(staged, reply) => {
+                Command::Compact(_, turn, _) if !turn.start() => {}
+                Command::Compact(staged, _, reply) => {
                     let result = self.writer.publish_compaction(&staged, deadline);
                     drop(staged);
                     let _ = reply.send(result);
@@ -562,11 +675,36 @@ impl Coordinator {
                     return;
                 }
             }
-        }
-        // A deliberate release or handoff returned above. A disconnected
+        };
+        self.report_loss(&ended);
+    }
+
+    /// The next request, or `None` when the pending cut or a retirement is due.
+    fn next_request(
+        &mut self,
+        requests: &Receiver<Command>,
+        pending: Option<&mut PendingCut>,
+    ) -> MidgeResult<Option<Command>> {
+        let due = match pending {
+            Some(cut) => {
+                if std::mem::take(&mut cut.yielding) {
+                    return self.writer.receive_ready(requests);
+                }
+                Some(cut.due)
+            }
+            None => self.writer.retirement.wake(),
+        };
+        self.writer.receive_until(requests, self.timeout, due)
+    }
+
+    fn report_loss(&mut self, ended: &MidgeError) {
+        // A deliberate release or handoff never gets here. A disconnected
         // owner with a healthy lease needs no notification. Fence all cache
         // users before invoking the single notification for a lost grant.
         if self.writer.check().is_err() {
+            let reason = self.writer.loss.take().unwrap_or_else(|| ended.to_string());
+            ::tracing::error!(%reason, "the cloud writer lost its authority");
+            let _ = self.lost.set(reason);
             if let Some(cache) = &self.writer.cache {
                 cache.fence();
             }
@@ -594,72 +732,62 @@ impl Coordinator {
             next: cut.next(),
             publication,
         }));
+        let commits = cut.sealed_segment().zip(commits).into_iter().collect();
         // Even a departed waiter cannot cancel the already admitted cut.
-        self.attempt(
-            PendingCut {
-                cut,
-                commits,
-                completed,
-                failures: 0,
-                pressure_failures: 0,
-                due: Instant::now(),
-            },
-            deadline,
-        )
+        self.attempt(PendingCut::new(cut, commits, completed))
     }
 
-    fn attempt(
-        &mut self,
-        mut pending: PendingCut,
-        deadline: &OperationDeadline,
-    ) -> Option<PendingCut> {
+    fn attempt(&mut self, mut pending: PendingCut) -> Option<PendingCut> {
         let mut retryable_upload = false;
         let mut retryable_pressure = false;
-        let result = self
-            .writer
-            .drive_publication(&pending.cut, deadline, |writer, upload| {
-                // The cut can also owe older segments, recovered from a
-                // previous process. No traced commit is in those.
-                let commits = pending
-                    .commits
-                    .clone()
-                    .filter(|_| pending.cut.sealed_segment() == Some(upload.segment()));
-                let (reply, receipt) = bounded(1);
-                self.uploads
-                    .send(Body {
-                        upload,
-                        deadline: *deadline,
-                        commits,
-                        reply,
-                    })
-                    .map_err(|_| MidgeError::Fenced("cloud upload worker stopped".into()))?;
-                // This closure only writes immutable bytes. Every later
-                // attempt rechecks the exact predecessor, digest and pin.
-                // Control submission and lost authority never enter retry.
-                let staged = writer
-                    .receive_until(&receipt, self.timeout, None)?
-                    .ok_or_else(stopped)?;
-                // After successful staging the writer may submit a control
-                // mutation. A deadline there has an uncertain outcome.
-                if staged.is_ok() {
-                    pending.pressure_failures = 0;
-                    self.retrying.store(false, Ordering::Release);
-                }
-                retryable_upload = matches!(
-                    staged,
-                    Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
-                );
-                retryable_pressure = staged.as_ref().is_err_and(|error| {
-                    // Back off only for a staging refusal that can fit when
-                    // other work releases memory. Bound this separately from
-                    // provider recovery so permanent pressure still surfaces.
-                    matches!(error, MidgeError::ResourceLimit(_))
-                        && !ResourceBudget::is_capacity_refusal(error)
-                        && pending.pressure_failures
-                            < cntryl_midge_storage::cloud::CloudRetryPolicy::default().max_retries
+        let timeout = self.timeout;
+        let step_deadline = || OperationDeadline::from_budget(timeout);
+        let result =
+            self.writer
+                .publish_next(&pending.cut, step_deadline, |writer, upload, deadline| {
+                    // The cut can also owe older segments, recovered from a
+                    // previous process. No traced commit is in those.
+                    let commits = pending
+                        .commits
+                        .iter()
+                        .find(|(segment, _)| *segment == upload.segment())
+                        .map(|(_, commits)| commits.clone());
+                    let (reply, receipt) = bounded(1);
+                    self.uploads
+                        .send(Body {
+                            upload,
+                            deadline: *deadline,
+                            commits,
+                            reply,
+                        })
+                        .map_err(|_| MidgeError::Fenced("cloud upload worker stopped".into()))?;
+                    // This closure only writes immutable bytes. Every later
+                    // attempt rechecks the exact predecessor, digest and pin.
+                    // Control submission and lost authority never enter retry.
+                    let staged = writer
+                        .receive_until(&receipt, self.timeout, None)?
+                        .ok_or_else(stopped)?;
+                    // After successful staging the writer may submit a control
+                    // mutation. A deadline there has an uncertain outcome.
+                    if staged.is_ok() {
+                        pending.pressure_failures = 0;
+                        self.retrying.store(false, Ordering::Release);
+                    }
+                    retryable_upload = matches!(
+                        staged,
+                        Err(MidgeError::OutcomeUnknown(_) | MidgeError::Timeout(_))
+                    );
+                    retryable_pressure = staged.as_ref().is_err_and(|error| {
+                        // Back off for a staging refusal that can fit when other
+                        // work releases memory, for as long as that takes: giving
+                        // up would stop the WAL until a restart. Writers wait or
+                        // are refused meanwhile, as in a provider outage. A body
+                        // that can never fit still surfaces.
+                        matches!(error, MidgeError::ResourceLimit(_))
+                            && !ResourceBudget::is_capacity_refusal(error)
+                    });
+                    staged
                 });
-                staged
-            });
         // An unresolved control change fences the writer. Otherwise nothing
         // uncertain was submitted, and the same cut can be published later.
         retryable_upload |=
@@ -674,9 +802,23 @@ impl Coordinator {
                 &mut pending.failures
             };
             *failures = failures.saturating_add(1);
+            // 1, 2, 4, 8 and so on: a refusal that never clears stays visible.
+            if let (true, Err(error)) = (failures.is_power_of_two(), &result) {
+                ::tracing::warn!(%error, attempts = *failures, "the cloud WAL upload is delayed");
+            }
             pending.due = Instant::now() + policy.delay_after(*failures);
             return Some(pending);
         }
+        let result = match result {
+            Ok(None) => {
+                pending.failures = 0;
+                pending.due = Instant::now();
+                pending.yielding = true;
+                return Some(pending);
+            }
+            Ok(Some(barrier)) => Ok(barrier),
+            Err(error) => Err(error),
+        };
         let _ = pending.completed.send(result);
         None
     }
@@ -719,6 +861,18 @@ impl Writer {
             let _ = worker.join();
             result?.ok_or_else(stopped)?
         })
+    }
+
+    /// A request that is already waiting, without waiting for one.
+    fn receive_ready<T>(&mut self, source: &Receiver<T>) -> MidgeResult<Option<T>> {
+        self.check()?;
+        match source.try_recv() {
+            Ok(value) => Ok(Some(value)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                Err(MidgeError::Fenced("cloud worker disconnected".into()))
+            }
+        }
     }
 
     // Apply the same heartbeat policy while idle and while a body is in flight.
