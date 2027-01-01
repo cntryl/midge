@@ -2,7 +2,7 @@
 //! `Engine::cloud_durable_sequence`, and `Engine::wait_cloud_durable`.
 //!
 //! The crash matrix in `docs/user-guides/transaction-durability-contract.md`
-//! is exercised with the in-memory object-store simulator: a `cloud_async()`
+//! is exercised with the in-memory object-store simulator: a `buffered()`
 //! write is visible at once, becomes cloud durable only when its upload lands,
 //! and survives loss of the local cache only after that.
 use cntryl_midge::__internal::simulation::{
@@ -681,7 +681,7 @@ fn should_recover_a_compressible_entry_at_the_size_limit_when_the_cache_is_lost(
         .expect("shutdown");
 }
 
-/// `cloud_strict()` commit that only asserts that `key` still has its value.
+/// `strict()` commit that only asserts that `key` still has its value.
 fn assert_one(engine: &Engine, cf_id: u32, key: &[u8]) -> Result<(), MidgeError> {
     let mut check = engine
         .begin_tx(cf_id, TransactionMode::ReadWrite)

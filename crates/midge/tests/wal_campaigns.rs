@@ -306,14 +306,14 @@ fn should_not_resurrect_flushed_delete_when_power_loss_drops_its_wal_record() {
 }
 
 #[test]
-fn should_recover_async_cloud_acknowledgement_from_the_same_cache_after_power_loss() {
+fn should_recover_a_cache_synced_commit_when_power_loss_precedes_its_upload() {
     let _campaign_guard = campaign_test_guard();
     // Arrange
     let mut campaign = Campaign::new(Config::cloud(Mode::ProviderCloud), 0);
     campaign.recover(Stop::Clean).expect("first open");
     assert!(campaign
-        .write(0, 1, false, Durability::Buffered)
-        .expect("cloud_async commit"));
+        .write(0, 1, false, Durability::CacheSynced)
+        .expect("cache-synced commit"));
 
     // Act
     campaign.lose_power_with(|_| 0);
@@ -324,7 +324,7 @@ fn should_recover_async_cloud_acknowledgement_from_the_same_cache_after_power_lo
     // Assert
     assert!(
         campaign.served(&(DEFAULT.to_string(), vec![1])),
-        "lost cloud_async success"
+        "lost a commit that the cache had synced"
     );
 }
 
@@ -420,8 +420,8 @@ fn should_keep_earlier_writes_when_a_segment_exhausts_its_upload_attempts() {
         assert!(
             campaign
                 .write(0, key, false, Durability::Buffered)
-                .expect("cloud_async admission"),
-            "every seeded cloud_async write must be acknowledged"
+                .expect("buffered admission"),
+            "every seeded buffered write must be acknowledged"
         );
     }
 

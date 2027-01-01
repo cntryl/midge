@@ -210,6 +210,7 @@ impl Durability {
         match self {
             Self::Sync => WriteOptions::strict(),
             Self::Buffered => WriteOptions::buffered(),
+            Self::CacheSynced => WriteOptions::cache_synced_for_testing(),
             Self::BestEffort => WriteOptions::best_effort(),
         }
     }
