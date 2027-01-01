@@ -374,6 +374,10 @@ fn objects_under(
 fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> MidgeResult<()> {
     use std::sync::{mpsc, Mutex};
 
+    // The backup's own limit runs while the test holds it and commits, so it
+    // must outlast a slow disk. It only ends a hang.
+    const HELD: Duration = Duration::from_mins(5);
+
     // Arrange: fewer pages than one sweep batch are retired before the capture.
     let _scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;
@@ -391,14 +395,14 @@ fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> Mid
     fail::cfg_callback("midge::backup::before_cloud_copy", move || {
         paused.send(()).expect("test waits");
         // A dropped sender also releases the copy.
-        let _ = resumed.lock().expect("resume").recv_timeout(TIMEOUT);
+        let _ = resumed.lock().expect("resume").recv_timeout(HELD);
     })
     .expect("pause the copy");
     let artifact = directory.path().join("backup");
 
     // Act
     let backup = std::thread::scope(|scope| {
-        let backup = scope.spawn(|| engine.backup_to(&artifact, TIMEOUT));
+        let backup = scope.spawn(|| engine.backup_to(&artifact, HELD));
         let resume = resume;
         pause.recv_timeout(TIMEOUT).expect("copy started");
         let captured = objects_under(&source, "HISTORY-");
