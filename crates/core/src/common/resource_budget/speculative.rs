@@ -74,6 +74,7 @@ impl ResourceBudget {
         let pool = if let Some(inner) = state.pool.upgrade() {
             ResourceBudget {
                 inner,
+                committed: false,
                 report_contention: false,
                 read_ahead_scope: Scope::Window,
                 owner: self.owner,

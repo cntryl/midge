@@ -267,8 +267,8 @@ impl RuntimeDiagnostics {
 
     pub(crate) fn record_ingest_hint_pressure(&self, mask: u8) {
         use crate::runtime::write_admission::{
-            PRESSURE_CLOUD_CAPACITY, PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
-            PRESSURE_RUNTIME,
+            PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_WAL, PRESSURE_COMPACTION_DEBT, PRESSURE_L0,
+            PRESSURE_MEMORY, PRESSURE_RUNTIME,
         };
         self.record_write_admission_rejection(WriteAdmissionRejection::IngestHint);
         if mask == 0 {
@@ -282,7 +282,7 @@ impl RuntimeDiagnostics {
             (PRESSURE_L0, WriteAdmissionRejection::HintL0),
             (PRESSURE_MEMORY, WriteAdmissionRejection::HintMemory),
             (
-                PRESSURE_CLOUD_CAPACITY,
+                PRESSURE_CLOUD_CAPACITY | PRESSURE_CLOUD_WAL,
                 WriteAdmissionRejection::HintUploadStalled,
             ),
         ] {

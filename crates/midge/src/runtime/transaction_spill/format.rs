@@ -467,6 +467,11 @@ pub(super) fn write_run_with_reader_cache(
         path,
         range_path,
         record_count: ops.len(),
+        max_key_bytes: ops
+            .iter()
+            .map(|entry| op_primary_key_bytes(&entry.op).len())
+            .max()
+            .unwrap_or(0),
         max_operation_bytes: ops
             .iter()
             .map(|entry| op_heap_bytes(&entry.op))

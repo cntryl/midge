@@ -62,6 +62,7 @@ pub(super) struct CacheAuthority {
 
 /// Immutable private selection from one ordered worker barrier. This receipt
 /// permits local appends on the successor. Remote coverage is still pending.
+#[derive(Clone)]
 pub(super) struct CacheCut {
     pub(super) source: Weak<CacheAuthority>,
     pub(super) root: Root,

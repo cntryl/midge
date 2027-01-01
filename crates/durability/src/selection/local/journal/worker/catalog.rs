@@ -104,6 +104,7 @@ impl LocalSelection {
         journal: &Journal,
         deadline: OperationDeadline,
         views: Arc<Views>,
+        memory: &ResourceBudget,
     ) -> MidgeResult<Self> {
         journal.ready()?;
         let selected = &journal.selector.selected;
@@ -116,12 +117,8 @@ impl LocalSelection {
             .edit_slots()
             .saturating_add(payload)
             .saturating_add(size_of::<Self>() + size_of::<Root>());
-        let charge = journal
-            .edit_memory
-            .reserve(retained, "selected local catalog")?;
-        let _buffers = journal
-            .edit_memory
-            .reserve(payload.max(MAX_ROOT_BYTES), "local catalog verification")?;
+        let charge = memory.reserve(retained, "selected local catalog")?;
+        let _buffers = memory.reserve(payload.max(MAX_ROOT_BYTES), "local catalog verification")?;
         let fs = journal.selector.fs.clone();
         let catalog = journal.catalog.reread(fs.as_ref(), selected)?;
         check_selection(journal, deadline)?;
@@ -227,6 +224,7 @@ pub(super) enum CatalogRequest {
     Read {
         effect: PendingWriterEffect,
         deadline: OperationDeadline,
+        memory: ResourceBudget,
         response: Sender<MidgeResult<LocalSelection>>,
     },
     ReadFlush {
@@ -278,10 +276,24 @@ impl CatalogHandle {
     /// # Errors
     /// Reports admission, budget, verification, deadline and writer authority failures.
     pub fn selected(&self, timeout: Duration) -> MidgeResult<LocalSelection> {
+        self.read(timeout, self.memory.clone())
+    }
+
+    /// The selection that an edit of this caller just published. A shortage of
+    /// memory must not leave such an edit unresolved, so it is never refused.
+    ///
+    /// # Errors
+    /// Returns the other errors of [`Self::selected`].
+    pub fn published(&self, timeout: Duration) -> MidgeResult<LocalSelection> {
+        self.read(timeout, self.memory.committed())
+    }
+
+    fn read(&self, timeout: Duration, memory: ResourceBudget) -> MidgeResult<LocalSelection> {
         let deadline = OperationDeadline::from_budget(timeout);
         self.submit(deadline, |effect, response| CatalogRequest::Read {
             effect,
             deadline,
+            memory,
             response,
         })
     }
@@ -465,8 +477,12 @@ impl Worker {
         {
             return Err(MidgeError::Busy("catalog requires a WAL barrier".into()));
         }
-        let selected =
-            LocalSelection::read(self.log.journal(), deadline, self.retirement.views.clone())?;
+        let selected = LocalSelection::read(
+            self.log.journal(),
+            deadline,
+            self.retirement.views.clone(),
+            &self.log.journal().edit_memory,
+        )?;
         let check = Arc::new(FlushCheck {
             through,
             overlapped: AtomicBool::new(false),
@@ -592,6 +608,7 @@ impl Worker {
             CatalogRequest::Read {
                 effect,
                 deadline,
+                memory,
                 response,
             } => {
                 let result = with_effect(effect, || {
@@ -600,6 +617,7 @@ impl Worker {
                         self.log.journal(),
                         deadline,
                         self.retirement.views.clone(),
+                        &memory,
                     )
                 });
                 if let Ok(selected) = &result {

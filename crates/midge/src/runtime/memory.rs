@@ -10,6 +10,9 @@ use std::sync::Arc;
 pub(crate) struct EngineMemory {
     pub(crate) root: ResourceBudget,
     pub(crate) foreground: ResourceBudget,
+    /// The largest WAL segment that the memory kept free for the WAL can
+    /// always upload, whatever memtables and transactions hold.
+    pub(crate) wal_segment_limit: usize,
     pub(crate) transactions: ResourceBudget,
     pub(crate) transaction_spill: ResourceBudget,
     pub(crate) wal: ResourceBudget,
@@ -137,6 +140,9 @@ impl EngineMemory {
             ),
             root,
             foreground,
+            wal_segment_limit: cntryl_midge_durability::selection::remote::uploadable_segment_bytes(
+                wal_headroom,
+            ),
         }
     }
 

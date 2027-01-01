@@ -75,8 +75,11 @@ impl EventLoop {
         cf_id: cntryl_midge_core::types::ColumnFamilyId,
         mut visit: impl FnMut(u8) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::runtime::write_admission::PRESSURE_CLOUD_CAPACITY;
+        use crate::runtime::write_admission::{PRESSURE_CLOUD_CAPACITY, PRESSURE_CLOUD_WAL};
         self.state.visit_write_pressure(cf_id, &mut visit)?;
+        if self.cloud_wal_backlogged() {
+            visit(PRESSURE_CLOUD_WAL)?;
+        }
         if self.cloud_capacity_stalled() {
             visit(PRESSURE_CLOUD_CAPACITY)?;
         }
@@ -428,7 +431,10 @@ impl EventLoop {
     ) {
         let collect_until = explicit_collect_window.map(|window| Instant::now() + window);
 
-        while batch.handled < max && self.has_buffered_sync_room(batch.wal_bytes) {
+        while batch.handled < max
+            && self.has_buffered_sync_room(batch.wal_bytes)
+            && self.has_segment_room(batch.wal_bytes)
+        {
             // A prior progress pass may have filled the single FIFO lookahead
             // slot before dispatching the current transaction. Do not consume
             // another message until the run loop restores that request.
@@ -480,6 +486,15 @@ impl EventLoop {
                 }
             }
         }
+    }
+
+    /// A group goes into one segment. Without this, many callers at once
+    /// could make one that its upload has no memory for.
+    fn has_segment_room(&self, staged: usize) -> bool {
+        let open = self.actors.wal_actor.bytes_since_sync();
+        self.pipeline
+            .durability
+            .segment_has_room(open.saturating_add(staged))
     }
 
     fn collect_coalesced_transaction_msg(

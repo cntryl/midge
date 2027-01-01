@@ -424,8 +424,13 @@ fn should_finish_waiting_operations_when_a_batched_sync_is_held() {
         result
             .unwrap_or_else(|_| panic!("{operation} did not finish"))
             .unwrap_or_else(|error| panic!("{operation} failed: {error}"));
-        drop(engine);
         let image = database.power_loss(None);
+        // A dropped engine keeps its lease until its background teardown
+        // ends. Close it, so that the next operation can open the database.
+        if operation != "shutdown" {
+            engine.shutdown(WAIT).expect("close");
+        }
+        drop(engine);
         assert_eq!(database.recovered_keys(&image, &[&key]), [key.clone()]);
     }
 }

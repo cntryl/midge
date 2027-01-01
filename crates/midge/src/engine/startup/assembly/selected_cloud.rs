@@ -306,7 +306,7 @@ impl SelectedCloudStartup<'_> {
         let store = self
             .store
             .clone()
-            .with_catalog_budget(&memory.compaction)
+            .with_catalog_budget(&memory.flush)
             .with_acquisition_scope(scope);
         let limits = StartupWalReplay::limits(opts);
         let recovery = CloudRecoveryMemory::new(opts, limits);
