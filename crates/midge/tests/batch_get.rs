@@ -284,3 +284,40 @@ fn should_cut_a_bounded_batch_at_the_same_row_when_value_sizes_vary() -> MidgeRe
 fn scalar(tx: &Transaction, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
     keys.iter().map(|key| tx.get(key)).collect()
 }
+
+/// Small values say nothing about the size of the values after them.
+#[test]
+fn should_return_the_prefix_when_large_values_follow_small_ones_in_little_memory() -> MidgeResult<()>
+{
+    const LARGE: usize = 512 * 1024;
+    // Arrange: all the large values together exceed the memory budget.
+    let dir = tempfile::tempdir()?;
+    let engine = Engine::open(
+        OpenOptions::local(dir.path())
+            .memory_budget(cntryl_midge::MemoryBudget::Bytes(32 * 1024 * 1024))
+            .build()?,
+    )?;
+    let cf = engine.get_column_family("default").unwrap();
+    for key in 0..128_u8 {
+        let value = vec![key; if key < 16 { 1 } else { LARGE }];
+        let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
+        tx.put(vec![key], value, None)?;
+        tx.commit(WriteOptions::sync())?;
+        if key % 8 == 7 {
+            engine.flush_cf(&cf)?;
+        }
+    }
+    let keys: Vec<u8> = (0..128).collect();
+    let keys: Vec<_> = keys.chunks(1).collect();
+    let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
+
+    // Act
+    let values = tx.batch_get_bounded(&keys, 4 * LARGE)?;
+
+    // Assert: 16 small values and the large ones that fit beside them.
+    assert_eq!(values.len(), 16 + 3);
+    for (key, value) in (0_u8..).zip(&values) {
+        assert_eq!(value.as_ref().unwrap()[0], key);
+    }
+    Ok(())
+}

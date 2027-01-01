@@ -440,10 +440,10 @@ fn should_combine_provider_reads_when_a_bounded_batch_reads_neighbouring_keys() 
     let (expected, whole) = cold_read(false)?;
     let (values, bounded) = cold_read(true)?;
 
-    // Assert: groups of 1, 4 and 16 rows come before the last one.
+    // Assert: only the first group comes before the rest.
     assert_eq!(values, expected);
     assert!(whole < 10, "{whole} requests for the whole batch");
-    assert!(bounded <= whole + 3, "{bounded} against {whole} requests");
+    assert!(bounded <= whole + 1, "{bounded} against {whole} requests");
     Ok(())
 }
 

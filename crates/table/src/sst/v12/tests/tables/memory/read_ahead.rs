@@ -1,6 +1,7 @@
 use super::*;
 use crate::sst::traits::{CompactionCursors, RawSstVersionCursor};
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc;
 
 const WINDOW: usize = 512 * 1024;
@@ -192,6 +193,89 @@ fn should_keep_sharing_range_decodes_when_a_fetched_window_blocks_range_scratch(
     );
     assert_eq!(covers, [Some(1), Some(1), Some(2)]);
     assert_eq!(reader.read_counts().1, 2);
+    drop((reader, pressure));
+    assert_eq!(pool.used(), 0);
+    Ok(())
+}
+
+fn scan_bytes(reverse: bool) -> MidgeResult<u64> {
+    let pool = ResourceBudget::new(16 * WINDOW);
+    let fetched = Arc::new(AtomicU64::new(0));
+    let on_read = {
+        let fetched = Arc::clone(&fetched);
+        move |_, length| {
+            fetched.fetch_add(length, Ordering::Relaxed);
+        }
+    };
+    let reader = Reader::open(
+        Box::new(RemoteObject {
+            object: multilevel_table(),
+            retained: None,
+            on_read: Some(Box::new(on_read)),
+        }),
+        [1; 16],
+        4,
+        pool.into(),
+    )?
+    .without_cache();
+    let rows = reader
+        .state_scan(None, None, reverse, u64::MAX, 0)?
+        .try_fold(0, |rows, row| row.map(|_| rows + 1))?;
+    assert_eq!(rows, 6_000);
+    Ok(fetched.load(Ordering::Relaxed))
+}
+
+#[test]
+fn should_download_each_byte_about_once_when_a_scan_crosses_index_pages() -> MidgeResult<()> {
+    // Arrange
+    let size = multilevel_table().len().unwrap();
+
+    // Act
+    let forward = scan_bytes(false)?;
+    let reverse = scan_bytes(true)?;
+
+    // Assert
+    let most = size + WINDOW as u64;
+    assert!(forward <= most, "{forward} bytes of a {size} byte file");
+    assert!(reverse <= most, "{reverse} bytes of a {size} byte file");
+    Ok(())
+}
+
+#[test]
+fn should_give_up_the_scan_window_when_an_index_page_needs_its_memory() -> MidgeResult<()> {
+    // Arrange: once a window is fetched, nothing else fits beside it.
+    let pool = ResourceBudget::new(16 * WINDOW);
+    let pressure = Arc::new(parking_lot::Mutex::new(None));
+    let on_read = {
+        let (pool, pressure) = (pool.clone(), Arc::clone(&pressure));
+        move |_, length| {
+            let mut held = pressure.lock();
+            if length == WINDOW as u64 && held.is_none() {
+                let free = pool.limit() - pool.used();
+                *held = Some(pool.reserve(free - 16 * 1024, "concurrent read").unwrap());
+            }
+        }
+    };
+    let reader = Reader::open(
+        Box::new(RemoteObject {
+            object: multilevel_table(),
+            retained: None,
+            on_read: Some(Box::new(on_read)),
+        }),
+        [1; 16],
+        4,
+        pool.clone().into(),
+    )?
+    .without_cache();
+
+    // Act
+    let rows = reader
+        .state_scan(None, None, false, u64::MAX, 0)?
+        .try_fold(0, |rows, row| row.map(|_| rows + 1))?;
+
+    // Assert
+    assert!(pressure.lock().is_some(), "the scan must fetch a window");
+    assert_eq!(rows, 6_000);
     drop((reader, pressure));
     assert_eq!(pool.used(), 0);
     Ok(())
