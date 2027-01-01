@@ -1,4 +1,5 @@
 //! Bounded reusable compute workers. Tickets retain owned work through join.
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use crossbeam::channel::{Receiver, Sender};
 use std::sync::Arc;
@@ -43,7 +44,10 @@ impl CompactionPool {
                     }
                 })
                 .map_err(|error| {
-                    MidgeError::ResourceLimit(format!("start compaction worker: {error}"))
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::Other,
+                        format!("start compaction worker: {error}"),
+                    )
                 })?;
             pool.workers.push(worker);
         }

@@ -9,6 +9,7 @@ use super::super::state::RuntimeState;
 use crate::compaction::{Compactor, LeveledCompactionConfig};
 use crate::runtime::{next_request_id, RuntimeMsg};
 use cntryl_midge_core::codec::CompressionPolicy;
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -683,7 +684,8 @@ impl CompactionJobActor {
         plan: &crate::compaction::CompactionPlan,
     ) -> MidgeResult<()> {
         if self.compaction_running {
-            return Err(cntryl_midge_core::common::MidgeError::WriteStall(
+            return Err(cntryl_midge_core::common::MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "compaction already in progress".to_string(),
             ));
         }

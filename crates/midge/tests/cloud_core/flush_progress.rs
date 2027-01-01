@@ -33,7 +33,7 @@ fn should_retain_an_oversized_cloud_record_when_repeated_flushes_cannot_upload_i
     fn assert_size_limit(result: &MidgeResult<()>) {
         assert!(
             matches!(result, Err(cntryl_midge::MidgeError::ResourceLimit(message))
-            if message.contains("single cloud flush record")),
+            if message.message().contains("single cloud flush record")),
             "{result:?}"
         );
     }

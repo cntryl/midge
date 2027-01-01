@@ -151,8 +151,8 @@ fn retain_read_callback(
         Ok(retained) => Some(retained),
         Err(error) => {
             let error = match error {
-                cntryl_midge_core::MidgeError::ResourceLimit(message) => {
-                    CloudError::LocalReadAdmission(message)
+                cntryl_midge_core::MidgeError::ResourceLimit(limit) => {
+                    CloudError::LocalReadAdmission(Box::new(limit))
                 }
                 error => CloudError::Protocol(format!("retain cloud read completion: {error}")),
             };

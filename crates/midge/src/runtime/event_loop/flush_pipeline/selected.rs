@@ -8,6 +8,7 @@ use crate::runtime::{
     },
     event_loop::coordination::{ManifestPublicationOwner, PublicationTurn},
 };
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, Severity};
 use cntryl_midge_durability::selection::{remote::CloudFlush, table::TableId};
 
@@ -71,7 +72,10 @@ impl EventLoop {
             Ok(true) => {}
             Ok(false) => self.fail_flush_pipeline(
                 flush_id,
-                &MidgeError::WriteStall("cloud flush awaits WAL coverage".into()),
+                &MidgeError::write_stall(
+                    WriteStallReason::CloudWal,
+                    "cloud flush awaits WAL coverage".into(),
+                ),
             ),
             Err(error) => self.fail_flush_pipeline(flush_id, &error),
         }
@@ -225,10 +229,15 @@ impl EventLoop {
         selected: FlushSelection,
     ) -> MidgeResult<TableId> {
         self.validate_flush_completion(identity)?;
-        let (catalog, output) = match &selected {
-            FlushSelection::Local(receipt) => (receipt.selection.catalog(), receipt.table),
-            FlushSelection::Cloud(receipt) => (receipt.selected().catalog(), receipt.table_id()),
+        let (catalog, outputs) = match &selected {
+            FlushSelection::Local(receipt) => (receipt.selection.catalog(), vec![receipt.table]),
+            FlushSelection::Cloud(receipt) => {
+                (receipt.selected().catalog(), receipt.tables().to_vec())
+            }
         };
+        let output = *outputs
+            .last()
+            .ok_or_else(|| MidgeError::Fenced("flush without an output".into()))?;
         if output.family != identity.cf_id
             || catalog.family_frontier(identity.cf_id)? != identity.sequence
         {
@@ -264,7 +273,8 @@ impl EventLoop {
             }
         };
         self.record_published_flush(identity.flush_id, bytes);
-        self.settle_installed_flush(identity, &output.name(), bytes);
+        let names: Vec<String> = outputs.iter().map(|table| table.name()).collect();
+        self.settle_installed_flush(identity, &names, bytes);
         Ok(output)
     }
 

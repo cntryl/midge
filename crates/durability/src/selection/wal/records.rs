@@ -9,6 +9,7 @@ use crate::wal::{
     types::{WalOpKind, WalOpRole, WalRecord},
 };
 use bytes::{Buf, BufMut, Bytes};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::{
     codec::{
         compress_block, decompress_block, decompressed_len_hint, CompressionAlgo, CompressionPolicy,
@@ -68,7 +69,11 @@ fn compressed_value(row: TxnBatchEncodeRecord<'_>, data: &[u8]) -> MidgeResult<O
             return Ok(Some(encoded));
         }
     }
-    Err(MidgeError::ResourceLimit(
+    Err(MidgeError::resource_limit(
+        ResourceLimitReason::TransactionTooLarge {
+            bytes: row.key.len().saturating_add(data.len()),
+            limit: WAL_MAX_RECORD_LEN,
+        },
         "entry exceeds the selected WAL frame limit".into(),
     ))
 }
@@ -148,7 +153,8 @@ fn get_row(src: &mut Bytes, cf_id: u32, seq: u64, workspace: usize) -> MidgeResu
             return Err(invalid("oversized decoded WAL member"));
         }
         if key.len().saturating_add(size) > workspace {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "decoded WAL member exceeds recovery budget".into(),
             ));
         }
@@ -378,9 +384,12 @@ pub(in crate::selection) fn append_memory(units: &[SequencedWalUnit]) -> MidgeRe
         }
         peak = peak.max(frame.saturating_add(scratch));
     }
-    retained
-        .checked_add(peak)
-        .ok_or_else(|| MidgeError::ResourceLimit("journal memory overflow".into()))
+    retained.checked_add(peak).ok_or_else(|| {
+        MidgeError::resource_limit(
+            ResourceLimitReason::OverCapacity,
+            "journal memory overflow".into(),
+        )
+    })
 }
 
 pub(in crate::selection) fn check_unit(

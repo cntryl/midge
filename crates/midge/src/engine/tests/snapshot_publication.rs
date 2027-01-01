@@ -9,10 +9,24 @@ thread_local! {
     static PAUSE: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static PAUSE_REGISTRATION: std::cell::RefCell<Option<Pause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The armed caller stops between capturing a snapshot and registering it.
+pub(in crate::engine) fn pause_before_registration() {
+    stop_at(PAUSE_REGISTRATION.take());
+}
+
 /// Only the armed caller stops. Other writers, readers and the event loop
 /// continue through their normal paths.
 pub(in crate::engine) fn pause_caller() {
-    if let Some((entered, resume)) = PAUSE.take() {
+    stop_at(PAUSE.take());
+}
+
+fn stop_at(pause: Option<Pause>) {
+    if let Some((entered, resume)) = pause {
         entered.send(()).expect("signal paused caller");
         resume
             .recv_timeout(Duration::from_secs(10))
@@ -21,11 +35,19 @@ pub(in crate::engine) fn pause_caller() {
 }
 
 fn while_paused<T: Send>(action: impl FnOnce() -> T + Send, during: impl FnOnce()) -> T {
+    while_paused_at(&PAUSE, action, during)
+}
+
+fn while_paused_at<T: Send>(
+    point: &'static std::thread::LocalKey<std::cell::RefCell<Option<Pause>>>,
+    action: impl FnOnce() -> T + Send,
+    during: impl FnOnce(),
+) -> T {
     let (entered, reached) = crossbeam::channel::bounded(1);
     let (resume, released) = crossbeam::channel::bounded(1);
     std::thread::scope(|scope| {
         let caller = scope.spawn(move || {
-            PAUSE.replace(Some((entered, released)));
+            point.replace(Some((entered, released)));
             action()
         });
         reached
@@ -249,7 +271,10 @@ fn run_snapshot_reader(reader: &SnapshotReader<'_>) {
                     reported_rejection = true;
                 }
             }
-            Err(MidgeError::WriteStall(message)) if message == "runtime request queue is full" => {
+            Err(MidgeError::WriteStall(stall))
+                if stall.reason() == cntryl_midge_core::common::WriteStallReason::QueueFull
+                    && stall.message() == "runtime request queue is full" =>
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => panic!("unexpected snapshot capture error: {error:?}"),
@@ -507,4 +532,136 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
     drop(new_snapshot);
     drop(old_snapshot);
     engine.shutdown(Duration::from_secs(5))
+}
+
+fn local_engine(directory: &tempfile::TempDir) -> MidgeResult<Engine> {
+    Engine::open(
+        OpenOptions::local(directory.path())
+            .background_compaction(false)
+            .build()?,
+    )
+}
+
+fn put(engine: &Engine, key: &[u8], value: &[u8]) -> MidgeResult<()> {
+    let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    tx.put(key.to_vec(), value.to_vec(), None)?;
+    tx.commit(WriteOptions::buffered())
+}
+
+fn tables(directory: &tempfile::TempDir) -> std::collections::BTreeSet<std::path::PathBuf> {
+    std::fs::read_dir(directory.path())
+        .expect("database directory")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "sst"))
+        .collect()
+}
+
+#[test]
+fn should_release_the_memtable_when_a_reader_registers_after_its_flush_publishes() -> MidgeResult<()>
+{
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let engine = local_engine(&directory)?;
+    let family = engine.get_column_family("default").expect("default family");
+    put(&engine, b"k", b"value")?;
+    let pins = &engine.runtime_handle.snapshot_pins;
+    let floor = engine.runtime_handle.snapshot_cache.applied_sequence();
+    let mut switched = std::collections::BTreeSet::new();
+
+    // Act: after the capture and before the registration, the flush publishes
+    // and compaction replaces its table.
+    let reader = while_paused_at(
+        &PAUSE_REGISTRATION,
+        || engine.begin_tx(family.id(), TransactionMode::ReadOnly),
+        || {
+            engine.flush_cf(&family).expect("flush");
+            switched = tables(&directory);
+            put(&engine, b"k", b"newer").expect("overwrite");
+            engine.flush_cf(&family).expect("second flush");
+            let later: Vec<_> = tables(&directory).difference(&switched).cloned().collect();
+            assert_eq!(pins.oldest_sequence(), Some(floor), "acquiring reader");
+            engine.compact_all().expect("compact");
+            // Reclamation reports nothing; the unheld table shows it ran.
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while later.iter().any(|table| table.exists()) {
+                assert!(std::time::Instant::now() < deadline, "table was kept");
+                std::thread::yield_now();
+            }
+        },
+    )?;
+
+    // Assert
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    assert_eq!(metrics.retired_memtable_bytes, 0);
+    assert_eq!(switched.len(), 1);
+    assert!(switched.iter().all(|table| table.exists()));
+    assert_eq!(pins.oldest_sequence(), Some(floor));
+    assert_eq!(reader.get(b"k")?.as_deref(), Some(b"value".as_slice()));
+    Ok(())
+}
+
+#[test]
+fn should_finish_a_flush_when_an_acquiring_caller_needs_the_event_loop() -> MidgeResult<()> {
+    // Arrange: the sweep has a reader to switch.
+    let directory = tempfile::tempdir()?;
+    let engine = local_engine(&directory)?;
+    let family = engine.get_column_family("default").expect("default family");
+    put(&engine, b"k", b"value")?;
+    let reader = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    let floor = engine.runtime_handle.snapshot_cache.applied_sequence();
+
+    // Act: a caller holds the acquisition guard, as on a stale snapshot cache,
+    // and asks the event loop for a snapshot while the flush publishes.
+    let captured = std::thread::scope(|scope| -> MidgeResult<bool> {
+        let _acquisition = engine.runtime_handle.begin_snapshot_acquisition(floor);
+        let flush = scope.spawn(|| engine.flush_cf(&family));
+        let response = engine
+            .runtime_handle
+            .send_and_wait(RuntimeMsg::BeginTransaction {
+                request_id: next_request_id()?,
+                cf_id: family.id(),
+            })?;
+        flush.join().expect("flush thread")?;
+        Ok(matches!(
+            response,
+            RuntimeResponse::BeginTransactionResult {
+                snapshot: Some(_),
+                ..
+            }
+        ))
+    })?;
+
+    // Assert
+    assert!(captured);
+    let metrics = engine.metrics().get_runtime_metrics()?;
+    assert_eq!(metrics.retired_memtable_bytes, 0);
+    assert_eq!(reader.get(b"k")?.as_deref(), Some(b"value".as_slice()));
+    Ok(())
+}
+
+#[test]
+fn should_share_one_unopened_view_when_idle_readers_switch_together() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let engine = local_engine(&directory)?;
+    let family = engine.get_column_family("default").expect("default family");
+    put(&engine, b"older", b"value")?;
+    engine.flush_cf(&family)?;
+    put(&engine, b"k", b"value")?;
+    let first = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    let second = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+
+    // Act
+    engine.flush_cf(&family)?;
+    let switched = first.current_snapshot();
+    let idle_bytes = switched.opened_reader_bytes();
+    let shared = switched.shares_sst_view_with(&second.current_snapshot());
+    let value = first.get(b"older")?;
+
+    // Assert: nothing is open until a read, and then only for that view.
+    assert!(shared);
+    assert_eq!(idle_bytes, 0);
+    assert_eq!(value.as_deref(), Some(b"value".as_slice()));
+    assert!(switched.opened_reader_bytes() > 0);
+    Ok(())
 }

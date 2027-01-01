@@ -1,6 +1,7 @@
 //! A private seal frees the next segment for writes. Its publication is an
 //! independent obligation and cannot install a second local position.
 use super::{CloudDrain, CloudSealStage, CloudSealWaiter, EventLoop, PendingCloudSeal};
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::selection::remote::{CacheBarrier, PrivateSeal};
 use cntryl_midge_durability::wal::{publish::OwedSegment, traits::SelectedWalPrefix};
@@ -244,7 +245,8 @@ impl EventLoop {
                 || self.pipeline.memtable_apply.is_pending()
                 || self.publication.verification_barrier.is_active()
             {
-                return Err(MidgeError::WriteStall(
+                return Err(MidgeError::write_stall(
+                    WriteStallReason::Deferred,
                     "private WAL drain awaits an active commit or verification".into(),
                 ));
             }

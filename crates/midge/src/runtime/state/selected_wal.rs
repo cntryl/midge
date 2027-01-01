@@ -2,6 +2,7 @@
 //! local journal or by the cloud control worker, never by both.
 use super::{Arc, Duration, Fs, MidgeError, MidgeResult, RuntimeState, WalState};
 use cntryl_midge_core::common::resource_budget::ResourceBudget;
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_durability::selection::local::{CatalogHandle, Journal};
 use cntryl_midge_durability::selection::remote::{CacheOwner, CloudCheckpoint, CloudSelection};
 use cntryl_midge_durability::wal::syncs::{PublicationSyncSnapshot, PublicationSyncs};
@@ -42,7 +43,8 @@ impl RuntimeState {
             .keys()
             .any(|&family| self.family_awaits_flush_for_durability(family, self.applied_sequence))
         {
-            return Err(MidgeError::WriteStall(
+            return Err(MidgeError::write_stall(
+                WriteStallReason::Deferred,
                 "cloud checkpoint needs an unlogged family flush".into(),
             ));
         }

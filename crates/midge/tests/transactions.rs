@@ -6018,7 +6018,7 @@ mod transaction_spill {
 
         // Assert
         assert!(
-            matches!(blocked, Err(MidgeError::ResourceLimit(message)) if message.contains("spill WAL append workspace"))
+            matches!(blocked, Err(MidgeError::ResourceLimit(message)) if message.message().contains("spill WAL append workspace"))
         );
         assert_eq!(sequence, 0);
         resumed.unwrap();

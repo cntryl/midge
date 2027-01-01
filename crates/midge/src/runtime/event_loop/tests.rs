@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::TestRuntimeMsg;
 use crate::runtime::{state::RuntimeState, ResponseRouter};
+use cntryl_midge_core::common::ResourceLimitReason;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -2499,7 +2500,8 @@ fn should_return_exact_compaction_failure_to_compact_all_waiter(
     event_loop
         .actors
         .compaction_actor
-        .set_worker_error_for_test(cntryl_midge_core::common::MidgeError::ResourceLimit(
+        .set_worker_error_for_test(cntryl_midge_core::common::MidgeError::resource_limit(
+            ResourceLimitReason::Other,
             "compaction pool exhausted".to_string(),
         ));
     let (_msg_tx, msg_rx) = crossbeam::channel::unbounded();
@@ -2525,7 +2527,7 @@ fn should_return_exact_compaction_failure_to_compact_all_waiter(
         RuntimeResponse::Error {
             error: cntryl_midge_core::common::MidgeError::ResourceLimit(message),
             ..
-        } if message == "compaction pool exhausted"
+        } if message.message() == "compaction pool exhausted"
     ));
     assert!(has_file(&event_loop, &input_name));
     assert_eq!(

@@ -1,5 +1,51 @@
 # Migration guide
 
+## 0.12.1 to 0.13.0
+
+The database and SST formats are unchanged. The error type is not.
+
+`MidgeError::WriteStall` and `MidgeError::ResourceLimit` no longer carry a
+`String`. They carry `WriteStall` and `ResourceLimit`, which answer `reason()`,
+`family()` and `message()`. `Display` prints the same text as before. Replace
+every match on that text with a match on the reason:
+
+| 0.12.x text | Reason |
+|-------------|--------|
+| `column family N has no free L0 slot (` | `WriteStallReason::L0Slots` |
+| `write stalled for CF N` | the first cause: `MemtableMemory`, `L0Slots`, `CompactionDebt`, `LocalDisk`, or `Deferred` when none is known |
+| `memtable memory is held by retired generations` | `WriteStallReason::MemtableMemory` |
+| `transaction needs ... WAL replay bytes` | `ResourceLimitReason::TransactionTooLarge { bytes, limit }` |
+| `Resource limit: ` from a read or scan | `ResourceLimitReason::ReadMemory`, or `OverCapacity` when one read can never fit |
+
+Both reason enums are `#[non_exhaustive]`, so a match needs a wildcard arm.
+Code that builds these errors, for example in a test double, uses
+`MidgeError::write_stall(reason, message)` or
+`MidgeError::resource_limit(reason, message)`.
+
+```rust,ignore
+match tx.commit(WriteOptions::sync()) {
+    Err(MidgeError::WriteStall(stall)) if stall.reason().can_clear() => {
+        // Wait, rebuild the transaction and commit again.
+    }
+    Err(MidgeError::ResourceLimit(limit)) => match limit.reason() {
+        ResourceLimitReason::TransactionTooLarge { .. } => { /* split it */ }
+        reason if reason.can_clear() => { /* try again later */ }
+        _ => { /* change the request or the configuration */ }
+    },
+    other => other?,
+}
+```
+
+`can_clear()` says whether the same request can succeed later:
+
+- every `WriteStallReason` except `ShuttingDown`;
+- `ResourceLimitReason::Memory` and `ReadMemory`. `TransactionTooLarge`,
+  `OverCapacity`, `Exhausted` and `Other` do not pass.
+
+`MidgeError::is_definite_refusal()` is `true` for `WriteStall`,
+`ResourceLimit`, `WriteConflict`, `Busy` and `Closed`: nothing of that commit
+can apply later. `false` means only that this is not proven.
+
 ## 0.12.0 to 0.12.1
 
 Both releases use database FORMAT 12 and SST V12. For a local or cloud

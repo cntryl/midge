@@ -150,3 +150,46 @@ fn should_finish_cold_read_when_second_engine_fills_then_leaves_shared_memory() 
         }
     }
 }
+
+#[test]
+fn should_report_read_memory_when_other_work_holds_the_ceiling() {
+    // Arrange: a cold SST, and a shared ceiling that is then filled.
+    let directory = tempfile::tempdir().unwrap();
+    let shared = crate::SharedMemoryBudget::new(64 * 1024 * 1024);
+    let options = OpenOptions::local(directory.path())
+        .memory_budget(crate::MemoryBudget::Bytes(32 * 1024 * 1024))
+        .shared_memory_budget(shared.clone())
+        .background_compaction(false)
+        .build()
+        .unwrap();
+    let mut engine = Engine::open(options.clone()).unwrap();
+    let cf = engine.get_column_family("default").unwrap();
+    let mut tx = engine
+        .begin_tx(cf.id(), TransactionMode::ReadWrite)
+        .unwrap();
+    tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
+    tx.commit(WriteOptions::sync()).unwrap();
+    engine.flush_cf(&cf).unwrap();
+    engine.shutdown(Duration::from_secs(30)).unwrap();
+    drop(engine);
+    let engine = Engine::open(options).unwrap();
+    let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly).unwrap();
+    let free = shared.limit_bytes() - shared.used_bytes();
+    let _other_engine = shared.pool.reserve(free, "another engine").unwrap();
+
+    // Act
+    let read = tx.get(b"key");
+    let scan = tx
+        .scan(&crate::Query::new())
+        .and_then(crate::ScanIterator::try_collect);
+
+    // Assert
+    for refused in [read.map(drop), scan.map(drop)] {
+        assert!(
+            matches!(&refused, Err(MidgeError::ResourceLimit(limit))
+                if limit.reason() == crate::ResourceLimitReason::ReadMemory
+                    && limit.family() == Some(cf.id())),
+            "{refused:?}"
+        );
+    }
+}

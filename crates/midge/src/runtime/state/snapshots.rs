@@ -5,7 +5,7 @@ use super::{
     MAX_RECENT_DELETE_RANGES,
 };
 use crate::runtime::{
-    read_snapshot::{KnownTables, OutputPins, PreparedCloudView, SelectedTables},
+    read_snapshot::{FlushSwitch, KnownTables, OutputPins, PreparedCloudView, SelectedTables},
     sst_read_view::SstReadView,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
@@ -14,6 +14,7 @@ use cntryl_midge_durability::{
     metadata::{ColumnFamilyMeta, FileMeta, ManifestEdit},
     selection::{local::LocalSelection, remote::CloudSelection, table::VerifiedTable, Catalog},
 };
+use cntryl_midge_table::memtable::SkipListMemtable;
 
 enum Selection {
     Local(Arc<LocalSelection>),
@@ -101,6 +102,38 @@ impl RuntimeState {
             return None;
         };
         Some((views.families.get(&family)?, selection.catalog()))
+    }
+
+    /// How to move readers of `memtable` to the installed tables `names`, which
+    /// must be every table that its flush wrote.
+    pub(crate) fn flush_switch(
+        &self,
+        family: u32,
+        memtable: &Arc<SkipListMemtable>,
+        names: &[String],
+    ) -> MidgeResult<FlushSwitch> {
+        let views = self
+            .manifest
+            .selected_views
+            .as_ref()
+            .ok_or_else(|| MidgeError::Fenced("no installed selection".into()))?;
+        let view = views.families.get(&family);
+        let tables = names
+            .iter()
+            .map(|name| view.and_then(|view| view.selected_table(name)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| MidgeError::Fenced("flushed table is not installed".into()))?;
+        let protector = match &views.selection {
+            Selection::Local(selection) => Some(selection.view_protector()),
+            Selection::Cloud(_) => None,
+        };
+        FlushSwitch::new(
+            memtable,
+            tables,
+            self.local_view_budget()?,
+            self.memory.clone(),
+            protector,
+        )
     }
 
     /// A DDL transaction stages its next family set without touching the

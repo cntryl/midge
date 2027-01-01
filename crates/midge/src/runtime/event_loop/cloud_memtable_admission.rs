@@ -2,6 +2,7 @@
 
 use super::EventLoop;
 use crate::runtime::TransactionOp;
+use cntryl_midge_core::common::WriteStallReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_table::memtable::size_bound::{
     flush_staging_bytes, point_bytes, range_bytes, FIXED_SST_BYTES,
@@ -114,9 +115,9 @@ impl EventLoop {
                     self.state.diagnostics.record_write_admission_rejection(
                         crate::diagnostics::WriteAdmissionRejection::CloudGeneration,
                     );
-                    return Err(MidgeError::WriteStall(format!(
+                    return Err(MidgeError::from(cntryl_midge_core::common::WriteStall::new(WriteStallReason::MemtableMemory, format!(
                         "column family {cf_id} must publish an immutable before admitting another cloud generation"
-                    )));
+                    )).with_family(cf_id)));
                 }
                 freeze.push(cf_id);
             }

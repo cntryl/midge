@@ -1,5 +1,6 @@
 //! Bounded, non-authoritative raw runs for large same-level repair components.
 
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_core::io::{Fs, FsError};
 use cntryl_midge_table::sst::traits::SstFactory;
@@ -24,14 +25,16 @@ impl RepairScratch {
     pub(crate) fn local_capacity(factory: &dyn SstFactory) -> MidgeResult<usize> {
         let fs = factory.output_fs();
         let addressing = fs.host_addressing().ok_or_else(|| {
-            MidgeError::ResourceLimit(
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "overlap repair cannot identify local scratch capacity".into(),
             )
         })?;
         let disks = sysinfo::Disks::new_with_refreshed_list().map_err(|error| {
-            MidgeError::ResourceLimit(format!(
-                "overlap repair cannot inspect local disks: {error}"
-            ))
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                format!("overlap repair cannot inspect local disks: {error}"),
+            )
         })?;
         let available = disks
             .iter()
@@ -42,7 +45,8 @@ impl RepairScratch {
             .max_by_key(|(depth, _)| *depth)
             .map(|(_, available)| available)
             .ok_or_else(|| {
-                MidgeError::ResourceLimit(
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Other,
                     "overlap repair cannot determine local scratch capacity".into(),
                 )
             })?;
@@ -55,7 +59,8 @@ impl RepairScratch {
         admitted_bytes: usize,
     ) -> MidgeResult<Self> {
         if admitted_bytes == 0 {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "overlap repair has no admitted local scratch capacity".into(),
             ));
         }
@@ -65,7 +70,8 @@ impl RepairScratch {
         if fs.exists(&key).map_err(FsError::into_midge)?
             && !fs.list_dir(&key).map_err(FsError::into_midge)?.is_empty()
         {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
                 "stale overlap-repair scratch requires startup cleanup".into(),
             ));
         }
@@ -89,7 +95,8 @@ impl RepairScratch {
         staging: super::CompactionStaging<'_>,
     ) -> MidgeResult<Vec<String>> {
         if fan_in < 2 {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "overlap repair requires at least two admitted merge streams".into(),
             ));
         }
@@ -123,11 +130,15 @@ impl RepairScratch {
                 )?;
                 let size = self.fs.metadata(&key).map_err(FsError::into_midge)?.len;
                 let size = usize::try_from(size).map_err(|_| {
-                    MidgeError::ResourceLimit("overlap repair scratch size overflow".into())
+                    MidgeError::resource_limit(
+                        ResourceLimitReason::OverCapacity,
+                        "overlap repair scratch size overflow".into(),
+                    )
                 })?;
                 self.used_bytes = self.used_bytes.saturating_add(size);
                 if self.used_bytes > self.admitted_bytes {
-                    return Err(MidgeError::ResourceLimit(
+                    return Err(MidgeError::resource_limit(
+                        ResourceLimitReason::OverCapacity,
                         "overlap repair scratch exceeds admitted local capacity".into(),
                     ));
                 }
@@ -196,7 +207,8 @@ fn canonical_mount_depth(root: &Path, mount: &Path) -> Option<usize> {
 fn admitted_local_capacity(available_bytes: u64) -> MidgeResult<usize> {
     let admitted = usize::try_from(available_bytes / 8).unwrap_or(usize::MAX);
     if admitted == 0 {
-        return Err(MidgeError::ResourceLimit(
+        return Err(MidgeError::resource_limit(
+            ResourceLimitReason::OverCapacity,
             "overlap repair has no admitted local scratch capacity".into(),
         ));
     }
@@ -290,7 +302,7 @@ mod tests {
 
         // Assert: preserve the exact conservative missing-identity classification.
         assert!(matches!(result, Err(MidgeError::ResourceLimit(message))
-            if message == "overlap repair cannot identify local scratch capacity"));
+            if message.message() == "overlap repair cannot identify local scratch capacity"));
     }
 
     #[test]

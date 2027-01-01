@@ -6,6 +6,7 @@ use crate::wal::{
     frame::{decode_frame_header, verify_frame_crc, WAL_FRAME_HEADER_LEN, WAL_MAX_RECORD_LEN},
 };
 use bytes::Bytes;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek};
@@ -57,7 +58,8 @@ impl<R: Read> Frames<'_, R> {
             return Err(invalid("invalid WAL frame extent"));
         }
         if length > workspace {
-            return Err(MidgeError::ResourceLimit(
+            return Err(MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "selected WAL frame exceeds the recovery decoder limit".into(),
             ));
         }

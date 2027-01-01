@@ -15,6 +15,7 @@ use crate::wal::{
     WalRecord,
 };
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::WriteStallReason;
 use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
@@ -24,7 +25,7 @@ mod cache;
 pub(in crate::selection) use cache::CacheHandle;
 mod catalog;
 mod overlap;
-pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection};
+pub use catalog::{CatalogEdit, CatalogHandle, CatalogOutcome, LocalSelection, ViewProtector};
 
 impl Journal {
     /// Attach this writer's physical WAL syncs to its engine's counters.
@@ -548,7 +549,9 @@ fn enqueue(
         return Err(MidgeError::Fenced("journal worker stopped".into()));
     }
     requests.try_send(request).map_err(|error| match error {
-        TrySendError::Full(_) => MidgeError::WriteStall("journal worker is busy".into()),
+        TrySendError::Full(_) => {
+            MidgeError::write_stall(WriteStallReason::QueueFull, "journal worker is busy".into())
+        }
         TrySendError::Disconnected(_) => MidgeError::Fenced("journal worker stopped".into()),
     })
 }

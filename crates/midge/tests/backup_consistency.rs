@@ -48,8 +48,11 @@ fn should_require_a_flush_before_backing_up_unlogged_writes() -> cntryl_midge::M
 
         // Assert
         assert!(
-            matches!(&result, Err(MidgeError::WriteStall(message))
-            if message.contains("best_effort") && message.contains("flush")),
+            matches!(&result, Err(MidgeError::WriteStall(stall))
+            if stall.reason() == cntryl_midge::WriteStallReason::Deferred
+                && stall.family().is_some()
+                && stall.message().contains("best_effort")
+                && stall.message().contains("flush")),
             "{result:?}"
         );
         assert!(!artifact.exists());

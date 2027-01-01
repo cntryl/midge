@@ -151,6 +151,21 @@ impl std::fmt::Debug for SelectedTables {
     }
 }
 
+/// One table of an installed view with the verified handle that serves it.
+/// Holding it also keeps a cloud object of that generation.
+pub(crate) struct SelectedTable {
+    file: Arc<FileMeta>,
+    pin: PinnedTable,
+    /// The average index charge of a table in the view it came from.
+    index_bytes: usize,
+}
+
+impl SelectedTable {
+    pub(crate) fn name(&self) -> &str {
+        &self.file.name
+    }
+}
+
 /// Tables that an installed view has already verified and pinned.
 struct Pinned<'a> {
     catalog: &'a Catalog,
@@ -251,6 +266,91 @@ impl SelectedTables {
                 ))
             },
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn opened_reader_bytes(&self) -> usize {
+        self.readers.idle_bytes(ReadShare::Metadata)
+    }
+
+    /// The table called `name`, if this view serves it.
+    pub(crate) fn table(&self, name: &str) -> Option<SelectedTable> {
+        let slot = self
+            .files
+            .binary_search_by(|file| file.name.as_str().cmp(name))
+            .ok()?;
+        Some(SelectedTable {
+            file: Arc::clone(&self.files[slot]),
+            pin: self.readers.pin(name)?,
+            index_bytes: self.index.bytes().div_ceil(self.files.len()),
+        })
+    }
+
+    /// The tables of `previous` and `added`, served by the handles that both
+    /// already hold. Nothing is read: a reader opens on its first lookup.
+    pub(crate) fn with_tables(
+        previous: &SstReadView,
+        added: &[SelectedTable],
+        budget: &ResourceBudget,
+        pools: Option<&crate::runtime::memory::EngineMemory>,
+    ) -> MidgeResult<Arc<SstReadView>> {
+        let old = previous.selected.as_deref();
+        if old.is_none() && previous.file_count() != 0 {
+            return Err(ReadSnapshot::unselected_tables());
+        }
+        let old_files = old.map_or(&[][..], |old| &old.files);
+        let base = old.map_or(size_of::<Self>() + size_of::<SstReadView>(), |old| {
+            old.index.bytes()
+        });
+        let index = budget.reserve(
+            added
+                .iter()
+                .fold(base, |bytes, table| bytes.saturating_add(table.index_bytes)),
+            "switched SST index",
+        )?;
+        let (readers, memory) = Self::reader_cache(old_files.len() + added.len(), budget, pools);
+        let mut files = Vec::with_capacity(old_files.len() + added.len());
+        for file in old_files {
+            let pin = old
+                .and_then(|old| old.readers.pin(&file.name))
+                .ok_or_else(ReadSnapshot::unselected_tables)?;
+            readers.retain(file.name.clone(), pin);
+            files.push(Arc::clone(file));
+        }
+        let mut through = old.map_or(0, |old| old.through);
+        for table in added {
+            through = through.max(table.file.sst_seq);
+            if let Err(slot) = files.binary_search_by(|file| file.name.cmp(&table.file.name)) {
+                readers.retain(table.file.name.clone(), table.pin.clone());
+                files.insert(slot, Arc::clone(&table.file));
+            }
+        }
+        Ok(Self {
+            readers,
+            memory,
+            files: files.into_boxed_slice(),
+            through,
+            index,
+        }
+        .into_view())
+    }
+
+    fn reader_cache(
+        count: usize,
+        budget: &ResourceBudget,
+        pools: Option<&crate::runtime::memory::EngineMemory>,
+    ) -> (Arc<cache::Readers>, ReadMemory) {
+        let readers = Arc::new(cache::Readers::new(count));
+        let idle: Arc<dyn IdleReadMemory> = readers.clone();
+        let reads = pools.map_or(budget, |pools| &pools.reads);
+        let memory = ReadMemory::new(
+            ReadShare::Metadata,
+            reads.clone(),
+            reads.clone(),
+            pools.map(|pools| pools.read_overflow.clone()),
+            Arc::downgrade(&idle),
+        );
+        (readers, memory)
     }
 
     pub(super) fn reader(
@@ -358,16 +458,7 @@ impl SelectedTables {
             .saturating_add(handles)
             .saturating_add(size_of::<Self>() + size_of::<SstReadView>());
         let mut index = budget.reserve(bytes, "selected SST index")?;
-        let readers = Arc::new(cache::Readers::new(count));
-        let idle: Arc<dyn IdleReadMemory> = readers.clone();
-        let reads = pools.map_or(budget, |pools| &pools.reads);
-        let memory = ReadMemory::new(
-            ReadShare::Metadata,
-            reads.clone(),
-            reads.clone(),
-            pools.map(|pools| pools.read_overflow.clone()),
-            Arc::downgrade(&idle),
-        );
+        let (readers, memory) = Self::reader_cache(count, budget, pools);
         let mut files = Vec::with_capacity(count);
         for (level, table) in tables() {
             let name = table.id().name();

@@ -3,6 +3,7 @@
 //! Generic callers use static dispatch; implementing these traits does not
 //! require boxing an engine or transaction.
 
+use cntryl_midge_core::common::ResourceLimitReason;
 mod dynamic;
 pub use dynamic::{DynEngine, DynTransaction, ErasedEngine};
 
@@ -18,9 +19,12 @@ use crate::{
 
 pub(crate) fn batch_result_buffer(len: usize) -> MidgeResult<Vec<Option<Bytes>>> {
     let mut result = Vec::new();
-    result
-        .try_reserve_exact(len)
-        .map_err(|_| MidgeError::ResourceLimit("batch get result allocation".into()))?;
+    result.try_reserve_exact(len).map_err(|_| {
+        MidgeError::resource_limit(
+            ResourceLimitReason::ReadMemory,
+            "batch get result allocation".into(),
+        )
+    })?;
     Ok(result)
 }
 
@@ -58,9 +62,12 @@ impl BoundedBatch {
         if bytes > self.remaining && !self.values.is_empty() {
             return Ok(false);
         }
-        self.values
-            .try_reserve(1)
-            .map_err(|_| MidgeError::ResourceLimit("batch get result allocation".into()))?;
+        self.values.try_reserve(1).map_err(|_| {
+            MidgeError::resource_limit(
+                ResourceLimitReason::ReadMemory,
+                "batch get result allocation".into(),
+            )
+        })?;
         self.values.push(value);
         self.remaining = self.remaining.saturating_sub(bytes);
         self.largest = self.largest.max(bytes);

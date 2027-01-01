@@ -7,6 +7,7 @@ use super::{
 use crate::selection::{objects, Catalog};
 use crate::wal::frame::WAL_MAX_RECORD_LEN;
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::telemetry::recovery_progress::WorkProgress;
 use cntryl_midge_storage::cloud::{BlockingCloud, ObjectMetadata};
 use std::io::{self, BufReader, Read};
@@ -29,7 +30,8 @@ impl WalReadWindow {
     /// Rejects a window without enough reserved space for the reader and transport.
     pub fn new(bytes: usize, reservation: ResourceReservation) -> MidgeResult<Self> {
         if !(1..=Self::MAX_BYTES).contains(&bytes) || reservation.bytes() / 4 < bytes {
-            return Err(cntryl_midge_core::MidgeError::ResourceLimit(
+            return Err(cntryl_midge_core::MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "cloud WAL read window exceeds its reservation".into(),
             ));
         }

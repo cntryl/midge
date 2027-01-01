@@ -1,5 +1,6 @@
 use super::{ensure_compaction_not_aborted, CompactionVersion};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 #[cfg(test)]
 use cntryl_midge_core::types::KeyState;
@@ -650,7 +651,8 @@ pub(crate) fn merge_repair_inputs_to_run(
             .encoded_size_upper_bound()
             .is_none_or(|bytes| bytes > byte_limit)
         {
-            return Err(cntryl_midge_core::common::MidgeError::ResourceLimit(
+            return Err(cntryl_midge_core::common::MidgeError::resource_limit(
+                ResourceLimitReason::OverCapacity,
                 "repair scratch run exceeds admitted local capacity".into(),
             ));
         }
@@ -663,7 +665,10 @@ pub(crate) fn merge_repair_inputs_to_run(
     ensure_compaction_not_aborted(abort_check)?;
     if staging.reserve.is_some() {
         staging.reserve_output(writer.encoded_size_upper_bound().ok_or_else(|| {
-            MidgeError::ResourceLimit("repair writer cannot bound its local output".into())
+            MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "repair writer cannot bound its local output".into(),
+            )
         })?)?;
     }
     writer.finish_to_path(path)
@@ -686,6 +691,9 @@ fn repair_run_size_after(
         }
     };
     size.ok_or_else(|| {
-        MidgeError::ResourceLimit("repair writer cannot bound its next local output".into())
+        MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "repair writer cannot bound its next local output".into(),
+        )
     })
 }

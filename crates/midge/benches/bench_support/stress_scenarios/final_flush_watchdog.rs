@@ -5,6 +5,7 @@ use super::{
     verify_database, write_atomic_json, CheckpointAccounting, WorkloadArtifacts, WorkloadCase,
     WRITE_BATCH_ROWS,
 };
+use cntryl_midge::ResourceLimitReason;
 use cntryl_midge::{
     ColumnFamilyHandle, Engine, MemoryBudget, MidgeError, OpenOptions, TransactionMode,
     WriteOptions,
@@ -436,7 +437,7 @@ fn terminal_policy_errors() -> [(&'static str, MidgeError); 8] {
     [
         (
             "resource_limit",
-            MidgeError::ResourceLimit("policy resource limit".into()),
+            MidgeError::resource_limit(ResourceLimitReason::Other, "policy resource limit".into()),
         ),
         ("fenced", MidgeError::Fenced("policy fence".into())),
         (

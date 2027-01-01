@@ -149,7 +149,7 @@ fn compact_after_flushed_wal_retires(engine: &Engine, cf: &ColumnFamilyHandle, r
     };
     assert!(
         matches!(&error, MidgeError::WriteStall(message)
-            if message == "local compaction staging budget unavailable: RejectNoSpace"),
+            if message.message() == "local compaction staging budget unavailable: RejectNoSpace"),
         "snapshot rewrite round {round}: {error}"
     );
     let before = engine

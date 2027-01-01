@@ -14,6 +14,9 @@ pub use deadline::OperationDeadline;
 pub const DEFAULT_STORAGE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub use deadline_scope::DeadlineScope;
 pub(crate) use error::is_no_space;
-pub use error::{MidgeError, MidgeResult, Severity};
+pub use error::{
+    MidgeError, MidgeResult, ResourceLimit, ResourceLimitReason, Severity, WriteStall,
+    WriteStallReason,
+};
 pub use latency_histogram::LatencySummary;
 pub use time::{Clock, ObservedClock, SystemClock};

@@ -76,7 +76,7 @@ impl ReadSnapshot {
         end: Option<&[u8]>,
         reverse: bool,
         sequence: u64,
-    ) -> Option<cntryl_midge_table::memtable::SingleSourceRows<'_>> {
+    ) -> Option<cntryl_midge_table::memtable::SingleSourceRows> {
         if !self.immutable_memtables.is_empty()
             || (!self.memory_mode && self.sst_view.file_count() != 0)
         {
@@ -99,6 +99,15 @@ impl ReadSnapshot {
 
     pub(crate) fn pinned_sst_names(&self) -> Arc<std::collections::HashSet<String>> {
         self.sst_view.pinned_sst_names()
+    }
+
+    /// Bytes of the table readers that this view has opened and could evict.
+    #[cfg(test)]
+    pub(crate) fn opened_reader_bytes(&self) -> usize {
+        self.sst_view
+            .selected
+            .as_ref()
+            .map_or(0, |tables| tables.opened_reader_bytes())
     }
 
     #[cfg(test)]

@@ -36,7 +36,8 @@ pub(crate) struct CloudFlushCompletion {
 /// Keep both verified cuts and the pinned family together until installation.
 /// The view cannot be paired with another publication or another provider.
 pub(crate) struct CloudFlushReceipt {
-    table: TableId,
+    /// Every table of this flush, in catalog order. Never empty.
+    tables: Vec<TableId>,
     pub(crate) view: PreparedCloudView,
     pub(crate) output_bytes: u64,
 }
@@ -46,8 +47,8 @@ impl CloudFlushReceipt {
         self.view.selected()
     }
 
-    pub(crate) fn table_id(&self) -> TableId {
-        self.table
+    pub(crate) fn tables(&self) -> &[TableId] {
+        &self.tables
     }
 }
 
@@ -104,7 +105,7 @@ impl CloudFlushTask {
         // The remote edit is durable. A failed open must keep the source
         // frozen and force reconciliation, never a second publication.
         check_flush_delta(&installed, &selected, table, self.identity)
-            .and_then(|output_bytes| {
+            .and_then(|(tables, output_bytes)| {
                 let view = PreparedCloudView::open(
                     installed,
                     selected,
@@ -115,7 +116,7 @@ impl CloudFlushTask {
                     &publication,
                 )?;
                 Ok(CloudFlushReceipt {
-                    table,
+                    tables,
                     view,
                     output_bytes,
                 })
@@ -135,17 +136,17 @@ fn check_flush_delta(
     selected: &CloudSelection,
     table: TableId,
     identity: FlushIdentity,
-) -> MidgeResult<u64> {
+) -> MidgeResult<(Vec<TableId>, u64)> {
     let old = installed.catalog();
     let new = selected.catalog();
     let mut originals = old.tables().peekable();
-    let mut found = false;
+    let mut tables = Vec::new();
     let mut bytes = 0_u64;
     for (level, file) in new.tables() {
         if originals.peek() == Some(&(level, file)) {
             originals.next();
         } else if level == 0 && file.id().family == identity.cf_id {
-            found |= file.id() == table;
+            tables.push(file.id());
             bytes = bytes.saturating_add(file.length());
         } else {
             return Err(MidgeError::Fenced("foreign cloud flush output".into()));
@@ -158,9 +159,9 @@ fn check_flush_delta(
         || old.family_frontier(table.family)? >= identity.sequence
         || new.family_frontier(table.family)? != identity.sequence
         || originals.next().is_some()
-        || !found
+        || !tables.contains(&table)
     {
         return Err(MidgeError::Fenced("unexpected cloud flush catalog".into()));
     }
-    Ok(bytes)
+    Ok((tables, bytes))
 }

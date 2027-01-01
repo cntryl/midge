@@ -629,7 +629,8 @@ fn should_reject_direct_rotation_when_strict_group_owns_writer_root() -> MidgeRe
     assert!(
         matches!(
             rotation,
-            Err(cntryl_midge_core::common::MidgeError::WriteStall(_))
+            Err(cntryl_midge_core::common::MidgeError::WriteStall(ref stall))
+                if stall.reason() == cntryl_midge_core::common::WriteStallReason::Deferred
         ),
         "unexpected rotation result while a strict group owns the writer: {rotation:?}"
     );

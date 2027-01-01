@@ -5,6 +5,7 @@ use cntryl_midge::{
     MemoryBudget, MidgeError, OpenOptions, OpenOptionsBuilder, Query, RuntimeMetricsSnapshot,
     TransactionMode, WorkloadProfile, WriteOptions,
 };
+use cntryl_midge::{ResourceLimitReason, WriteStallReason};
 use cntryl_midge_core::common::time::calendar::{aws_dates, http_date};
 use cntryl_stress::{
     LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome, ProgressHandle,
@@ -2751,15 +2752,27 @@ fn watchdog_fixture_operation(
     if resume_successes {
         thread::sleep(Duration::from_millis(100));
         return match attempt {
-            0 => Err(MidgeError::WriteStall("initial pressure".into())),
-            3 => Err(MidgeError::ResourceLimit("temporary allowance".into())),
+            0 => Err(MidgeError::write_stall(
+                WriteStallReason::Deferred,
+                "initial pressure".into(),
+            )),
+            3 => Err(MidgeError::resource_limit(
+                ResourceLimitReason::Other,
+                "temporary allowance".into(),
+            )),
             _ => Ok((Some(0), 32, 32, false)),
         };
     }
     if attempt.is_multiple_of(2) {
-        Err(MidgeError::WriteStall("scripted pressure".into()))
+        Err(MidgeError::write_stall(
+            WriteStallReason::Deferred,
+            "scripted pressure".into(),
+        ))
     } else {
-        Err(MidgeError::ResourceLimit("scripted budget".into()))
+        Err(MidgeError::resource_limit(
+            ResourceLimitReason::Other,
+            "scripted budget".into(),
+        ))
     }
 }
 

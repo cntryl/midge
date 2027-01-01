@@ -20,6 +20,11 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Changed
 
+- Breaking: `MidgeError::WriteStall` and `MidgeError::ResourceLimit` carry a
+  value with a reason instead of a `String` (#1581). `Display` text is
+  unchanged. See the [migration guide](docs/operations/migration-guide.md).
+- `MidgeError::is_definite_refusal()` says when a failed commit left nothing
+  that can apply later.
 - Buffered local commits continue while a batched WAL sync runs (#1554). Until
   that sync completes, a crash can also lose up to 4 MiB of later buffered
   writes, plus the transaction that crosses the limit. `sync()` is unchanged.
@@ -52,6 +57,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Builds with `cloud-common` but no provider feature compile again, including
   `--features telemetry` without default features. Opening a cloud store there
   fails with the error naming the provider feature to enable (#1590).
+- An idle transaction no longer stops writes in every column family. When a
+  flush publishes, open transactions read its table instead of the memtable,
+  with the same rows, and the memtable is freed. An iterator that is already
+  open still keeps its memtable (#1580).
 - Local databases delete the SSTs, WAL and metadata of earlier writers once
   they are replaced. Before, every restart left files behind for good. On the
   next open they also delete SSTs that earlier versions left, if the catalog

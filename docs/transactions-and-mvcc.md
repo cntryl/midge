@@ -147,7 +147,7 @@ transaction therefore does not change what `assert_value` validates. The guard
 is installed only when `assert_value` returns `Ok(())`; callers must not ignore
 its result. Assertion storage and resident write intents share the bounded
 engine-wide transaction memory pool, and either consumer can receive
-`ResourceLimit` when concurrent transactions exhaust that pool.
+`ResourceLimit` with reason `Memory` when concurrent transactions exhaust that pool.
 
 Write intents leave that pool for spill files on the local disk when it is full,
 or when the transaction outgrows one WAL record. In-memory databases have no WAL
@@ -190,11 +190,19 @@ A `ReadSnapshot` holds:
 - `Vec<Arc<SkipListMemtable>>` — reference-counted pointers to immutable memtables awaiting flush.
 - `Vec<FileMeta>` — a clone of the manifest's file list at publish time.
 
-The `Arc` references keep memtables alive as long as any `Transaction` holds a `ReadSnapshot`. `FileMeta` records are plain metadata (file name, level, key range, sequence range); they do not pin SST files on disk.
+The `Arc` references keep memtables alive while a `ReadSnapshot` holds them. `FileMeta` records are plain metadata (file name, level, key range, sequence range); they do not pin SST files on disk.
 
 ### How long snapshots live
 
 A snapshot lives as long as the `Transaction` struct that holds it. When the `Transaction` is dropped (after commit, rollback, or explicit drop), the `Arc` counts on the memtables decrement. Memtables are freed when all reference counts reach zero.
+
+A transaction does not keep a flushed memtable for its whole life. When the flush publishes its table, Midge replaces the memtable in each open transaction with that table, so an idle reader does not hold memtable memory and stall writers. The replacement keeps the transaction's other memtables and tables, its sequence and its read time, and it shows the same rows. The transaction keeps the new table on disk until it ends, even after compaction replaces it. A later read of those rows reads the table, so it can do storage I/O, needs read memory, and on cloud storage can fail with a provider error.
+
+Three cases keep the memtable:
+
+- an iterator that is already open keeps it until the iterator is dropped;
+- a dropped column family has no table to move to;
+- if the replacement cannot be built, for example without memory for its index, the transaction keeps reading the memtable and Midge logs a warning.
 
 Transactions are registered in `RuntimeState.active_snapshots` during `begin_tx` and unregistered on commit, rollback, or drop. Each registration includes sequence and pinned SST names used by compaction/GC retention logic.
 

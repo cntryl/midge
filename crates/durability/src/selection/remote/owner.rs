@@ -9,6 +9,7 @@ use super::{
 };
 use crate::selection::{cache_authority::CacheAuthority, local::CacheJournal};
 use crate::wal::traits::SelectedWalPrefix;
+use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_core::telemetry::{CommitLinks, CounterSink};
@@ -688,7 +689,10 @@ impl Writer {
         let limit = self.selected.segment_limit;
         if self.cache_worker(deadline)?.needs_segment_after(limit) {
             let next = limit.checked_add(1024).ok_or_else(|| {
-                MidgeError::ResourceLimit("cloud WAL segment space exhausted".into())
+                MidgeError::resource_limit(
+                    ResourceLimitReason::Exhausted,
+                    "cloud WAL segment space exhausted".into(),
+                )
             })?;
             self.reserve_cache(self.selected.sequence_limit, next, deadline)?;
         }
