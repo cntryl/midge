@@ -62,6 +62,13 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- A scan of a remote SST keeps its read-ahead window across index pages, so it
+  no longer downloads the same bytes several times (#1602).
+- `Transaction::batch_get_bounded` needs about as many cloud requests as
+  `batch_get` in well-chosen groups, and reads a smaller group instead of
+  failing when large values follow small ones on a small memory budget (#1603).
+  When values suddenly get larger it can read some rows past the limit, which
+  it does not return.
 - Cloud writes no longer stop for good after a slow upload on a small memory
   budget, and a database left in that state opens again (#1601). While an upload
   is slow, the log continues in new segments that are small enough to upload,
@@ -71,11 +78,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   control worker stopped" or "a committed publication has no read view". Flushes
   also proceed while open transactions hold the remaining memory (#1601).
 - When a cloud writer does stop, later errors include the reason (#1601).
-- A scan of a remote SST keeps its read-ahead window across index pages, so it
-  no longer downloads the same bytes several times (#1602).
-- `Transaction::batch_get_bounded` needs about as many cloud requests as
-  `batch_get` in well-chosen groups, and reads a smaller group instead of
-  failing when large values follow small ones on a small memory budget (#1603).
+- A cloud commit no longer fails with `Busy` when it needs more sequence numbers
+  while the upload thread is occupied. It keeps its place and waits (#1601).
+- A large buffered transaction with long keys no longer stops the WAL when memory
+  runs out partway through. Its memory is reserved before the first write (#1601).
 - The latest commit span of each column family, and its ancestors, are exported
   when they end instead of after that family's next flush (#1586). The flush
   still links to it, but no longer through a subscriber without OpenTelemetry
