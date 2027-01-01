@@ -7,7 +7,7 @@ use super::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::types::ColumnFamilyId;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Most submitted commits that may be unanswered at once.
 pub(crate) const MAX_SUBMITTED_COMMITS: usize = 1024;
@@ -31,6 +31,57 @@ pub(crate) trait CommitObserver: Send + Sync {
     fn answered(&mut self, response: &RuntimeResponse);
     /// The caller stopped waiting, so shutdown need not wait for it either.
     fn abandoned(&mut self);
+}
+
+/// Tells the holder of a commit handle, once, that the answer is there.
+#[derive(Clone, Default)]
+pub(crate) struct AnswerNotice(Arc<Mutex<NoticeState>>);
+
+#[derive(Default)]
+enum NoticeState {
+    #[default]
+    Open,
+    Registered(Box<dyn FnOnce() + Send>),
+    Answered,
+}
+
+impl AnswerNotice {
+    /// Run `notify` when the answer is there, which may be now.
+    pub(crate) fn register(&self, notify: Box<dyn FnOnce() + Send>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, NoticeState::Answered) {
+            drop(state);
+            notify();
+        } else {
+            let replaced = std::mem::replace(&mut *state, NoticeState::Registered(notify));
+            drop(state);
+            drop(replaced);
+        }
+    }
+
+    fn fire(&self) {
+        let state = std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            NoticeState::Answered,
+        );
+        let NoticeState::Registered(notify) = state else {
+            return;
+        };
+        // This usually runs on the event loop, which must survive it.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(notify)).is_err() {
+            tracing::error!("a commit's answer callback panicked");
+        }
+    }
+}
+
+/// The engine's side of a notice. It fires when this is dropped, so a commit
+/// whose answer is lost also wakes its caller.
+pub(crate) struct AnswerGuard(AnswerNotice);
+
+impl Drop for AnswerGuard {
+    fn drop(&mut self) {
+        self.0.fire();
+    }
 }
 
 /// One of the places for submitted commits.
@@ -57,6 +108,7 @@ pub(crate) struct PendingCommit {
     /// Set for a submitted commit.
     slot: Option<SubmittedSlot>,
     observer: Box<dyn CommitObserver>,
+    answer: Option<AnswerGuard>,
 }
 
 impl PendingCommit {
@@ -68,9 +120,19 @@ impl PendingCommit {
         Self {
             confirmation,
             applied: None,
+            answer: slot.is_some().then(|| AnswerGuard(AnswerNotice::default())),
             slot,
             observer,
         }
+    }
+
+    pub(crate) fn notice(&self) -> Option<AnswerNotice> {
+        self.answer.as_ref().map(|answer| answer.0.clone())
+    }
+
+    /// Take over the notice, to drop it once the caller can see the answer.
+    pub(crate) fn take_answer(&mut self) -> Option<AnswerGuard> {
+        self.answer.take()
     }
 
     pub(crate) fn is_submitted(&self) -> bool {

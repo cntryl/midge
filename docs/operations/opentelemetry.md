@@ -63,6 +63,11 @@ categories. IDs, sizes, counts and `midge.wait_ns` are exported as 64-bit
 integers. The instrumentation excludes keys, values, storage paths, and
 credentials.
 
+`midge.commit` covers a commit made with `Transaction::submit` from the call
+until the engine answers it, whether or not its handle is kept. `tracing` keeps
+a span open until its children have closed, so the caller's span is exported
+after that answer too.
+
 ### Cloud upload links
 
 `midge.cloud.upload` is a root span, opened once per attempt to upload a WAL

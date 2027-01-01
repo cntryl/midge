@@ -932,6 +932,7 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
         coordinator: Arc::clone(&coordinator),
         latency: None,
         applied_at: None,
+        span: None,
     };
     let submit = || {
         let commit = crate::runtime::PendingCommit::new(

@@ -719,6 +719,68 @@ mod upload_links {
     }
 
     #[test]
+    fn should_link_the_upload_to_the_submitted_commit_when_its_handle_is_dropped() -> MidgeResult<()>
+    {
+        // Arrange: the commit cannot be answered before its upload succeeds.
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let directory = tempfile::tempdir()?;
+        let store = SimulatedObjectStore::versioned(Schedule::Eager);
+        let mut engine = Engine::open(options_on(directory.path(), &store).build()?)?;
+        store.set_schedule(refuse_writes_under("wal/"));
+        let mut tx = engine.begin_tx(default_family(&engine), TransactionMode::ReadWrite)?;
+        tx.put(b"submitted".to_vec(), b"value".to_vec(), None)?;
+
+        // Act
+        tracing::info_span!("host.request")
+            .in_scope(|| tx.submit(WriteOptions::cloud_strict()).map(drop))?;
+        wait_for("a failed attempt", || {
+            !named(&trace, "midge.cloud.upload").is_empty()
+        });
+        let ended_early = named(&trace, "midge.commit").len();
+        store.set_schedule(Schedule::Eager);
+        wait_for("the submitted commit", || {
+            !named(&trace, "midge.commit").is_empty()
+        });
+        engine.shutdown(WAIT)?;
+
+        // Assert
+        assert_eq!(ended_early, 0, "the span ends with the answer");
+        let commits = named(&trace, "midge.commit");
+        assert_eq!(commits.len(), 1);
+        let host = named(&trace, "host.request").remove(0);
+        assert_eq!(commits[0].parent_span_id, host.span_context.span_id());
+        let uploads = named(&trace, "midge.cloud.upload");
+        assert!(uploads.iter().any(|upload| links_to(upload, &commits[0])));
+        Ok(())
+    }
+
+    #[test]
+    fn should_mark_the_submitted_commit_span_when_the_engine_refuses_it() -> MidgeResult<()> {
+        // Arrange: the key does not have the asserted value.
+        let (trace, dispatch) = TraceHost::new();
+        let _host = tracing::dispatcher::set_default(&dispatch);
+        let engine = Engine::open(OpenOptions::in_memory().build()?)?;
+        let mut tx = engine.begin_tx(default_family(&engine), TransactionMode::ReadWrite)?;
+        put(&engine, default_family(&engine), b"key", b"new".to_vec())?;
+        let committed = named(&trace, "midge.commit").len();
+        tx.assert_value(b"key".to_vec(), None)?;
+        tx.put(b"other".to_vec(), b"value".to_vec(), None)?;
+
+        // Act
+        let refused = tx
+            .submit(WriteOptions::buffered())
+            .and_then(|mut handle| handle.wait(WAIT).expect("answered"));
+
+        // Assert
+        assert!(refused.is_err());
+        let commits = named(&trace, "midge.commit");
+        assert_eq!(commits.len(), committed + 1);
+        assert!(attribute(&commits[committed], "error.type").is_some());
+        Ok(())
+    }
+
+    #[test]
     fn should_export_the_caller_span_while_its_segment_upload_is_still_pending() -> MidgeResult<()>
     {
         // Arrange: nothing seals the segment, so its upload cannot start.

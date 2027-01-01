@@ -14,6 +14,7 @@ const ABANDONED_REQUEST_CAPACITY: usize = 1_024;
 
 #[derive(Debug)]
 struct PendingRequest {
+    // Dropped before `commit`, which then tells the caller to look.
     response_tx: Sender<RuntimeResponse>,
     request_kind: &'static str,
     registered_at: Instant,
@@ -275,6 +276,7 @@ impl ResponseRouter {
                 .commit
                 .as_ref()
                 .is_some_and(PendingCommit::is_submitted);
+            let answer = pending.commit.as_mut().and_then(PendingCommit::take_answer);
             let response = match pending.commit.take() {
                 Some(commit) => commit.finish(response),
                 None => response,
@@ -285,6 +287,7 @@ impl ResponseRouter {
             // If the receiver was independently dropped, this completion is
             // genuinely late and must still be reflected in telemetry.
             let delivered = pending.response_tx.send(response).is_ok();
+            drop(answer);
             // A submitted commit's handle may be dropped.
             if !delivered && !submitted {
                 self.late_responses_total.fetch_add(1, Ordering::Relaxed);
@@ -407,7 +410,8 @@ impl ResponseRouter {
             }
             for request_id in pending {
                 if let Some((_, mut pending)) = self.pending.remove(&request_id) {
-                    let commit = pending.commit.take();
+                    let mut commit = pending.commit.take();
+                    let answer = commit.as_mut().and_then(PendingCommit::take_answer);
                     let error = match pending.request_kind {
                         "ManifestCreateColumnFamily" | "ManifestDropColumnFamily" => {
                             MidgeError::OutcomeUnknown(format!(
@@ -431,6 +435,7 @@ impl ResponseRouter {
                         response = commit.finish(response);
                     }
                     let _ = pending.response_tx.send(response);
+                    drop(answer);
                 }
             }
         }
@@ -847,6 +852,36 @@ mod tests {
             1,
             "an answered commit must not keep its snapshot"
         );
+    }
+
+    #[test]
+    fn should_call_back_after_the_answer_when_the_runtime_fails_every_request() {
+        struct Nothing;
+        impl super::super::CommitObserver for Nothing {
+            fn applied(&self) {}
+            fn answered(&mut self, _response: &RuntimeResponse) {}
+            fn abandoned(&mut self) {}
+        }
+
+        // Arrange
+        let router = ResponseRouter::new();
+        let receiver = router.register(22, "ApplyTransaction");
+        let commit = PendingCommit::new(
+            crate::runtime::Confirmation::AtApplication,
+            router.submitted_slot(),
+            Box::new(Nothing),
+        );
+        let notice = commit.notice().expect("a submitted commit has a notice");
+        router.set_commit(22, commit);
+        let (called, calls) = channel::unbounded();
+        let answers = receiver.clone();
+        notice.register(Box::new(move || called.send(answers.len()).unwrap()));
+
+        // Act
+        router.fail_all("the event loop stopped");
+
+        // Assert: the callback found the answer.
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [1]);
     }
 
     #[test]

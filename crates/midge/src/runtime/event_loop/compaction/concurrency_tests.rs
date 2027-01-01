@@ -412,6 +412,56 @@ fn should_keep_compact_all_waiting_for_an_existing_background_compaction() -> Mi
     Ok(())
 }
 
+/// The loop can find a worker's result before the worker's message arrives. The
+/// message then waits behind the publication (#1597).
+#[test]
+fn should_answer_compact_all_when_the_worker_message_arrives_during_publication() -> MidgeResult<()>
+{
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let scenario = fail::FailScenario::setup();
+    // Arrange
+    let mut fixture = ConcurrentFixture::new(16 * 1024 * 1024, false)?;
+    let source = fixture.file(1, 1, b"a", b"value", 1)?;
+    fixture.persist()?;
+    let held = HeldComputes::new();
+    fixture
+        .event_loop
+        .launch_compaction(fixture.plan(&source, 1, 2))?;
+    held.enter();
+    let request_id = 91_715;
+    let response = fixture.event_loop.routing.router.register_at_for_test(
+        request_id,
+        "CompactAll",
+        Instant::now(),
+    );
+    CompactionCoordinator::compact_all(&mut fixture.event_loop, request_id);
+    held.release.send(()).unwrap();
+    let late = fixture
+        .workers
+        .recv_timeout(HANG_LIMIT)
+        .expect("worker message");
+
+    // Act
+    fixture.event_loop.reap_compaction_compute_results();
+    assert!(fixture.event_loop.publication.publication_gate.is_active());
+    fixture.event_loop.process_one(late, &fixture.requests);
+    let queued = fixture
+        .event_loop
+        .publication
+        .publication_gate
+        .deferred_messages_len();
+    fixture.drain();
+
+    // Assert
+    assert_eq!(queued, 1);
+    let answer = response.try_recv().expect("an answer once all is settled");
+    assert!(matches!(answer, RuntimeResponse::Ok { request_id: id } if id == request_id));
+    fail::remove("midge::compaction::before_compute");
+    drop(held);
+    scenario.teardown();
+    Ok(())
+}
+
 #[test]
 fn should_keep_compact_all_waiting_when_its_publication_has_only_released_the_gate(
 ) -> MidgeResult<()> {

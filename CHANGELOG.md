@@ -16,6 +16,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   sharing syncs and uploads; those of one column family are applied in the
   order submitted. Dropping the handle cancels nothing. At most 1024 submitted
   commits may be unanswered (#1583).
+- `CommitHandle::on_answer(callback)` calls back once when the commit has its
+  answer, so one thread can wait for many commits and other work without
+  polling (#1605). A submitted commit has a `midge.commit` span like any other,
+  which ends with that answer (#1607).
 - `WriteOptions::with_admission_timeout(duration)` lets a commit wait for room
   instead of failing at once. It is applied without a second attempt when room
   appears in time, and otherwise returns the usual `WriteStall`, with nothing of
