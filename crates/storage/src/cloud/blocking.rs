@@ -21,6 +21,32 @@ pub struct BlockingCloud<'a> {
         Option<std::sync::Arc<cntryl_midge_core::common::resource_budget::ResourceReservation>>,
 }
 
+/// The reply to a create whose source the caller no longer holds.
+fn created_from_source(
+    key: &str,
+    size: u64,
+    checksum: u32,
+    reply: Result<
+        Result<Option<crate::StorageWriteReceipt>, crate::StorageError>,
+        RecvTimeoutError,
+    >,
+) -> MidgeResult<()> {
+    match reply {
+        Ok(Ok(Some(receipt))) if !receipt.matches_identity(size, checksum) => {
+            Err(MidgeError::Corruption(format!(
+                "immutable cloud PUT '{key}' differs from its source"
+            )))
+        }
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(MidgeError::OutcomeUnknown(format!(
+            "immutable cloud PUT '{key}' has no positive terminal reply: {error}"
+        ))),
+        Err(error) => Err(MidgeError::OutcomeUnknown(format!(
+            "immutable cloud PUT '{key}' callback could not prove completion: {error}"
+        ))),
+    }
+}
+
 impl<'a> BlockingCloud<'a> {
     #[must_use]
     pub fn new(cloud: &'a CloudStorage, deadline: &'a OperationDeadline) -> Self {
@@ -352,6 +378,24 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
+    /// Create one object from a body that is sent without a copy. A success
+    /// without a receipt proves no content, so the caller must read the
+    /// object back.
+    pub fn put_immutable_owned(&self, key: &str, bytes: Vec<u8>) -> MidgeResult<()> {
+        use crate::{StorageBackend, StoragePrecondition, StorageRequest};
+        let deadline = self.begin("immutable put", key)?;
+        let timeout = self.remaining(&deadline, "immutable put", key)?;
+        let mut request = StorageRequest::new(key, deadline, timeout)
+            .with_precondition(StoragePrecondition::IfAbsent);
+        request.reservation.clone_from(&self.reservation);
+        let (size, checksum) = (bytes.len() as u64, crc32c::crc32c(&bytes));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cloud.record_direct_upload(bytes.len());
+        self.cloud.submit_write_receipt_request(request, bytes, tx);
+        let result = rx.recv_timeout(self.remaining(&deadline, "immutable put", key)?);
+        created_from_source(key, size, checksum, result)
+    }
+
     /// Create one object from a file in bounded parts. A success without a
     /// receipt proves no content, so the caller must read the object back.
     pub fn put_immutable_file(
@@ -371,20 +415,8 @@ impl<'a> BlockingCloud<'a> {
             .record_direct_upload(usize::try_from(size).unwrap_or(usize::MAX));
         self.cloud
             .submit_file_write_receipt_request(request, source, tx);
-        match rx.recv_timeout(self.remaining(&deadline, "immutable file put", key)?) {
-            Ok(Ok(Some(receipt))) if !receipt.matches_identity(size, checksum) => {
-                Err(MidgeError::Corruption(format!(
-                    "immutable cloud file PUT '{key}' differs from its source"
-                )))
-            }
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(MidgeError::OutcomeUnknown(format!(
-                "immutable cloud file PUT '{key}' has no positive terminal reply: {error}"
-            ))),
-            Err(error) => Err(MidgeError::OutcomeUnknown(format!(
-                "immutable cloud file PUT '{key}' callback could not prove completion: {error}"
-            ))),
-        }
+        let result = rx.recv_timeout(self.remaining(&deadline, "immutable file put", key)?);
+        created_from_source(key, size, checksum, result)
     }
 
     #[cfg(any(test, feature = "internal-testing"))]

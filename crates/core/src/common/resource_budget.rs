@@ -167,6 +167,19 @@ impl ResourceBudget {
         })
     }
 
+    /// The largest reservation that fits while every pool above is idle.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        let mut pool = self;
+        let mut capacity = pool.limit();
+        while let Some(parent) = &pool.inner.parent {
+            capacity = capacity.min(parent.limit().saturating_sub(pool.inner.parent_headroom));
+            pool = parent;
+        }
+        capacity
+    }
+
     /// Classify indivisible requests independently of occupancy. Even an
     /// occupied child may hide a tighter idle limit further up the hierarchy.
     #[doc(hidden)]
@@ -175,12 +188,7 @@ impl ResourceBudget {
         bytes: usize,
         resource: &'static str,
     ) -> MidgeResult<ResourceReservation> {
-        let mut pool = self;
-        let mut capacity = pool.limit();
-        while let Some(parent) = &pool.inner.parent {
-            capacity = capacity.min(parent.limit().saturating_sub(pool.inner.parent_headroom));
-            pool = parent;
-        }
+        let capacity = self.capacity();
         if bytes > capacity {
             return Err(Self::capacity_refusal(resource, bytes, capacity));
         }

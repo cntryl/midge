@@ -49,6 +49,11 @@ pub struct CacheBarrier {
     pub next: SelectedWalPrefix,
 }
 
+/// The segment as read, the request's copy of it and the provider's.
+const WHOLE_BODY_COPIES: usize = 3;
+/// Besides the one body of an upload that does not copy it.
+const REQUEST_WORKSPACE: usize = 1024 * 1024;
+
 #[derive(Clone, Copy)]
 enum Stage {
     New,
@@ -95,14 +100,27 @@ impl UploadPlan {
         mode: Stage,
     ) -> MidgeResult<(StagedWal, ResourceReservation)> {
         let bytes = usize::try_from(prefix.end).map_err(|_| invalid("cached WAL extent"))?;
-        let resident =
-            memory.reserve_with_capacity_check(bytes.saturating_mul(3), "cached WAL upload")?;
+        // A segment that can never have its copies is sent without them, and
+        // read back from the provider in bounded ranges instead.
+        let copied = bytes.saturating_mul(WHOLE_BODY_COPIES);
+        let oversized = copied > memory.capacity();
+        let charge = if oversized {
+            bytes.saturating_add(REQUEST_WORKSPACE)
+        } else {
+            copied
+        };
+        let resident = memory.reserve_with_capacity_check(charge, "cached WAL upload")?;
         let path = local::segment_path(prefix.segment);
         let file = fs
             .open_read(&path)
             .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
         let body = file.read_at(0, prefix.end).map_err(FsError::into_midge)?;
-        let staged = self.stage_body(&body, prefix, previous, deadline, mode)?;
+        let staged = if oversized {
+            // The only handle, so this takes over the allocation.
+            self.stage_owned_body(body.into(), prefix, previous, deadline, mode)?
+        } else {
+            self.stage_body(&body, prefix, previous, deadline, mode)?
+        };
         Ok((staged, resident))
     }
 
@@ -129,17 +147,8 @@ impl UploadPlan {
         deadline: &OperationDeadline,
         mode: Stage,
     ) -> MidgeResult<StagedWal> {
+        self.check_body(bytes, prefix, previous, deadline)?;
         let root = &self.reservation;
-        if prefix.segment <= self.segment_floor
-            || prefix.segment > root.segment_limit
-            || prefix.end != bytes.len() as u64
-            || prefix.digest != crate::selection::digest(bytes)
-        {
-            return Err(invalid("unreserved or changed WAL upload"));
-        }
-        wal::check_writer(root, prefix.segment, previous, bytes)?;
-        self.stores
-            .check_prefix(&self.stores.wal, root.database, self.namespace, deadline)?;
         let io = BlockingCloud::new(&self.stores.wal, deadline);
         let key = history::key(prefix);
         // A previous worker may already have uploaded a segment that never
@@ -153,7 +162,59 @@ impl UploadPlan {
         } else {
             history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?
         };
-        Ok(StagedWal {
+        Ok(self.staged(prefix, previous, proof))
+    }
+
+    /// [`Self::stage_body`] with one copy of the segment in memory.
+    fn stage_owned_body(
+        &self,
+        bytes: Vec<u8>,
+        prefix: Prefix,
+        previous: Option<Link>,
+        deadline: &OperationDeadline,
+        mode: Stage,
+    ) -> MidgeResult<StagedWal> {
+        self.check_body(&bytes, prefix, previous, deadline)?;
+        let io = BlockingCloud::new(&self.stores.wal, deadline);
+        let key = history::key(prefix);
+        if matches!(mode, Stage::New) || io.range_identity(&key)?.is_none() {
+            io.put_immutable_owned(&key, bytes)?;
+        } else {
+            drop(bytes);
+        }
+        let root = &self.reservation;
+        let proof = history::verify_upload(&io, root, prefix, previous, self.sequence_floor)?;
+        Ok(self.staged(prefix, previous, proof))
+    }
+
+    fn check_body(
+        &self,
+        bytes: &[u8],
+        prefix: Prefix,
+        previous: Option<Link>,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
+        let root = &self.reservation;
+        if prefix.segment <= self.segment_floor
+            || prefix.segment > root.segment_limit
+            || prefix.end != bytes.len() as u64
+            || prefix.digest != crate::selection::digest(bytes)
+        {
+            return Err(invalid("unreserved or changed WAL upload"));
+        }
+        wal::check_writer(root, prefix.segment, previous, bytes)?;
+        self.stores
+            .check_prefix(&self.stores.wal, root.database, self.namespace, deadline)
+    }
+
+    fn staged(
+        &self,
+        prefix: Prefix,
+        previous: Option<Link>,
+        proof: history::UploadProof,
+    ) -> StagedWal {
+        let root = &self.reservation;
+        StagedWal {
             stores: self.stores.clone(),
             namespace: self.namespace,
             database: root.database,
@@ -162,7 +223,7 @@ impl UploadPlan {
             prefix,
             previous,
             proof,
-        })
+        }
     }
 }
 
