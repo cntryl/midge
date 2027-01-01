@@ -60,10 +60,10 @@ pub struct RecentDeleteRange {
 }
 
 const INITIAL_FLUSH_RETRY_BACKOFF: Duration = Duration::from_millis(10);
-/// Most time between attempts of a flush that keeps failing. Each attempt
-/// builds and uploads its files again and can leave them in the bucket.
+/// Most time between attempts of a cloud flush that keeps failing. Each attempt
+/// uploads its files again and can leave them in the bucket.
 const MAX_FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(30);
-/// Most time between attempts while a caller or local disk space is waiting.
+/// Most time between attempts of a local flush, or while a caller waits.
 const PROMPT_FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +263,8 @@ pub struct WalState {
     /// The next segment while a seal is in flight. Appends already go there,
     /// and `selected` still names the segment being sealed.
     appending: Option<u64>,
+    /// The cloud upload was failing when the loop last looked.
+    uploads_retrying: bool,
     journal: Option<Box<selected_wal::SelectedJournal>>,
 }
 

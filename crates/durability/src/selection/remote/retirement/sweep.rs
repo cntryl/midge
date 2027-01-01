@@ -19,8 +19,8 @@ const WORKERS: usize = 8;
 pub(super) struct Outcome {
     /// Deleted tables. Their catalog entries can go now.
     pub deleted: Vec<Identity>,
-    /// Deleted objects of every kind.
-    pub removed: usize,
+    /// An object that was refused before is deleted now.
+    pub recovered: bool,
     pub retry: Vec<Candidate>,
     /// Why the last object to be retried stays.
     pub error: Option<MidgeError>,
@@ -176,7 +176,7 @@ impl Pass {
                 });
             match result {
                 Ok(()) => {
-                    outcome.lock().removed += 1;
+                    outcome.lock().recovered |= candidate.refused;
                     if let Tier::Table(id, _) = candidate.tier {
                         outcome.lock().deleted.push(id);
                     }

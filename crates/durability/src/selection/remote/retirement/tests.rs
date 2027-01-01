@@ -248,6 +248,69 @@ fn reclaim_now(writer: &mut Writer) -> Duration {
     })
 }
 
+fn retire_segment(fixture: &mut Fixture, key: String) -> MidgeResult<()> {
+    let digest = Sha256::digest([7; 64]).into();
+    let deadline = Fixture::deadline();
+    let io = BlockingCloud::new(&fixture.cloud, &deadline);
+    io.put_with_precondition(&key, vec![7; 64], &StoragePrecondition::IfAbsent)?;
+    let metadata = io.range_identity(&key)?.expect("retired generation");
+    let retirement = &mut fixture.writer.retirement;
+    retirement.defer(0, Tier::Wal, key, metadata, digest);
+    Ok(())
+}
+
+fn refuse_deletes(fixture: &Fixture, scope: Vec<String>) {
+    fixture.provider.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope,
+        operations: vec![Operation::Delete],
+    });
+}
+
+/// Delete requests for the objects of `retire_segment`, under `part`.
+fn deletes(fixture: &Fixture, part: &str) -> usize {
+    let trace = fixture.provider.trace();
+    let of_part = |id: &RequestId| id.operation == Operation::Delete && id.key.contains(part);
+    trace.iter().filter(|(id, _)| of_part(id)).count()
+}
+
+#[test]
+fn should_send_few_requests_when_the_provider_refuses_only_some_deletes() -> MidgeResult<()> {
+    // Arrange
+    const REFUSED: usize = 100;
+    const PASSES: usize = 20;
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    for index in 0..REFUSED {
+        retire_segment(&mut fixture, format!("wal/locked/{index}"))?;
+    }
+    let trace = fixture.provider.trace();
+    let locked = trace.iter().find(|(id, _)| id.key.contains("wal/locked/"));
+    let (prefix, _) = locked
+        .expect("locked key")
+        .0
+        .key
+        .split_once("locked/")
+        .expect("prefix");
+    refuse_deletes(&fixture, vec![format!("{prefix}locked/")]);
+
+    // Act: each pass also has an object that can be deleted.
+    let mut waits = Vec::new();
+    for pass in 0..PASSES {
+        retire_segment(&mut fixture, format!("wal/open/{pass}"))?;
+        waits.push(reclaim_now(&mut fixture.writer));
+    }
+
+    // Assert
+    let refused = deletes(&fixture, "wal/locked/");
+    assert!(refused <= REFUSED + PASSES * 8, "{refused}");
+    assert_eq!(deletes(&fixture, "wal/open/"), PASSES);
+    assert!(waits[PASSES - 1] > Duration::from_secs(50), "{waits:?}");
+    assert_eq!(fixture.writer.retirement.pending.len(), REFUSED);
+    Ok(())
+}
+
 #[test]
 fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeResult<()> {
     // Arrange
@@ -256,33 +319,16 @@ fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeR
     let mut fixture = Fixture::new()?;
     fixture.writer.cache_generation = fixture.writer.selected.generation;
     for index in 0..OBJECTS {
-        let key = format!("wal/{index}");
-        let digest = Sha256::digest([7; 64]).into();
-        let deadline = Fixture::deadline();
-        let io = BlockingCloud::new(&fixture.cloud, &deadline);
-        io.put_with_precondition(&key, vec![7; 64], &StoragePrecondition::IfAbsent)?;
-        let metadata = io.range_identity(&key)?.expect("retired generation");
-        let retirement = &mut fixture.writer.retirement;
-        retirement.defer(0, Tier::Wal, key, metadata, digest);
+        retire_segment(&mut fixture, format!("wal/{index}"))?;
     }
-    fixture.provider.set_schedule(Schedule::Seeded {
-        seed: 1,
-        fates: vec![Fate::FailBefore(Failure::Server)],
-        scope: Vec::new(),
-        operations: vec![Operation::Delete],
-    });
-    let deletes = |fixture: &Fixture| {
-        let trace = fixture.provider.trace();
-        let of_wal = |id: &RequestId| id.operation == Operation::Delete && id.key.contains("wal/");
-        trace.iter().filter(|(id, _)| of_wal(id)).count()
-    };
+    refuse_deletes(&fixture, Vec::new());
 
     // Act
     let mut waits = Vec::new();
     for _ in 0..PASSES {
         waits.push(reclaim_now(&mut fixture.writer));
     }
-    let refused = deletes(&fixture);
+    let refused = deletes(&fixture, "wal/");
     fixture.provider.set_schedule(Schedule::Eager);
     for _ in 0..3 {
         reclaim_now(&mut fixture.writer);
@@ -294,6 +340,6 @@ fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeR
     assert!(waits[PASSES - 1] > Duration::from_secs(50), "{waits:?}");
     assert!(waits[0] <= Duration::from_secs(1), "{waits:?}");
     assert!(fixture.writer.retirement.pending.is_empty());
-    assert_eq!(deletes(&fixture), refused + OBJECTS);
+    assert_eq!(deletes(&fixture, "wal/"), refused + OBJECTS);
     Ok(())
 }

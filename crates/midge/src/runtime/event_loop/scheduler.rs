@@ -212,6 +212,14 @@ impl EventLoop {
     /// and leaves the queue in order.
     pub(super) fn background_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         self.progress_cloud_seal();
+        let retrying = self
+            .state
+            .wal
+            .cloud_owner()
+            .map(cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload);
+        if let Some(retrying) = retrying {
+            self.state.note_upload_retries(retrying);
+        }
         self.progress_wal_pipeline();
         self.progress_selected_publication();
         if self.wal_group_in_flight() {

@@ -639,13 +639,15 @@ impl Coordinator {
                     let _ = reply.send(result);
                 }
                 Command::Flush(_, turn, _) if !turn.start() => {}
-                Command::Flush(staged, _, reply) => {
+                Command::Flush(staged, turn, reply) => {
                     let result = self.writer.publish_flush(*staged, deadline);
+                    self.writer.settle_turn(&turn, &result);
                     let _ = reply.send(result);
                 }
                 Command::Compact(_, turn, _) if !turn.start() => {}
-                Command::Compact(staged, _, reply) => {
+                Command::Compact(staged, turn, reply) => {
                     let result = self.writer.publish_compaction(&staged, deadline);
+                    self.writer.settle_turn(&turn, &result);
                     drop(staged);
                     let _ = reply.send(result);
                 }

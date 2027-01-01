@@ -155,6 +155,11 @@ impl RuntimeState {
     }
 
     pub(crate) fn mark_immutable_flush_failed(&mut self, flush_id: u64) -> Option<Duration> {
+        let limit = if self.wal.cloud_owner().is_some() {
+            MAX_FLUSH_RETRY_BACKOFF
+        } else {
+            PROMPT_FLUSH_RETRY_BACKOFF
+        };
         let (_, flush) = self.immutable_flush_by_id_mut(flush_id)?;
 
         if flush.phase == ImmutableFlushPhase::RetryPending {
@@ -165,7 +170,7 @@ impl RuntimeState {
         let multiplier = 1_u64 << flush.failures.saturating_sub(1).min(12);
         let delay = INITIAL_FLUSH_RETRY_BACKOFF
             .saturating_mul(u32::try_from(multiplier).unwrap_or(u32::MAX))
-            .min(MAX_FLUSH_RETRY_BACKOFF);
+            .min(limit);
         flush.waiting_for_staging = None;
         flush.phase = ImmutableFlushPhase::RetryPending;
         flush.retry.defer_for(delay);
@@ -282,6 +287,14 @@ impl RuntimeState {
                     flush.retry.defer_for(PROMPT_FLUSH_RETRY_BACKOFF);
                 }
             }
+        }
+    }
+
+    /// Once uploads work again, a flush that failed meanwhile need not wait
+    /// out its delay: writers may be waiting for its memory.
+    pub(crate) fn note_upload_retries(&mut self, retrying: bool) {
+        if std::mem::replace(&mut self.wal.uploads_retrying, retrying) && !retrying {
+            self.hasten_flush_retries();
         }
     }
 

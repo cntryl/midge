@@ -193,13 +193,14 @@ Allow the writer these actions on the database prefix:
 
 | Action | Used for |
 | --- | --- |
-| `s3:GetObject`, `s3:GetObjectVersion` | Reads, recovery and verification |
+| `s3:GetObject` | Reads, recovery and verification |
 | `s3:PutObject`, `s3:AbortMultipartUpload` | Uploads |
 | `s3:DeleteObject` | Removal of replaced objects |
 
 Without `s3:DeleteObject`, every replaced WAL segment and SST stays in the
-bucket. Allow `s3:ListBucket` on the bucket too: without it, S3 answers 403
-instead of 404 for an object that does not exist.
+bucket. Allow `s3:ListBucket` on the bucket too. Creating a database lists its
+prefix, and without this permission S3 answers 403 instead of 404 for an object
+that does not exist.
 
 A deletion on a versioned bucket only adds a delete marker. The bytes stay, and
 are billed, until the lifecycle rule below removes the noncurrent version. So a
@@ -245,10 +246,11 @@ is fenced, so its reads fail with `MidgeError::Fenced`.
 
 The list of objects to delete is kept in memory. After a crash, objects that
 were waiting for deletion, or were uploaded but not yet selected, stay in the
-bucket. They are never read, and each crash can leave at most what was written
-shortly before it. A provider that refuses deletions does not stop the
-database: Midge logs a warning and tries again, at most once a minute while
-nothing can be deleted.
+bucket. They are never read. Usually they are what was replaced shortly before
+the crash, but while deletions are refused or a long backup runs, the list
+grows, and a crash then leaves all of it. A provider that refuses deletions does
+not stop the database: Midge logs a warning and tries a few refused objects
+again after waits that grow to a minute. Treat that warning as a fault to fix.
 
 A backup that was still copying when another writer took over can fail for this
 reason. It returns `MidgeError::Fenced` and publishes no backup at the

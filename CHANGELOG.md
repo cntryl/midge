@@ -76,15 +76,15 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
-- Cleanup of replaced cloud objects waits longer after each pass that deletes
-  nothing, up to a minute, and then tries only a few objects. Before, a
-  provider that refused deletions was sent hundreds of requests a second for as
-  long as the database was open. The log now says why objects stay.
+- Cloud objects whose deletion is refused are tried again a few at a time, after
+  waits that grow to a minute, until one is deleted. Before, a provider that
+  refused deletions was sent hundreds of requests a second for as long as the
+  database was open. The log now says why objects stay.
 - A cloud flush that keeps failing is retried after up to 30 seconds instead of
-  every second, and deletes the SSTs it uploaded if it fails before it is
-  published. Before, a lasting failure could add an SST to the bucket every
-  second. A caller that waits for the flush, and shutdown, still retry every
-  second.
+  every second, and sooner when uploads work again, a caller waits for it, or
+  the engine shuts down. A flush or compaction that certainly was not published
+  deletes the SSTs it uploaded. Before, a lasting failure could add an SST to
+  the bucket every second.
 - Cloud compaction can finish when the local disk budget is small compared with
   the data it merges: it writes several smaller SSTs instead. Before, L0 stayed
   full and writes stopped.
