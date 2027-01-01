@@ -52,14 +52,6 @@ fn options(
         .unwrap()
 }
 
-fn write_options(mode: &str) -> WriteOptions {
-    if mode == "cloud" {
-        WriteOptions::cloud_async()
-    } else {
-        WriteOptions::buffered()
-    }
-}
-
 fn seed(root: &Path, mode: &str) {
     #[cfg(feature = "sqrzl-tests")]
     if mode == "cloud" {
@@ -92,7 +84,7 @@ fn seed(root: &Path, mode: &str) {
                     tx.put(key.to_vec(), value.clone(), None).unwrap();
                 }
                 match tx.commit(WriteOptions::best_effort()) {
-                    Ok(()) => break,
+                    Ok(_) => break,
                     Err(MidgeError::Busy(_)) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -112,7 +104,7 @@ fn micros(at: SystemTime) -> u64 {
     u64::try_from(at.duration_since(UNIX_EPOCH).unwrap().as_micros()).unwrap()
 }
 
-fn writes(engine: &Engine, id: u32, mode: &str, stop: &AtomicBool, ack: &mpsc::SyncSender<u64>) {
+fn writes(engine: &Engine, id: u32, stop: &AtomicBool, ack: &mpsc::SyncSender<u64>) {
     let mut ordinal = 0_u32;
     while !stop.load(Ordering::Acquire) {
         let result = engine
@@ -123,10 +115,10 @@ fn writes(engine: &Engine, id: u32, mode: &str, stop: &AtomicBool, ack: &mpsc::S
                     vec![37; 1024],
                     None,
                 )?;
-                tx.commit(write_options(mode))
+                tx.commit(WriteOptions::buffered())
             });
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if ordinal == 0 {
                     let _ = ack.try_send(micros(SystemTime::now()));
                 }
@@ -174,7 +166,7 @@ pub(super) fn writer_process(args: &[String]) {
         {
             let id = cf.id();
             let (engine, stop, ack) = (&engine, &stop, &ack);
-            threads.spawn(move || writes(engine, id, mode, stop, ack));
+            threads.spawn(move || writes(engine, id, stop, ack));
         }
         let until = Instant::now() + TIMEOUT;
         let earliest = (0..4)

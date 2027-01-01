@@ -76,7 +76,7 @@ fn seed(engine: &Engine) -> Vec<ColumnFamilyHandle> {
         }
         tx.put(GENERATION_KEY.to_vec(), vec![0], None)
             .expect("seed generation marker");
-        tx.commit(WriteOptions::cloud_strict())
+        tx.commit(WriteOptions::strict())
             .expect("seed tombstone targets");
         engine.flush_cf(cf).expect("seed older SST");
     }
@@ -273,8 +273,8 @@ fn write(
             tx.delete_range(vec![b'd', part * 8], vec![b'd', (part + 1) * 8])
                 .expect("dense range tombstones");
         }
-        match tx.commit(WriteOptions::cloud_strict()) {
-            Ok(()) => return,
+        match tx.commit(WriteOptions::strict()) {
+            Ok(_) => return,
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 std::thread::sleep(Duration::from_millis(25));
             }

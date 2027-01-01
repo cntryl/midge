@@ -216,7 +216,7 @@ impl CommitHandle {
     /// The commit's sequence or error, or `None` while it is still open.
     ///
     /// The sequence is the one
-    /// [`Transaction::commit_with_sequence`](crate::Transaction::commit_with_sequence)
+    /// [`Transaction::commit`](crate::Transaction::commit)
     /// returns, and the errors are those of
     /// [`Transaction::commit`](crate::Transaction::commit). Asking again gives
     /// the same answer.

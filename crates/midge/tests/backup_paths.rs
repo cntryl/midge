@@ -46,7 +46,7 @@ fn should_restore_the_surviving_family_when_the_last_writer_was_dropped_before_r
             .begin_tx(family.id(), TransactionMode::ReadWrite)
             .unwrap();
         write.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-        frontier = write.commit_with_sequence(WriteOptions::sync()).unwrap();
+        frontier = write.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(family).unwrap();
     }
     engine.drop_column_family(retired.id()).unwrap();
@@ -90,7 +90,7 @@ fn should_reject_backup_overlap_before_mutation() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     // Keep the tiny transaction resident: flush completion precedes WAL retirement,
     // which would make a whole-directory comparison race background maintenance.
     let before = inventory(&source);
@@ -272,7 +272,7 @@ fn should_preserve_both_paths_when_the_cloud_inventory_does_not_match_its_cut(
     let engine = Engine::open(options(&directory.path().join("source"))?)?;
     let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())?;
+    write.commit(WriteOptions::strict())?;
     let timeout = Duration::from_secs(10);
     let first = directory.path().join("first");
     let second = directory.path().join("second");

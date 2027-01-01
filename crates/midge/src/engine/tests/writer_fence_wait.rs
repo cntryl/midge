@@ -10,9 +10,9 @@ const WRITER_FENCE: &str = ".midge_writer_effect.v2.lock";
 fn open(directory: &std::path::Path, transaction_pool: usize) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(directory)
-            .transaction_memory_pool_size(transaction_pool)
-            .storage_io_timeout(Duration::from_secs(1))
-            .runtime_response_timeout(Duration::from_secs(30))
+            .transaction_memory_pool_size_for_testing(transaction_pool)
+            .storage_io_timeout_for_testing(Duration::from_secs(1))
+            .runtime_response_timeout_for_testing(Duration::from_secs(30))
             .build()?,
     )
 }
@@ -23,7 +23,8 @@ fn put(engine: &Engine, key: &[u8], options: WriteOptions) -> MidgeResult<()> {
         .expect("the default family exists");
     let mut write = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     write.put(key.to_vec(), vec![7; 8 * 1024], None)?;
-    write.commit(options)
+    write.commit(options)?;
+    Ok(())
 }
 
 /// Whether each key is present after a reopen.
@@ -75,7 +76,7 @@ fn commit_past_a_busy_fence(
 ) -> MidgeResult<BusyFence> {
     let directory = tempfile::tempdir()?;
     let mut engine = open(directory.path(), transaction_pool)?;
-    put(&engine, b"before", WriteOptions::sync())?;
+    put(&engine, b"before", WriteOptions::strict())?;
     let root = cntryl_midge_core::io::RealFs::new(directory.path())
         .map_err(cntryl_midge_core::io::FsError::into_midge)?;
     assert!(
@@ -96,7 +97,7 @@ fn commit_past_a_busy_fence(
         .get_column_family("default")
         .expect("the default family exists");
     let flushed = engine.flush_cf(&family);
-    let later = put(&engine, b"later", WriteOptions::sync());
+    let later = put(&engine, b"later", WriteOptions::strict());
     let shutdown = engine.shutdown(Duration::from_secs(20));
     drop(engine);
     let present = present_after_reopen(directory.path(), &[b"before", b"refused", b"later"])?;
@@ -119,8 +120,8 @@ fn should_accept_later_writes_when_the_writer_fence_was_busy_past_the_storage_ti
     let [resident, spilled] = POOLS;
 
     // Act
-    let resident = commit_past_a_busy_fence(resident, WriteOptions::sync())?;
-    let spilled = commit_past_a_busy_fence(spilled, WriteOptions::sync())?;
+    let resident = commit_past_a_busy_fence(resident, WriteOptions::strict())?;
+    let spilled = commit_past_a_busy_fence(spilled, WriteOptions::strict())?;
 
     // Assert
     resident.assert_only_refused();
@@ -151,7 +152,7 @@ fn should_accept_later_writes_when_a_read_for_a_spilled_check_timed_out() -> Mid
     let _scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;
     let mut engine = open(directory.path(), 1024)?;
-    put(&engine, b"before", WriteOptions::sync())?;
+    put(&engine, b"before", WriteOptions::strict())?;
     let family = engine
         .get_column_family("default")
         .expect("the default family exists");
@@ -165,8 +166,8 @@ fn should_accept_later_writes_when_a_read_for_a_spilled_check_timed_out() -> Mid
     .expect("fail one read");
 
     // Act
-    let refused = insert.commit(WriteOptions::sync());
-    let later = put(&engine, b"later", WriteOptions::sync());
+    let refused = insert.commit(WriteOptions::strict());
+    let later = put(&engine, b"later", WriteOptions::strict());
     engine.shutdown(Duration::from_secs(20))?;
     drop(engine);
     let present = present_after_reopen(directory.path(), &[b"before", b"refused", b"later"])?;
@@ -187,13 +188,13 @@ fn should_stop_the_writer_when_a_commit_times_out_after_its_append() -> MidgeRes
         let _scenario = fail::FailScenario::setup();
         let directory = tempfile::tempdir()?;
         let mut engine = open(directory.path(), pool)?;
-        put(&engine, b"before", WriteOptions::sync())?;
+        put(&engine, b"before", WriteOptions::strict())?;
         fail::cfg("midge::wal::before_physical_sync", "1*sleep(2500)->off")
             .expect("delay the sync");
 
         // Act
-        let unknown = put(&engine, b"unknown", WriteOptions::sync());
-        let later = put(&engine, b"later", WriteOptions::sync());
+        let unknown = put(&engine, b"unknown", WriteOptions::strict());
+        let later = put(&engine, b"later", WriteOptions::strict());
         let _ = engine.shutdown(Duration::from_secs(20));
         drop(engine);
         let present = present_after_reopen(directory.path(), &[b"before", b"later"])?;

@@ -95,9 +95,9 @@ impl Database {
     fn open_on(path: &Path, device: &CrashDevice, clock: &SimulatedClock) -> Engine {
         Engine::open(
             OpenOptions::local(path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .lease_ttl(LEASE_TTL)
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .build()
@@ -141,7 +141,7 @@ fn commit(engine: &Engine, key: &str, bytes: usize, options: WriteOptions) -> Mi
     let family = engine.get_column_family("default").expect("default").id();
     let mut transaction = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     transaction.put(key.as_bytes().to_vec(), vec![7; bytes], None)?;
-    transaction.commit(options)
+    transaction.commit(options).map(drop)
 }
 
 fn buffered(engine: &Engine, key: &str) -> MidgeResult<()> {
@@ -262,7 +262,7 @@ fn should_recover_a_selected_prefix_when_power_fails_with_appends_past_the_in_fl
     let _failpoints = failpoints();
     let database = Database::new();
     let engine = database.open();
-    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    commit(&engine, "seed", 8, WriteOptions::strict()).expect("seed");
 
     let image = std::thread::scope(|threads| {
         let hold = Hold::at(ROOT_REPLACE);
@@ -291,7 +291,7 @@ fn should_ignore_a_torn_tail_when_power_fails_during_an_overlapped_sync() {
     let _failpoints = failpoints();
     let database = Database::new();
     let engine = database.open();
-    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    commit(&engine, "seed", 8, WriteOptions::strict()).expect("seed");
 
     let images = std::thread::scope(|threads| {
         let hold = Hold::at(BARRIER);
@@ -325,7 +325,7 @@ fn should_fence_the_writer_when_an_overlapped_sync_fails_after_later_appends() {
     let _failpoints = failpoints();
     let database = Database::new();
     let engine = database.open();
-    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    commit(&engine, "seed", 8, WriteOptions::strict()).expect("seed");
     fail::cfg("midge::wal::inject_overlapped_sync_failure", "return").expect("fail the sync");
 
     let (strict, afterwards) = std::thread::scope(|threads| {
@@ -337,7 +337,7 @@ fn should_fence_the_writer_when_an_overlapped_sync_fails_after_later_appends() {
 
         // Act
         drop(hold);
-        let strict = commit(&engine, "strict", 8, WriteOptions::sync());
+        let strict = commit(&engine, "strict", 8, WriteOptions::strict());
         let afterwards = buffered(&engine, "afterwards");
         (strict, afterwards)
     });
@@ -369,7 +369,7 @@ fn should_return_a_sync_commit_only_after_it_is_covered_when_a_batched_sync_is_h
         let (acknowledge, acknowledged) = bounded(1);
         let writer = &engine;
         threads.spawn(move || {
-            let _ = acknowledge.send(commit(writer, "strict", 8, WriteOptions::sync()));
+            let _ = acknowledge.send(commit(writer, "strict", 8, WriteOptions::strict()));
         });
         let early = acknowledged.recv_timeout(Duration::from_millis(200));
         assert!(early.is_err(), "sync commit returned during the held sync");
@@ -442,7 +442,7 @@ fn should_accept_every_commit_when_buffered_writers_overlap_real_syncs() {
     let directory = tempfile::tempdir().expect("database directory");
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options"),
     )
@@ -482,7 +482,7 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
     let directory = tempfile::tempdir().expect("database directory");
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .writer_handoff(WriterHandoffConfig::new(1))
             .lease_ttl(TTL)
             .build()
@@ -517,7 +517,7 @@ fn should_keep_the_writer_when_a_lease_renewal_lands_during_a_held_sync() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    commit(&engine, "after", 8, WriteOptions::sync()).expect("commit after the renewal");
+    commit(&engine, "after", 8, WriteOptions::strict()).expect("commit after the renewal");
 }
 
 #[test]
@@ -527,7 +527,7 @@ fn should_acknowledge_buffered_commits_when_a_flush_holds_its_seal() {
     let database = Database::new();
     let engine = database.open();
     let family = engine.get_column_family("default").expect("default");
-    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    commit(&engine, "seed", 8, WriteOptions::strict()).expect("seed");
 
     let during_seal = std::thread::scope(|threads| {
         let hold = Hold::at(ROOT_REPLACE);
@@ -542,7 +542,7 @@ fn should_acknowledge_buffered_commits_when_a_flush_holds_its_seal() {
         flush.join().expect("flush thread").expect("flush");
         image
     });
-    commit(&engine, "after", 8, WriteOptions::sync()).expect("strict commit after the seal");
+    commit(&engine, "after", 8, WriteOptions::strict()).expect("strict commit after the seal");
     let after_seal = database.power_loss(None);
 
     // Assert
@@ -559,7 +559,7 @@ fn should_report_the_seal_error_when_a_flush_loses_its_seal() {
     let database = Database::new();
     let mut engine = database.open();
     let family = engine.get_column_family("default").expect("default");
-    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    commit(&engine, "seed", 8, WriteOptions::strict()).expect("seed");
     fail::cfg(SEGMENTS_DURABLE, "return").expect("fail the seal");
 
     // Act
@@ -593,7 +593,7 @@ fn should_accept_every_commit_when_flushes_switch_segments_under_steady_writes()
     let database = Database::new();
     let engine = database.open();
     let family = engine.get_column_family("default").expect("default");
-    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    commit(&engine, "seed", 8, WriteOptions::strict()).expect("seed");
     fail::cfg(SWITCH, "sleep(50)").expect("slow the switch");
 
     // Act
@@ -618,7 +618,7 @@ fn should_accept_every_commit_when_flushes_switch_segments_under_steady_writes()
         commits
     });
     fail::remove(SWITCH);
-    commit(&engine, "last", 8, WriteOptions::sync()).expect("strict commit");
+    commit(&engine, "last", 8, WriteOptions::strict()).expect("strict commit");
 
     // Assert
     let keys: Vec<&str> = commits.iter().map(|(_, key)| key.as_str()).collect();

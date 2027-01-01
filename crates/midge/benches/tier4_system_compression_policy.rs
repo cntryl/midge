@@ -8,10 +8,8 @@
 #[path = "./stress_config.rs"]
 mod stress_config;
 
-use cntryl_midge::{Engine, Goal, OpenOptions, TransactionMode, WorkloadProfile, WriteOptions};
+use cntryl_midge::{Engine, Goal, OpenOptions, TransactionMode, WriteOptions};
 use cntryl_stress::{stress, stress_main, ObservationDirection, ObservationUnit, StressContext};
-use std::fs;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 const FLUSHES: usize = 16;
@@ -147,25 +145,6 @@ fn records(shape: RecordShape) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-fn final_sst_bytes(path: &Path) -> u64 {
-    fs::read_dir(path.join("sst"))
-        .expect("read final SST directory")
-        .map(|entry| {
-            let entry = entry.expect("read final SST entry");
-            if entry
-                .file_type()
-                .expect("read final SST file type")
-                .is_file()
-                && entry.path().extension().is_some_and(|ext| ext == "sst")
-            {
-                entry.metadata().expect("read final SST metadata").len()
-            } else {
-                0
-            }
-        })
-        .sum()
-}
-
 fn goal_name(goal: Goal) -> &'static str {
     match goal {
         Goal::Latency => "latency_lz4",
@@ -181,8 +160,7 @@ fn execute_workload(shape: RecordShape, goal: Goal) -> WorkloadOutcome {
     let mut engine = Engine::open(
         OpenOptions::local(temp.path())
             .goal(goal)
-            .workload(WorkloadProfile::WriteHeavy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build compression-policy benchmark options"),
     )
@@ -232,6 +210,14 @@ fn execute_workload(shape: RecordShape, goal: Goal) -> WorkloadOutcome {
         .compact_all()
         .expect("complete compression-policy benchmark compaction");
     flush_compaction += compaction_started.elapsed();
+    let final_sst_bytes = engine
+        .metrics()
+        .get_storage_layout()
+        .expect("read final SST layout")
+        .levels
+        .iter()
+        .map(|level| level.total_bytes)
+        .sum();
     engine
         .shutdown(Duration::from_secs(30))
         .expect("cleanly shut down compression-policy benchmark database");
@@ -241,7 +227,7 @@ fn execute_workload(shape: RecordShape, goal: Goal) -> WorkloadOutcome {
         ingest,
         flush_compaction,
         total,
-        final_sst_bytes: final_sst_bytes(temp.path()),
+        final_sst_bytes,
     }
 }
 

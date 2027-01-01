@@ -465,9 +465,9 @@ impl Harness {
     fn options(&self) -> OpenOptions {
         let root: Arc<dyn Fs> = Arc::new(self.device.fs());
         OpenOptions::local(self.directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
-            .lease_clock_skew_tolerance(Duration::ZERO)
+            .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(self.lease_clock.clone()))
             .ttl_clock(Arc::clone(&self.ttl_clock) as Arc<dyn Clock>)
             .filesystem_for_testing(root)
@@ -548,12 +548,12 @@ impl Harness {
         }
         let clock = self.now_millis();
         let options = if sync {
-            WriteOptions::sync()
+            WriteOptions::strict()
         } else {
             WriteOptions::buffered()
         };
         match tx.commit(options) {
-            Ok(()) => self.model.commit(clock, ops.to_vec(), sync),
+            Ok(_) => self.model.commit(clock, ops.to_vec(), sync),
             Err(MidgeError::WriteStall(_)) => {
                 // Local write stalls reject admission before the transaction is applied.
                 // Compare immediately so the model also detects an accidental partial write.

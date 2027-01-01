@@ -65,7 +65,8 @@ fn read_row(engine: &Engine, cf_id: cntryl_midge::ColumnFamilyId) -> Option<cntr
 fn commit_row(engine: &Engine, family: &ColumnFamilyHandle) -> cntryl_midge::MidgeResult<()> {
     let mut tx = engine.begin_tx(family.id(), cntryl_midge::TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(cntryl_midge::WriteOptions::sync())
+    tx.commit(cntryl_midge::WriteOptions::strict())?;
+    Ok(())
 }
 
 #[test]
@@ -136,7 +137,7 @@ fn should_exclude_rejected_write_when_stop_interrupts_retry() {
             retry_write_stall_observed(engine, family.id(), &stop, || {
                 attempts += 1;
                 stop.store(true, Ordering::Release);
-                Err(cntryl_midge::MidgeError::write_stall(
+                Err::<(), _>(cntryl_midge::MidgeError::write_stall(
                     cntryl_midge::WriteStallReason::Deferred,
                     "constructed rejection".into(),
                 ))

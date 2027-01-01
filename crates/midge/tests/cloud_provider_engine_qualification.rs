@@ -121,7 +121,7 @@ fn put_upgrade_value(engine: &Engine, family: &ColumnFamilyHandle, key: &'static
         .put(key.to_vec(), key.to_vec(), None)
         .expect("put upgrade value");
     write
-        .commit(WriteOptions::cloud_strict())
+        .commit(WriteOptions::strict())
         .expect("commit upgrade value");
     engine.flush_cf(family).expect("flush upgrade value");
 }
@@ -139,7 +139,7 @@ fn should_recover_engine_from_sqrzl_s3_after_local_cache_loss() {
 }
 
 #[test]
-fn should_recover_spilled_cloud_strict_transaction_when_sqrzl_cache_is_lost() {
+fn should_recover_spilled_strict_cloud_transaction_when_sqrzl_cache_is_lost() {
     // Arrange
     let label = "sqrzl-spilled-sync";
     require_sqrzl(label);
@@ -153,7 +153,7 @@ fn should_recover_spilled_cloud_strict_transaction_when_sqrzl_cache_is_lost() {
             CloudStorageLocation::new(provider.clone(), prefix.clone()),
         )
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
-        .transaction_memory_pool_size(8 * 1024)
+        .transaction_memory_pool_size_for_testing(8 * 1024)
         .build()
         .unwrap()
     };
@@ -166,7 +166,7 @@ fn should_recover_spilled_cloud_strict_transaction_when_sqrzl_cache_is_lost() {
     assert!(scratch.read_dir().unwrap().next().is_some());
 
     // Act
-    writer.commit(WriteOptions::cloud_strict()).unwrap();
+    writer.commit(WriteOptions::strict()).unwrap();
     let cleaned = scratch.read_dir().unwrap().next().is_none();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
@@ -220,7 +220,7 @@ fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
         .unwrap();
     tx.put(b"sst-key".to_vec(), b"sst-value".to_vec(), None)
         .unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     let flushed = sqrzl_selected_root(&provider, &prefix);
     let mut tx = engine
@@ -228,7 +228,7 @@ fn should_replay_published_azure_wal_after_complete_local_cache_loss() {
         .unwrap();
     tx.put(b"wal-key".to_vec(), b"wal-value".to_vec(), None)
         .unwrap();
-    tx.commit(WriteOptions::cloud_strict()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     // A clean shutdown would checkpoint the row into a table, so the writer
     // stays open and a successor takes over after its lease has expired.
     let published = sqrzl_selected_root(&provider, &prefix);
@@ -417,7 +417,7 @@ fn should_rollback_partition_set_after_partial_sqrzl_compaction_upload() {
                 CloudStorageLocation::new(provider.clone(), database_prefix.clone()),
             )
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(4 * 1024)
             .build()
             .expect("build Sqrzl compaction options"),
@@ -554,7 +554,7 @@ fn partitioned_compaction_round_trip_over_sqrzl(
             // together; a smaller fixture budget rejects the upload before
             // this test can exercise cache-loss recovery.
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(SQRZL_PARTITIONED_TARGET_SST_SIZE)
             .build()
             .map_err(|error| format!("{label}: build Sqrzl compaction options: {error}"))?,
@@ -615,7 +615,7 @@ fn seed_sqrzl_partitioned_compaction_data(
             None,
         )
         .map_err(|error| format!("{label}: put overlapping source key: {error}"))?;
-        tx.commit(WriteOptions::cloud_strict())
+        tx.commit(WriteOptions::strict())
             .map_err(|error| format!("{label}: cloud-strict commit: {error}"))?;
         engine
             .flush_cf(cf)
@@ -770,7 +770,7 @@ fn engine_recovers_from_provider_after_local_cache_loss(
             None,
         )
         .expect("put value");
-        tx.commit(WriteOptions::cloud_strict())
+        tx.commit(WriteOptions::strict())
             .expect("cloud-strict commit");
         engine.flush_cf(&default_handle).expect("force SST upload");
     }
@@ -831,7 +831,7 @@ fn engine_recovers_from_sqrzl_topology_after_local_cache_loss(
         None,
     )
     .expect("put value");
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
         .expect("cloud-strict commit");
     engine.flush_cf(&default_handle).expect("force SST upload");
     engine

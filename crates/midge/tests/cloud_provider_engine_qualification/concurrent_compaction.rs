@@ -109,7 +109,7 @@ fn should_backpressure_oversized_sqrzl_rewrite_when_staging_cannot_hold_both_cop
         write
             .put(b"overlap".to_vec(), vec![generation], None)
             .unwrap();
-        write.commit(WriteOptions::cloud_strict()).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         source.flush_cf(&family).unwrap();
     }
     source.shutdown(WAIT).unwrap();
@@ -152,10 +152,10 @@ fn open(cache: &Path, location: &CloudStorageLocation, disk: u64, background: bo
         OpenOptions::cloud(cache, location.clone())
             .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
             .local_storage_budget(disk)
-            .compaction_concurrency(2)
-            .background_compaction(background)
-            .storage_io_timeout(Duration::from_secs(4))
-            .runtime_response_timeout(WAIT)
+            .compaction_concurrency_for_testing(2)
+            .background_compaction_for_testing(background)
+            .storage_io_timeout_for_testing(Duration::from_secs(4))
+            .runtime_response_timeout_for_testing(WAIT)
             .build()
             .unwrap(),
     )
@@ -170,7 +170,7 @@ fn seed_rewrite(engine: &Engine, family: &ColumnFamilyHandle) {
         write.put(vec![index], vec![index; 4096], None).unwrap();
         // Overlapping source ranges force a rewrite instead of a manifest move.
         write.put(b"overlap".to_vec(), vec![index], None).unwrap();
-        write.commit(WriteOptions::cloud_strict()).unwrap();
+        write.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(family).unwrap();
     }
 }

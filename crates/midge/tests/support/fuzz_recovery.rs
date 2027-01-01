@@ -49,7 +49,9 @@ pub fn seed_wal(path: &Path) -> (String, usize) {
         transaction
             .put(vec![index], vec![index; 64], None)
             .expect("put seed row");
-        transaction.commit(WriteOptions::sync()).expect("seed row");
+        transaction
+            .commit(WriteOptions::strict())
+            .expect("seed row");
     }
     engine.shutdown(Duration::from_secs(5)).expect("close seed");
     assert!(length() > header, "seed rows left the selected segment");

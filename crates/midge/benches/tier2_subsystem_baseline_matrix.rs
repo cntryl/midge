@@ -305,18 +305,12 @@ fn common_parameters(ctx: &mut StressContext, operations: usize) {
 }
 
 fn run_fill(ctx: &mut StressContext, scenario: &'static str, random: bool, write: WriteOptions) {
-    let count = if write.is_sync() {
-        SYNC_OPERATIONS
-    } else {
-        OPERATIONS
-    };
+    let strict = write == WriteOptions::strict();
+    let count = if strict { SYNC_OPERATIONS } else { OPERATIONS };
     common_parameters(ctx, count);
     ctx.parameter("logical_unit", "put");
     ctx.parameter("key_order", if random { "random" } else { "sequential" });
-    ctx.parameter(
-        "commit_mode",
-        if write.is_sync() { "sync" } else { "buffered" },
-    );
+    ctx.parameter("commit_mode", if strict { "sync" } else { "buffered" });
     let base = Baseline::open();
     let before = base.metrics();
     let timed = fill(&base, count, random, write);
@@ -352,7 +346,7 @@ fn tier2_baseline_fillrandom_local_sync(ctx: &mut StressContext) {
         ctx,
         "tier2_baseline_fillrandom_local_sync",
         true,
-        WriteOptions::sync(),
+        WriteOptions::strict(),
     );
 }
 

@@ -1,6 +1,6 @@
 use cntryl_midge::{
     ColumnFamilyHandle, Engine, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, Query,
-    SharedMemoryBudget, TransactionMode, WorkloadProfile, WriteOptions,
+    SharedMemoryBudget, TransactionMode, WriteOptions,
 };
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 fn overwrite(engine: &Engine, family: &ColumnFamilyHandle, byte: u8) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     transaction.put(b"key".to_vec(), vec![byte; 64 * 1024], None)?;
-    transaction.commit(WriteOptions::buffered())
+    transaction.commit(WriteOptions::buffered())?;
+    Ok(())
 }
 
 fn commit_cloud_async_when_admitted(
@@ -22,8 +23,8 @@ fn commit_cloud_async_when_admitted(
         for (key, value) in entries {
             transaction.put(key.clone(), value.clone(), None)?;
         }
-        match transaction.commit(WriteOptions::cloud_async()) {
-            Ok(()) => return Ok(()),
+        match transaction.commit(WriteOptions::buffered()) {
+            Ok(_) => return Ok(()),
             Err(MidgeError::WriteStall(_)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(!remaining.is_zero(), "cloud write admission never cleared");
@@ -41,7 +42,7 @@ fn should_reclaim_overwrites_after_the_last_in_memory_snapshot_drops() {
         OpenOptions::in_memory()
             .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(512 * 1024)
+            .memtable_flush_threshold_for_testing(512 * 1024)
             .build()
             .unwrap(),
     )
@@ -80,8 +81,8 @@ fn verify_pinned_flush_admission(options: cntryl_midge::OpenOptionsBuilder, poli
         options
             .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(512 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(512 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -148,7 +149,7 @@ fn verify_pinned_flush_admission(options: cntryl_midge::OpenOptionsBuilder, poli
 #[test]
 fn should_clear_local_flush_pressure_when_retired_generations_are_unpinned() {
     let path = tempfile::tempdir().unwrap();
-    verify_pinned_flush_admission(OpenOptions::local(path.path()), WriteOptions::sync());
+    verify_pinned_flush_admission(OpenOptions::local(path.path()), WriteOptions::strict());
 }
 
 #[test]
@@ -158,7 +159,7 @@ fn should_clear_cloud_flush_pressure_when_retired_generations_are_unpinned() {
     let options = OpenOptions::cloud_simulated(path.path(), "bucket", "retired-generations");
     // Act
     // Assert: the fixture checks exact historical rows and resumed admission.
-    verify_pinned_flush_admission(options, WriteOptions::cloud_strict());
+    verify_pinned_flush_admission(options, WriteOptions::strict());
 }
 
 #[test]
@@ -175,7 +176,7 @@ fn should_recover_long_bound_cloud_metadata_at_32_mib() {
             "long-metadata",
         )
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
     };
@@ -188,7 +189,7 @@ fn should_recover_long_bound_cloud_metadata_at_32_mib() {
         transaction
             .put(key, vec![u8::try_from(sequence).unwrap(); 15_000], None)
             .unwrap();
-        transaction.commit(WriteOptions::cloud_strict()).unwrap();
+        transaction.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&family).unwrap();
     }
     engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
@@ -233,7 +234,6 @@ fn should_finish_shutdown_flush_after_reopening_at_8_mib() {
             "8mib-reopen-flush",
         )
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
         .build()
         .unwrap()
@@ -297,9 +297,8 @@ fn should_scan_overlapping_long_indexes_at_32_mib() {
             "overlapping-indexes",
         )
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
     };
@@ -316,7 +315,7 @@ fn should_scan_overlapping_long_indexes_at_32_mib() {
                     .put(key.clone(), vec![generation; 32_768], None)
                     .unwrap();
             }
-            transaction.commit(WriteOptions::cloud_async()).unwrap();
+            transaction.commit(WriteOptions::buffered()).unwrap();
         }
         engine.flush_cf(&family).unwrap();
     }
@@ -458,7 +457,7 @@ fn should_reuse_a_wide_sst_block_during_point_reads() {
         OpenOptions::local(directory.path())
             .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
             .with_memtable_size_limit(512 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -558,7 +557,8 @@ fn put_synced(engine: &Engine, key: &[u8], value: Vec<u8>) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut transaction = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value, None)?;
-    transaction.commit(WriteOptions::sync())
+    transaction.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn read_length(engine: &Engine, key: &[u8]) -> Result<Option<usize>, String> {
@@ -595,7 +595,7 @@ fn put_small_entries(engine: &Engine, entries: u32) {
                 })
                 .and_then(|()| transaction.commit(WriteOptions::buffered()));
             match result {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -616,7 +616,8 @@ fn delete_sessions(engine: &Engine, sessions: std::ops::Range<u32>) -> MidgeResu
     for index in sessions {
         transaction.delete_range(nested_name(index, "/"), nested_name(index, "0"))?;
     }
-    transaction.commit(WriteOptions::buffered())
+    transaction.commit(WriteOptions::buffered())?;
+    Ok(())
 }
 
 #[test]
@@ -627,7 +628,7 @@ fn should_read_small_entries_when_compaction_has_merged_their_files() {
     let engine = Engine::open(
         OpenOptions::local(path.path())
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )

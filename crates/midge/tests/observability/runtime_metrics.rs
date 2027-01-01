@@ -146,7 +146,7 @@ fn should_install_explicit_memtable_limits_in_runtime_metrics_when_both_are_set(
     let engine = Engine::open(
         OpenOptions::in_memory()
             .with_memtable_size_limit(memtable_size)
-            .with_memtable_flush_threshold(flush_threshold)
+            .memtable_flush_threshold_for_testing(flush_threshold)
             .build()
             .expect("build options"),
     )

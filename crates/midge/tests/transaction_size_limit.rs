@@ -41,7 +41,7 @@ fn cloud(directory: &Path) -> OpenOptionsBuilder {
 fn open(directory: &Path, mode: Mode) -> MidgeResult<Engine> {
     let options = match mode {
         Mode::Resident => cloud(directory).cloud_wal_recovery_memory_budget(32 * MIB),
-        Mode::Spilled => cloud(directory).transaction_memory_pool_size(256 * 1024),
+        Mode::Spilled => cloud(directory).transaction_memory_pool_size_for_testing(256 * 1024),
     };
     Engine::open(options.build()?)
 }
@@ -121,7 +121,7 @@ fn fill(
 }
 
 /// Fill one transaction to the limit, or just above it, and commit it.
-fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResult<()>> {
+fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResult<u64>> {
     let directory = tempfile::tempdir()?;
     let engine = open(directory.path(), mode)?;
     let limit = engine.max_transaction_bytes().expect("cloud has a limit");
@@ -133,7 +133,7 @@ fn commit_at_limit(kind: Kind, mode: Mode, above: bool) -> MidgeResult<MidgeResu
         matches!(mode, Mode::Spilled),
         "{kind:?} {mode:?}"
     );
-    Ok(tx.commit(WriteOptions::cloud_async()))
+    Ok(tx.commit(WriteOptions::buffered()))
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn should_accept_a_resident_transaction_when_its_staged_size_reaches_the_replay_
     // Act
     let staged = tx.staged_bytes();
     let resident = !has_spill_files(directory.path());
-    let committed = tx.commit(WriteOptions::cloud_async());
+    let committed = tx.commit(WriteOptions::buffered());
 
     // Assert
     assert!(resident);
@@ -215,8 +215,8 @@ fn should_count_a_large_row_as_the_checkpoint_does() -> MidgeResult<()> {
 
     // Act
     let sizes = (within.staged_bytes(), above.staged_bytes());
-    let within = within.commit(WriteOptions::cloud_async());
-    let above = above.commit(WriteOptions::cloud_async());
+    let within = within.commit(WriteOptions::buffered());
+    let above = above.commit(WriteOptions::buffered());
 
     // Assert
     assert!(sizes.0 <= limit && sizes.1 > limit, "{sizes:?} {limit}");

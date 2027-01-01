@@ -26,15 +26,15 @@ fn debt_limit() -> WriteBackpressureConfig {
 fn options(path: &Path) -> OpenOptions {
     OpenOptions::local(path)
         .goal(Goal::Economy)
-        .background_compaction(false)
-        .write_backpressure(debt_limit())
-        .transaction_memory_pool_size(8 * 1024)
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(debt_limit())
+        .transaction_memory_pool_size_for_testing(8 * 1024)
         .build()
         .expect("local options")
 }
 
 fn waiting() -> WriteOptions {
-    WriteOptions::sync().with_admission_timeout(HANG_LIMIT)
+    WriteOptions::strict().with_admission_timeout(HANG_LIMIT)
 }
 
 fn put(
@@ -45,7 +45,8 @@ fn put(
 ) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
-    tx.commit(opts)
+    tx.commit(opts)?;
+    Ok(())
 }
 
 /// Flush L0 files until compaction debt refuses writes. Only `compact_all`
@@ -101,7 +102,7 @@ impl Database {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Engine::open(options(directory.path())).expect("open");
         let family = engine.create_column_family("pressure").expect("family");
-        stall(&engine, &family, WriteOptions::sync());
+        stall(&engine, &family, WriteOptions::strict());
         Self {
             directory,
             engine,
@@ -153,11 +154,11 @@ fn should_refuse_definitely_when_the_admission_deadline_passes() {
         engine,
         family,
         LATE,
-        WriteOptions::sync().with_admission_timeout(timeout),
+        WriteOptions::strict().with_admission_timeout(timeout),
     );
     let waited = started.elapsed();
     engine.compact_all().expect("compact");
-    put(engine, family, b"after", WriteOptions::sync()).expect("room again");
+    put(engine, family, b"after", WriteOptions::strict()).expect("room again");
 
     // Assert
     assert!(waited >= timeout, "refused after {waited:?}: {refused:?}");
@@ -178,7 +179,7 @@ fn should_refuse_at_once_when_the_refusal_can_never_clear() -> MidgeResult<()> {
     let mut engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "never-clears")
             .local_storage_budget(256 * 1024 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let family = engine.get_column_family("default").expect("family");
@@ -189,7 +190,7 @@ fn should_refuse_at_once_when_the_refusal_can_never_clear() -> MidgeResult<()> {
     }
 
     // Act: the test would hang if the engine waited for the deadline.
-    let refused = tx.commit(WriteOptions::cloud_async().with_admission_timeout(Duration::MAX));
+    let refused = tx.commit(WriteOptions::buffered().with_admission_timeout(Duration::MAX));
 
     // Assert
     // The flush staging window is smaller than the transaction.
@@ -301,7 +302,7 @@ fn should_apply_a_spilled_commit_once_when_it_waited_for_room() {
     let directory = tempfile::tempdir().expect("directory");
     let mut engine = Engine::open(options(directory.path())).expect("open");
     let family = engine.get_column_family("default").expect("family");
-    stall(&engine, &family, WriteOptions::sync());
+    stall(&engine, &family, WriteOptions::strict());
     let mut tx = engine
         .begin_tx(family.id(), TransactionMode::ReadWrite)
         .expect("begin");
@@ -310,7 +311,7 @@ fn should_apply_a_spilled_commit_once_when_it_waited_for_room() {
 
     // Act
     let committed = std::thread::scope(|scope| {
-        let commit = scope.spawn(|| tx.commit_with_sequence(waiting()));
+        let commit = scope.spawn(|| tx.commit(waiting()));
         wait_until_waiting(&engine, &family, &commit);
         engine.compact_all().expect("compact");
         commit.join().expect("commit thread")
@@ -319,8 +320,7 @@ fn should_apply_a_spilled_commit_once_when_it_waited_for_room() {
         let tx = engine
             .begin_tx(family.id(), TransactionMode::ReadOnly)
             .expect("begin");
-        tx.commit_with_sequence(WriteOptions::sync())
-            .expect("read only")
+        tx.commit(WriteOptions::strict()).expect("read only")
     };
 
     // Assert: one application took one sequence range.
@@ -337,12 +337,12 @@ fn should_commit_after_waiting_when_the_database_is_cloud_backed() -> MidgeResul
         OpenOptions::cloud_simulated(directory.path(), "bucket", "admission-wait")
             .goal(Goal::Economy)
             .local_storage_budget(256 * 1024 * 1024)
-            .background_compaction(false)
-            .write_backpressure(debt_limit())
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(debt_limit())
             .build()?,
     )?;
     let family = engine.get_column_family("default").expect("family");
-    let opts = WriteOptions::cloud_strict();
+    let opts = WriteOptions::strict();
     stall(&engine, &family, opts);
 
     // Act

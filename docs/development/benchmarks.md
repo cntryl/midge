@@ -95,10 +95,10 @@ The Tier 2 hybrid durability lag target runs one client against the in-memory
 object-store simulator and reports commit latency next to how far cloud
 durability trails it. A sampler reads `wal_local_durable_seq`,
 `wal_cloud_durable_seq`, and `current_sequence` every 10 ms for the lag in
-sequences; every 64th `cloud_async()` commit waits on `wait_cloud_durable` for
+sequences; every 64th `buffered()` commit waits on `wait_cloud_durable` for
 the lag in time; provider requests and uploaded WAL bytes come from the
 simulator. A row refuses to report when the sampler managed fewer than half
-the expected ticks. The local `sync()` row is the floor.
+the expected ticks. The local `strict()` row is the floor.
 
 The Tier 2 baseline matrix target supplies the absolute reference rows for
 performance evidence deferred to 0.6.0:

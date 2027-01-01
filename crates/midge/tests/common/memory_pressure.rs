@@ -38,7 +38,7 @@ fn bury(engine: &Engine, round: u32) -> bool {
     // earlier pressure hint, so this fills all that admission allows.
     let opts = WriteOptions::best_effort().with_admission_timeout(Duration::ZERO);
     match tx.commit(opts) {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(MidgeError::WriteStall(_) | MidgeError::ResourceLimit(_)) => false,
         Err(error) => panic!("unexpected write failure: {error}"),
     }
@@ -51,7 +51,7 @@ pub fn fill_memory() -> FullMemory {
     let options = OpenOptions::in_memory()
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
         .with_memtable_size_limit(THRESHOLD)
-        .with_memtable_flush_threshold(THRESHOLD)
+        .memtable_flush_threshold_for_testing(THRESHOLD)
         .build()
         .expect("memory options");
     let engine = Engine::open(options).expect("open");

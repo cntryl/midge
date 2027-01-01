@@ -266,7 +266,7 @@ fn should_keep_all_versions_uncovered_until_every_recovery_partition_is_uploaded
     let options =
         crate::OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
             .cloud_wal_recovery_memory_budget(4 * super::MIB)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?;
 
     // Act

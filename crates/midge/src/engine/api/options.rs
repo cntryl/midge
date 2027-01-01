@@ -34,6 +34,7 @@ pub use crate::config::Storage;
 use cntryl_midge_core::codec::{CompressionAlgo, CompressionPolicy};
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
 use cntryl_midge_durability::lease::{LeaseConfig, LeaseLossHook, LeaseStorageKind};
+#[cfg(any(feature = "internal-testing", test))]
 pub use cntryl_midge_storage::cloud::CloudWritePolicy;
 use cntryl_midge_storage::cloud::CloudWritePolicyConfig;
 #[cfg(test)]
@@ -121,38 +122,14 @@ impl SharedMemoryBudget {
     }
 }
 
-/// Workload profile for optimizing derived parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WorkloadProfile {
-    /// Balanced read/write workload (default).
-    #[default]
-    Mixed,
-
-    /// Write-heavy workload (>70% writes).
-    ///
-    /// - Larger memtables
-    /// - More aggressive compaction
-    /// - Lower bloom filter priority
-    WriteHeavy,
-
-    /// Read-mostly workload (>70% reads).
-    ///
-    /// - More aggressive bloom filters
-    /// - Higher cache allocation
-    /// - Lower compaction priority
-    ReadMostly,
-
-    /// Range scan workload.
-    ///
-    /// - Sequential access optimization
-    /// - Lower bloom filter priority (not useful for ranges)
-    RangeScan,
-
-    /// TTL-heavy workload with frequent expirations.
-    ///
-    /// - More aggressive compaction
-    /// - Higher tombstone cleanup priority
-    TtlHeavy,
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct DerivedSizes {
+    pub block: usize,
+    pub memtable_flush_threshold: usize,
+    pub target_sst: usize,
+    pub l0_compaction_trigger: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -214,7 +191,6 @@ pub struct OpenOptions {
     memory_budget: MemoryBudget,
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
-    workload: WorkloadProfile,
     derived_memory_budget: usize,
     memtable: MemtableConfig,
     block_cache_size: usize,
@@ -253,7 +229,6 @@ pub struct OpenOptionsBuilder {
     memory_budget: MemoryBudget,
     cloud_wal_recovery_memory_budget: Option<usize>,
     shared_memory_budget: Option<SharedMemoryBudget>,
-    workload: WorkloadProfile,
     memtable: MemtableConfigInput,
     compaction: crate::compaction::OpenCompactionConfig,
     cloud: CloudWritePolicyConfig,
@@ -305,17 +280,17 @@ impl OpenOptions {
     }
     /// Optional caller admission and background output limits.
     #[must_use]
-    pub fn write_backpressure(&self) -> &crate::config::WriteBackpressureConfig {
+    pub(crate) fn write_backpressure(&self) -> &crate::config::WriteBackpressureConfig {
         &self.write_backpressure
     }
     /// Leveled-compaction level sizing.
     #[must_use]
-    pub fn compaction_levels(&self) -> &crate::config::CompactionLevelConfig {
+    pub(crate) fn compaction_levels(&self) -> &crate::config::CompactionLevelConfig {
         &self.compaction_levels
     }
     /// Maximum Drop-reaper wait for client-owned transactions (default 30s).
     #[must_use]
-    pub fn drop_transaction_wait_timeout(&self) -> Duration {
+    pub(crate) fn drop_transaction_wait_timeout(&self) -> Duration {
         self.drop_transaction_wait_timeout
     }
     /// Create an in-memory database builder.
@@ -467,36 +442,15 @@ impl OpenOptions {
             .saturating_add(1024 * 1024)
     }
 
-    /// Return the configured workload profile.
-    #[must_use]
-    pub fn workload(&self) -> WorkloadProfile {
-        self.workload
-    }
-
-    /// Return the target size of an SST data block before compression.
-    ///
-    /// It is 64 KiB for every goal and workload. An entry that is larger gets
-    /// a block of its own.
-    #[must_use]
-    pub fn block_size(&self) -> usize {
-        crate::config::SST_BLOCK_SIZE
-    }
-
     /// Return the derived memtable size limit.
     #[must_use]
     pub fn memtable_size_limit(&self) -> usize {
         self.memtable.size_limit
     }
 
-    /// Return the memtable flush threshold.
-    #[must_use]
-    pub fn memtable_flush_threshold(&self) -> usize {
-        self.memtable.flush_threshold
-    }
-
     /// Return the target SST size.
     #[must_use]
-    pub fn target_sst_size(&self) -> usize {
+    pub(crate) fn target_sst_size(&self) -> usize {
         self.compaction.target_sst_size
     }
 
@@ -521,21 +475,15 @@ impl OpenOptions {
         self.memtable.transaction_pool_size
     }
 
-    /// Return the configured cloud write policy.
-    #[must_use]
-    pub fn cloud_write_policy_value(&self) -> &CloudWritePolicy {
-        &self.cloud.policy
-    }
-
     /// Return the maximum wait for a storage I/O acknowledgement.
     #[must_use]
-    pub fn storage_io_timeout(&self) -> Duration {
+    pub(crate) fn storage_io_timeout(&self) -> Duration {
         self.io_timeouts.storage
     }
 
-    /// Return the maximum wait for an enclosing runtime response.
+    /// How long one operation may take.
     #[must_use]
-    pub fn runtime_response_timeout(&self) -> Duration {
+    pub fn operation_timeout(&self) -> Duration {
         self.io_timeouts.runtime_response
     }
 
@@ -549,7 +497,7 @@ impl OpenOptions {
     /// supplied one. Without it the engine uses the host's global meter.
     #[cfg(feature = "otel")]
     #[must_use]
-    pub fn otel_meter(&self) -> Option<&opentelemetry::metrics::Meter> {
+    pub(crate) fn otel_meter(&self) -> Option<&opentelemetry::metrics::Meter> {
         self.otel_meter.as_ref()
     }
 
@@ -557,15 +505,9 @@ impl OpenOptions {
         self.startup_observer.clone()
     }
 
-    /// Return the derived WAL buffer size.
-    #[must_use]
-    pub fn wal_buffer_size(&self) -> usize {
-        self.wal.buffer_size
-    }
-
     /// Return the derived L0 compaction trigger.
     #[must_use]
-    pub fn l0_compaction_trigger(&self) -> usize {
+    pub(crate) fn l0_compaction_trigger(&self) -> usize {
         self.compaction.l0_trigger
     }
 
@@ -715,6 +657,19 @@ impl OpenOptions {
     pub(crate) fn ttl_clock(&self) -> Arc<cntryl_midge_core::common::time::ObservedClock> {
         Arc::clone(&self.ttl_clock.0)
     }
+
+    /// Derived sizes that tests and benchmarks report or depend on.
+    #[cfg(feature = "internal-testing")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn derived_for_testing(&self) -> DerivedSizes {
+        DerivedSizes {
+            block: crate::config::SST_BLOCK_SIZE,
+            memtable_flush_threshold: self.memtable.flush_threshold,
+            target_sst: self.target_sst_size(),
+            l0_compaction_trigger: self.l0_compaction_trigger(),
+        }
+    }
 }
 
 impl OpenOptionsBuilder {
@@ -735,36 +690,52 @@ impl OpenOptionsBuilder {
     }
 
     /// Bound concurrent compaction owners and reusable compute workers.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn compaction_concurrency(mut self, workers: usize) -> Self {
+    pub fn compaction_concurrency_for_testing(mut self, workers: usize) -> Self {
         self.compaction_concurrency = Some(workers);
         self
     }
 
     /// Bound concurrent flush pipelines across distinct column families.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn flush_concurrency(mut self, workers: usize) -> Self {
+    pub fn flush_concurrency_for_testing(mut self, workers: usize) -> Self {
         self.flush_concurrency = Some(workers);
         self
     }
     /// Configure caller-side slowdown and shared background output throttling.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn write_backpressure(mut self, config: crate::config::WriteBackpressureConfig) -> Self {
+    pub fn write_backpressure_for_testing(
+        mut self,
+        config: crate::config::WriteBackpressureConfig,
+    ) -> Self {
         self.write_backpressure = config;
         self
     }
     /// Configure leveled-compaction level sizing. A store already holding SSTs at
     /// level `max_levels` or deeper refuses to open.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn compaction_levels(mut self, config: crate::config::CompactionLevelConfig) -> Self {
+    pub fn compaction_levels_for_testing(
+        mut self,
+        config: crate::config::CompactionLevelConfig,
+    ) -> Self {
         self.compaction_levels = config;
         self
     }
     /// Bound how long dropping an Engine retains client-owned transactions.
     /// After this window they return Fenced. Admitted workers still drain
     /// before lease release, which can take longer for blocked storage I/O.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn drop_transaction_wait_timeout(mut self, timeout: Duration) -> Self {
+    pub fn drop_transaction_wait_timeout_for_testing(mut self, timeout: Duration) -> Self {
         self.drop_transaction_wait_timeout = timeout;
         self
     }
@@ -782,7 +753,6 @@ impl OpenOptionsBuilder {
             memory_budget: MemoryBudget::default(),
             cloud_wal_recovery_memory_budget: None,
             shared_memory_budget: None,
-            workload: WorkloadProfile::default(),
             memtable: MemtableConfigInput::default(),
             compaction: crate::compaction::OpenCompactionConfig::new(
                 0,
@@ -854,29 +824,28 @@ impl OpenOptionsBuilder {
     }
 
     /// Override the runtime memtable flush threshold in bytes.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn with_memtable_flush_threshold(mut self, bytes: usize) -> Self {
+    pub fn memtable_flush_threshold_for_testing(mut self, bytes: usize) -> Self {
         self.memtable.flush_threshold = Some(bytes);
         self
     }
 
     /// Override the shared transaction-memory-pool allocation.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn transaction_memory_pool_size(mut self, bytes: usize) -> Self {
+    pub fn transaction_memory_pool_size_for_testing(mut self, bytes: usize) -> Self {
         self.memtable.transaction_pool_size = Some(bytes);
         self
     }
 
-    /// Set the workload profile hint.
-    #[must_use]
-    pub fn workload(mut self, profile: WorkloadProfile) -> Self {
-        self.workload = profile;
-        self
-    }
-
     /// Set the cloud write policy.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn cloud_write_policy(mut self, policy: CloudWritePolicy) -> Self {
+    pub fn cloud_write_policy_for_testing(mut self, policy: CloudWritePolicy) -> Self {
         self.cloud.set_policy(policy);
         self
     }
@@ -885,8 +854,10 @@ impl OpenOptionsBuilder {
     /// Critical L0 pressure still triggers compaction to restore write admission,
     /// including while the engine is running. Ingest mode retains its explicit
     /// prohibition on concurrent compaction.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn background_compaction(mut self, enabled: bool) -> Self {
+    pub fn background_compaction_for_testing(mut self, enabled: bool) -> Self {
         self.compaction.set_background_enabled(enabled);
         self
     }
@@ -916,20 +887,39 @@ impl OpenOptionsBuilder {
     ///
     /// Allowed are 1 millisecond to `u64::MAX` milliseconds, the longest
     /// deadline a provider request can carry.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn storage_io_timeout(mut self, timeout: Duration) -> Self {
+    pub fn storage_io_timeout_for_testing(mut self, timeout: Duration) -> Self {
         self.io_timeouts.storage = timeout;
         self
     }
 
     /// Set the maximum wait for a synchronous runtime response.
     ///
-    /// This enclosing deadline must be greater than [`Self::storage_io_timeout`]
+    /// This enclosing deadline must be greater than the storage I/O timeout
     /// so a provider callback can exhaust its own budget before the runtime
     /// response wait expires.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn runtime_response_timeout(mut self, timeout: Duration) -> Self {
+    pub fn runtime_response_timeout_for_testing(mut self, timeout: Duration) -> Self {
         self.io_timeouts.runtime_response = Some(timeout);
+        self
+    }
+
+    /// Set how long one operation may take, 60 seconds by default.
+    ///
+    /// A commit, flush or other call that misses it returns an error, which
+    /// for a commit may be [`MidgeError::OutcomeUnknown`]. One storage request
+    /// gets half of it, so a slow request fails before the call that needs it.
+    /// Allowed are 2 milliseconds to `u64::MAX` milliseconds.
+    #[must_use]
+    pub fn operation_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeouts = IoTimeouts {
+            storage: timeout / 2,
+            runtime_response: Some(timeout),
+        };
         self
     }
 
@@ -1096,8 +1086,10 @@ impl OpenOptionsBuilder {
     /// taken over. Values are bounded by the configured lease TTL. When unset
     /// it is half the lease TTL, which tolerates ordinary NTP or VM clock
     /// correction.
+    #[cfg(any(feature = "internal-testing", test))]
+    #[doc(hidden)]
     #[must_use]
-    pub fn lease_clock_skew_tolerance(mut self, tolerance: Duration) -> Self {
+    pub fn lease_clock_skew_tolerance_for_testing(mut self, tolerance: Duration) -> Self {
         self.lease.clock_skew_tolerance = Some(tolerance);
         self
     }
@@ -1145,15 +1137,6 @@ impl OpenOptionsBuilder {
     pub fn local_storage_budget(mut self, bytes: u64) -> Self {
         self.cloud.local_storage_budget_bytes = Some(bytes);
         self
-    }
-
-    /// Override the cloud local storage budget for compatibility with older
-    /// simulation tests. Prefer [`Self::local_storage_budget`].
-    #[cfg(feature = "internal-testing")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_simulated_cloud_local_storage_budget(self, bytes: u64) -> Self {
-        self.local_storage_budget(bytes)
     }
 
     fn validate_open_timeout(&self) -> MidgeResult<()> {
@@ -1204,11 +1187,10 @@ impl OpenOptionsBuilder {
         }
         .min(total_memory)
         .max(1);
-        let l0_compaction_trigger = match (self.goal, self.workload) {
-            (Goal::Latency, _) => 3,
-            (_, WorkloadProfile::WriteHeavy) => 8,
-            (Goal::Throughput, _) => 6,
-            _ => 4,
+        let l0_compaction_trigger = match self.goal {
+            Goal::Latency => 3,
+            Goal::Throughput => 6,
+            Goal::Economy => 4,
         };
         let compression_policy = Self::derive_compression_policy(self.goal);
 
@@ -1233,7 +1215,6 @@ impl OpenOptionsBuilder {
             memory_budget: self.memory_budget,
             cloud_wal_recovery_memory_budget: self.cloud_wal_recovery_memory_budget,
             shared_memory_budget: self.shared_memory_budget,
-            workload: self.workload,
             derived_memory_budget: total_memory,
             memtable: MemtableConfig {
                 size_limit: pools.memtable_size_limit,
@@ -1337,7 +1318,7 @@ impl OpenOptionsBuilder {
         let storage = self.io_timeouts.storage;
         if !(Duration::from_millis(1)..=LONGEST).contains(&storage) {
             return Err(MidgeError::InvalidArgument(format!(
-                "storage I/O timeout (storage_io_timeout) must be at least 1 millisecond and at most {} milliseconds, got {storage:?}",
+                "one storage request gets half of operation_timeout, which must be at least 1 millisecond and at most {} milliseconds, got {storage:?}",
                 u64::MAX
             )));
         }
@@ -1354,7 +1335,8 @@ impl OpenOptionsBuilder {
         });
         if timeout <= self.io_timeouts.storage {
             return Err(MidgeError::InvalidArgument(
-                "runtime response timeout must be greater than storage I/O timeout".to_string(),
+                "operation_timeout must be greater than the time for one storage request"
+                    .to_string(),
             ));
         }
         Ok(timeout)
@@ -1464,15 +1446,10 @@ impl OpenOptionsBuilder {
         total_memory: usize,
         max_memtable_size: usize,
     ) -> MidgeResult<usize> {
-        let base_memtable: usize = match self.goal {
+        let desired_memtable: usize = match self.goal {
             Goal::Latency => 64 * 1024 * 1024,
             Goal::Throughput => 256 * 1024 * 1024,
             Goal::Economy => 32 * 1024 * 1024,
-        };
-        let desired_memtable = match self.workload {
-            WorkloadProfile::WriteHeavy => base_memtable.saturating_mul(2),
-            WorkloadProfile::ReadMostly => base_memtable / 2,
-            _ => base_memtable,
         };
         match self.memtable.size_limit {
             Some(0) => Err(MidgeError::InvalidArgument(

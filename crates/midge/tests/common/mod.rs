@@ -67,7 +67,7 @@ pub fn prepare_sqrzl_namespace(provider: &cntryl_midge::CloudProviderConfig) -> 
 
 use cntryl_midge::{
     CloudWritePolicy, ColumnFamilyHandle, Engine, Goal, MemoryBudget, MidgeResult, OpenOptions,
-    Storage, WorkloadProfile, WriteOptions,
+    Storage, WriteOptions,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,7 +106,7 @@ impl Default for MidgeOptions {
 }
 
 impl MidgeOptions {
-    pub fn transaction_memory_pool_size(mut self, bytes: usize) -> Self {
+    pub fn transaction_memory_pool_size_for_testing(mut self, bytes: usize) -> Self {
         self.transaction_memory_pool_bytes = Some(bytes);
         self
     }
@@ -116,7 +116,7 @@ impl MidgeOptions {
         self
     }
 
-    pub fn with_simulated_cloud_local_storage_budget(mut self, bytes: u64) -> Self {
+    pub fn local_storage_budget(mut self, bytes: u64) -> Self {
         self.simulated_cloud_local_storage_budget_bytes = Some(bytes);
         self
     }
@@ -158,19 +158,18 @@ impl MidgeOptions {
 
         open_opts = open_opts
             .memory_budget(MemoryBudget::Auto)
-            .workload(WorkloadProfile::default())
             .goal(Goal::default())
-            .background_compaction(self.enable_compaction)
+            .background_compaction_for_testing(self.enable_compaction)
             .with_memtable_size_limit(self.memtable_size)
-            .with_memtable_flush_threshold(self.memtable_size);
+            .memtable_flush_threshold_for_testing(self.memtable_size);
         if let Some(bytes) = self.transaction_memory_pool_bytes {
-            open_opts = open_opts.transaction_memory_pool_size(bytes);
+            open_opts = open_opts.transaction_memory_pool_size_for_testing(bytes);
         }
         if let Some(policy) = self.cloud_write_policy.clone() {
-            open_opts = open_opts.cloud_write_policy(policy);
+            open_opts = open_opts.cloud_write_policy_for_testing(policy);
         }
         if let Some(bytes) = self.simulated_cloud_local_storage_budget_bytes {
-            open_opts = open_opts.with_simulated_cloud_local_storage_budget(bytes);
+            open_opts = open_opts.local_storage_budget(bytes);
         }
         #[cfg(feature = "failpoints")]
         if let Some(timeout) = self.shutdown_cloud_drain_timeout {
@@ -293,22 +292,6 @@ pub fn test_temp_dir() -> tempfile::TempDir {
 
 pub fn open_with_mode(opts: &MidgeOptions, _mode: &str) -> Engine {
     Engine::open(opts.to_open_options()).expect("failed to open engine")
-}
-
-pub fn buffered_write_options(mode: &str) -> WriteOptions {
-    if mode == "cloud" {
-        WriteOptions::cloud_async()
-    } else {
-        WriteOptions::buffered()
-    }
-}
-
-pub fn sync_write_options(mode: &str) -> WriteOptions {
-    if mode == "cloud" {
-        WriteOptions::cloud_strict()
-    } else {
-        WriteOptions::sync()
-    }
 }
 
 pub mod test_helpers {

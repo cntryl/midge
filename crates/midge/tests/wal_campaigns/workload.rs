@@ -32,12 +32,13 @@ pub(crate) fn control_seeds(per_pr: u64) -> std::ops::Range<u64> {
 /// What a commit is promised when the engine acknowledges it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Durability {
-    /// Durable when acknowledged: `sync` locally, `cloud_strict` in cloud
-    /// modes.
+    /// Durable when acknowledged, as with `strict`.
     Sync,
-    /// Logged but not yet durable: `buffered` locally, `cloud_async` in cloud
-    /// modes.
+    /// Logged but not yet durable, as with `buffered`.
     Buffered,
+    /// Synced to the local cache of a cloud database but not uploaded, as
+    /// databases from before 0.13.0 can hold.
+    CacheSynced,
     BestEffort,
 }
 
@@ -45,7 +46,7 @@ impl Durability {
     pub(crate) fn logging(self) -> Logging {
         match self {
             Self::BestEffort => Logging::Unlogged,
-            Self::Sync | Self::Buffered => Logging::Wal,
+            Self::Sync | Self::Buffered | Self::CacheSynced => Logging::Wal,
         }
     }
 }

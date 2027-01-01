@@ -33,8 +33,8 @@ mod transaction_spill {
         let local_budget = 1024 * 1024;
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "typed-metrics")
             .local_storage_budget(local_budget)
-            .transaction_memory_pool_size(8 * 1024)
-            .background_compaction(false)
+            .transaction_memory_pool_size_for_testing(8 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options).expect("engine");
@@ -134,6 +134,25 @@ mod cloud_eventual_flush {
         tx.commit(opts).expect("commit small value");
     }
 
+    /// Buffered commits share segments, so wait for each to get its own.
+    fn commit_own_segment(
+        engine: &Engine,
+        cf: &cntryl_midge::ColumnFamilyHandle,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        let mut tx = engine
+            .begin_tx(cf.id(), TransactionMode::ReadWrite)
+            .expect("begin write tx");
+        tx.put(key.to_vec(), value.to_vec(), None)
+            .expect("put small value");
+        let sequence = tx
+            .commit(WriteOptions::buffered())
+            .expect("commit small value");
+        let published = engine.wait_cloud_durable(sequence, Duration::from_secs(20));
+        assert!(published.expect("wait for the segment"));
+    }
+
     fn wait_for_metrics<F>(
         engine: &Engine,
         timeout: Duration,
@@ -174,8 +193,8 @@ mod cloud_eventual_flush {
         let _scenario = fail::FailScenario::setup();
         let directory = tempfile::tempdir().unwrap();
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "pending-metrics")
-            .cloud_write_policy(buffered_cloud_policy())
-            .background_compaction(false)
+            .cloud_write_policy_for_testing(buffered_cloud_policy())
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options).unwrap();
@@ -195,9 +214,7 @@ mod cloud_eventual_flush {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"pending".to_vec(), b"value".to_vec(), None)
             .unwrap();
-        let sequence = tx
-            .commit_with_sequence(WriteOptions::cloud_async())
-            .unwrap();
+        let sequence = tx.commit(WriteOptions::buffered()).unwrap();
         entered_rx.recv_timeout(timeout).expect("WAL upload held");
         let pending = metrics.get_runtime_metrics().unwrap();
         let published_pending = metrics.get_pending_cloud_uploads();
@@ -220,7 +237,7 @@ mod cloud_eventual_flush {
     }
 
     #[test]
-    fn should_eventually_publish_sst_given_many_cloud_strict_writes_when_memtable_never_reaches_size_threshold(
+    fn should_eventually_publish_sst_given_many_strict_cloud_writes_when_memtable_never_reaches_size_threshold(
     ) {
         let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
@@ -234,7 +251,7 @@ mod cloud_eventual_flush {
                 &cf,
                 key.as_bytes(),
                 b"strict-gap-value",
-                WriteOptions::cloud_strict(),
+                WriteOptions::strict(),
             );
         }
 
@@ -281,7 +298,7 @@ mod cloud_eventual_flush {
     }
 
     #[test]
-    fn should_eventually_publish_sst_given_many_cloud_buffered_writes_when_memtable_never_reaches_size_threshold(
+    fn should_eventually_publish_sst_given_many_buffered_cloud_writes_when_memtable_never_reaches_size_threshold(
     ) {
         let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
@@ -291,13 +308,7 @@ mod cloud_eventual_flush {
 
         for i in 0..(BUFFERED_TEST_GAP - 1) {
             let key = format!("buffered-gap-preflush-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &cf,
-                key.as_bytes(),
-                b"buffered-gap-value",
-                WriteOptions::cloud_async(),
-            );
+            commit_own_segment(&engine, &cf, key.as_bytes(), b"buffered-gap-value");
         }
 
         let pre_flush_metrics = engine
@@ -316,13 +327,7 @@ mod cloud_eventual_flush {
 
         for i in (BUFFERED_TEST_GAP - 1)..16 {
             let key = format!("buffered-gap-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &cf,
-                key.as_bytes(),
-                b"buffered-gap-value",
-                WriteOptions::cloud_async(),
-            );
+            commit_own_segment(&engine, &cf, key.as_bytes(), b"buffered-gap-value");
         }
 
         let metrics = wait_for_metrics(&engine, Duration::from_secs(3), |metrics| {
@@ -356,24 +361,12 @@ mod cloud_eventual_flush {
 
         for i in 0..(BUFFERED_TEST_GAP - 1) {
             let key = format!("light-gap-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &light_cf,
-                key.as_bytes(),
-                b"light-gap-value",
-                WriteOptions::cloud_async(),
-            );
+            commit_own_segment(&engine, &light_cf, key.as_bytes(), b"light-gap-value");
         }
 
         for i in 0..24 {
             let key = format!("busy-gap-key-{i:04}");
-            commit_small_write(
-                &engine,
-                &busy_cf,
-                key.as_bytes(),
-                b"busy-gap-value",
-                WriteOptions::cloud_async(),
-            );
+            commit_own_segment(&engine, &busy_cf, key.as_bytes(), b"busy-gap-value");
         }
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -439,7 +432,7 @@ mod cloud_eventual_flush {
                     &cf,
                     key.as_bytes(),
                     b"reopen-gap-value",
-                    WriteOptions::cloud_async(),
+                    WriteOptions::buffered(),
                 );
                 // Each write must cross a seal before the next one can join it.
                 wait_for_metrics(&engine, Duration::from_secs(5), |metrics| {
@@ -514,9 +507,9 @@ mod cloud_local_disk_admission {
             let mut builder =
                 OpenOptions::cloud_simulated(directory.path(), "bucket", "bounded-commits")
                     .local_storage_budget(1024 * 1024)
-                    .background_compaction(false);
+                    .background_compaction_for_testing(false);
             if let Some(pool) = spill_pool {
-                builder = builder.transaction_memory_pool_size(pool);
+                builder = builder.transaction_memory_pool_size_for_testing(pool);
             }
             let options = builder.build().expect("options");
             let mut engine = Engine::open(options.clone()).expect("open");
@@ -534,8 +527,7 @@ mod cloud_local_disk_admission {
                     .expect("transaction");
                 tx.put(index.to_be_bytes().to_vec(), value.clone(), None)
                     .expect("put");
-                tx.commit(WriteOptions::cloud_strict())
-                    .expect("cloud commit");
+                tx.commit(WriteOptions::strict()).expect("cloud commit");
             }
             let flush = engine.flush_cf(&cf);
             let shutdown = engine.shutdown(Duration::from_secs(10));
@@ -582,9 +574,9 @@ mod cloud_local_disk_admission {
             let mut builder =
                 OpenOptions::cloud_simulated(directory.path(), "bucket", "oversized-atomic")
                     .local_storage_budget(1024 * 1024)
-                    .background_compaction(false);
+                    .background_compaction_for_testing(false);
             if let Some(pool) = spill_pool {
-                builder = builder.transaction_memory_pool_size(pool);
+                builder = builder.transaction_memory_pool_size_for_testing(pool);
             }
             let mut engine = Engine::open(builder.build().expect("options")).expect("open");
             let cf = engine.create_column_family("data").expect("column family");
@@ -603,7 +595,7 @@ mod cloud_local_disk_admission {
             let before_wal = private_wal_files(directory.path());
 
             // Act
-            let result = tx.commit(WriteOptions::cloud_strict());
+            let result = tx.commit(WriteOptions::strict());
             let after_wal = private_wal_files(directory.path());
             let reader = engine
                 .begin_tx(cf.id(), TransactionMode::ReadOnly)
@@ -650,7 +642,7 @@ mod cloud_local_disk_admission {
             let before = private_wal_files(directory.path());
 
             // Act
-            let result = tx.commit(WriteOptions::cloud_strict());
+            let result = tx.commit(WriteOptions::strict());
             let after = private_wal_files(directory.path());
             engine.shutdown(Duration::from_secs(10)).expect("shutdown");
 
@@ -770,8 +762,8 @@ mod cloud_many_families {
                 .begin_tx(family.id(), TransactionMode::ReadWrite)
                 .expect("transaction");
             tx.put(b"key".to_vec(), value.to_vec(), None).expect("put");
-            let error = match tx.commit(WriteOptions::cloud_strict()) {
-                Ok(()) => return,
+            let error = match tx.commit(WriteOptions::strict()) {
+                Ok(_) => return,
                 Err(error @ (MidgeError::NoSpace(_) | MidgeError::WriteStall(_))) => error,
                 Err(error) => panic!("cloud commit: {error}"),
             };
@@ -812,7 +804,7 @@ mod cloud_many_families {
             .put(b"too-large".to_vec(), vec![1; 64 * 1024], None)
             .expect("buffer put");
         assert!(matches!(
-            oversized.commit(WriteOptions::cloud_strict()),
+            oversized.commit(WriteOptions::strict()),
             Err(MidgeError::NoSpace(_))
         ));
         assert_eq!(
@@ -849,7 +841,7 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(path, "bucket", "stalled-wal-retirement")
             .local_storage_budget(limit)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -891,7 +883,7 @@ mod cloud_many_families {
                 .unwrap();
             tx.put(candidate_key.to_vec(), candidate.clone(), None)
                 .unwrap();
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
         };
         let wal_before = private_wal_files(path);
         let metrics = engine.metrics();
@@ -986,7 +978,7 @@ mod cloud_many_families {
         let path = directory.path();
         let options = OpenOptions::cloud_simulated(path, "bucket", "compaction-staging")
             .local_storage_budget(1024 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -1072,8 +1064,8 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(path, "bucket", "overlapping-flushes")
             .local_storage_budget(limit)
-            .flush_concurrency(2)
-            .background_compaction(false)
+            .flush_concurrency_for_testing(2)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -1159,14 +1151,14 @@ mod cloud_many_families {
     }
 
     #[test]
-    fn should_charge_local_wal_files_when_cloud_strict_rotates_and_checkpoints() {
+    fn should_charge_local_wal_files_when_strict_cloud_commits_rotate_and_checkpoint() {
         let _gate = cntryl_midge_core::failpoints::GateScope::enter();
         // Arrange
         let directory = tempfile::tempdir().unwrap();
         let options =
             OpenOptions::cloud_simulated(directory.path(), "bucket", "wal-rotation-budget")
                 .local_storage_budget(256 * 1024)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -1176,7 +1168,7 @@ mod cloud_many_families {
         for byte in 0..=u8::MAX {
             let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
             transaction.put(vec![byte], vec![byte; 512], None).unwrap();
-            transaction.commit(WriteOptions::cloud_strict()).unwrap();
+            transaction.commit(WriteOptions::strict()).unwrap();
         }
         let observed = engine.metrics().get_runtime_metrics().unwrap();
         let files = private_wal_files(directory.path());
@@ -1189,7 +1181,12 @@ mod cloud_many_families {
                 .unwrap()
                 .map(Result::unwrap)
                 .filter(|entry| entry.file_name().to_string_lossy().starts_with("HISTORY-"))
-                .map(|entry| entry.metadata().unwrap().len())
+                // The engine may retire a page after the listing.
+                .filter_map(|entry| match entry.metadata() {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("observe history: {error}"),
+                })
                 .sum::<u64>()
         };
         let physical = files.values().sum::<u64>() + history_bytes();
@@ -1230,8 +1227,8 @@ mod cloud_many_families {
         let limit = 256 * 1024;
         let options = OpenOptions::cloud_simulated(db_path, "bucket", "many-small-families")
             .local_storage_budget(limit)
-            .flush_concurrency(2)
-            .background_compaction(false)
+            .flush_concurrency_for_testing(2)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("engine");
@@ -1303,7 +1300,7 @@ mod cloud_small_memory {
         let budget = 8 * 1024 * 1024;
         let options = OpenOptions::cloud_simulated(database, "bucket", "small-memory")
             .memory_budget(MemoryBudget::Bytes(budget))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("small cloud options");
         let mut engine = Engine::open(options.clone()).expect("seed engine");
@@ -1315,7 +1312,7 @@ mod cloud_small_memory {
             .put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
         transaction
-            .commit(WriteOptions::cloud_strict())
+            .commit(WriteOptions::strict())
             .expect("cloud acknowledgement");
         engine.flush_cf(&cf).expect("publish SST");
         engine.shutdown(Duration::from_secs(30)).expect("shutdown");
@@ -1363,7 +1360,7 @@ mod commit_and_flush_order {
             let directory = tempfile::tempdir().expect("database directory");
             let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "commit-order")
                 .local_storage_budget(1024 * 1024)
-                .transaction_memory_pool_size(memory_pool)
+                .transaction_memory_pool_size_for_testing(memory_pool)
                 .build()
                 .expect("options");
             let mut engine = Engine::open(options).expect("engine");
@@ -1381,9 +1378,9 @@ mod commit_and_flush_order {
                         .expect("begin write");
                     let result = write
                         .put(round.to_be_bytes().to_vec(), value(round), None)
-                        .and_then(|()| write.commit(WriteOptions::cloud_async()));
+                        .and_then(|()| write.commit(WriteOptions::buffered()));
                     match result {
-                        Ok(()) => break,
+                        Ok(_) => break,
                         Err(MidgeError::WriteStall(_) | MidgeError::NoSpace(_))
                             if Instant::now() < deadline =>
                         {

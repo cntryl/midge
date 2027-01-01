@@ -48,9 +48,9 @@ fn close(mut engine: Engine) {
 fn closed_database() -> tempfile::TempDir {
     let directory = tempfile::tempdir().expect("directory");
     let engine = open(directory.path()).expect("open");
-    put(&engine, "flushed", "value", WriteOptions::sync());
+    put(&engine, "flushed", "value", WriteOptions::strict());
     flush(&engine);
-    put(&engine, "wal-only", "value", WriteOptions::sync());
+    put(&engine, "wal-only", "value", WriteOptions::strict());
     close(engine);
     directory
 }
@@ -119,7 +119,7 @@ fn should_refuse_strict_open_when_the_lost_wal_held_every_row() {
     // Arrange: nothing was flushed, so no metadata names a row.
     let directory = tempfile::tempdir().expect("directory");
     let engine = open(directory.path()).expect("open");
-    put(&engine, "wal-only", "value", WriteOptions::sync());
+    put(&engine, "wal-only", "value", WriteOptions::strict());
     close(engine);
     let segment = wal_only_segment(directory.path());
 
@@ -228,9 +228,9 @@ fn should_open_strictly_when_a_cloud_cache_has_no_wal() {
             .expect("cloud options")
     };
     let engine = Engine::open(cloud()).expect("open");
-    put(&engine, "flushed", "value", WriteOptions::cloud_strict());
+    put(&engine, "flushed", "value", WriteOptions::strict());
     flush(&engine);
-    put(&engine, "wal-only", "value", WriteOptions::cloud_strict());
+    put(&engine, "wal-only", "value", WriteOptions::strict());
     close(engine);
 
     let cache = directory.path().join("cache");
@@ -269,7 +269,7 @@ mod interrupted_first_open {
         Engine::open(
             OpenOptions::local(named)
                 .lease_ttl(TIMEOUT)
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .lease_clock_for_testing(Arc::new(clock))
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .build()?,

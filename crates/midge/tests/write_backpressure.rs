@@ -16,7 +16,8 @@ fn write(engine: &Engine, ordinal: u32) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 #[test]
@@ -24,8 +25,8 @@ fn should_delay_successful_admission_when_published_l0_reaches_soft_band() -> Mi
     // Arrange: no concurrent compaction can remove the controlled L0 debt.
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
-        .write_backpressure(WriteBackpressureConfig {
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(WriteBackpressureConfig {
             l0_soft_limit: Some(1),
             max_admission_delay: Duration::from_millis(20),
             ..Default::default()
@@ -64,8 +65,8 @@ fn should_reject_at_hard_l0_ceiling_when_slowdown_is_enabled() -> MidgeResult<()
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
-            .write_backpressure(WriteBackpressureConfig {
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(WriteBackpressureConfig {
                 l0_soft_limit: Some(1),
                 max_admission_delay: Duration::from_millis(1),
                 ..Default::default()
@@ -104,7 +105,7 @@ fn should_preserve_immediate_admission_when_no_soft_limits_are_configured() -> M
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let family = engine.get_column_family("default").unwrap();
@@ -142,8 +143,8 @@ fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeRes
     const VALUE_BYTES: usize = 64 * 1024;
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
-        .write_backpressure(WriteBackpressureConfig {
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(WriteBackpressureConfig {
             background_write_bytes_per_second: Some(1024 * 1024),
             ..Default::default()
         })
@@ -159,7 +160,8 @@ fn should_throttle_maintenance_writers_when_background_rate_is_low() -> MidgeRes
                 None,
             )?;
         }
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())?;
+        Ok(())
     };
     let limited = || -> MidgeResult<u64> {
         Ok(engine
@@ -209,8 +211,8 @@ fn should_enforce_pending_byte_limit_before_the_l0_hard_ceiling() -> MidgeResult
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
-            .write_backpressure(WriteBackpressureConfig {
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(WriteBackpressureConfig {
                 pending_compaction_soft_limit: Some(1),
                 pending_compaction_hard_limit: Some(2),
                 max_admission_delay: Duration::from_millis(1),
@@ -263,8 +265,8 @@ fn should_clear_dropped_family_debt_while_an_old_snapshot_pins_its_ssts() -> Mid
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
-            .write_backpressure(WriteBackpressureConfig {
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(WriteBackpressureConfig {
                 pending_compaction_hard_limit: Some(2),
                 ..Default::default()
             })
@@ -274,7 +276,7 @@ fn should_clear_dropped_family_debt_while_an_old_snapshot_pins_its_ssts() -> Mid
     for ordinal in 0_u32..4 {
         let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-        tx.commit(WriteOptions::sync())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&family)?;
     }
     let snapshot = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
@@ -310,7 +312,7 @@ fn should_clear_dropped_family_debt_while_an_old_snapshot_pins_its_ssts() -> Mid
 #[test]
 fn should_clear_aggregate_memtable_pressure_when_local_writers_go_idle() -> MidgeResult<()> {
     let directory = tempfile::tempdir()?;
-    verify_idle_aggregate_pressure(OpenOptions::local(directory.path()), WriteOptions::sync())
+    verify_idle_aggregate_pressure(OpenOptions::local(directory.path()), WriteOptions::strict())
 }
 
 #[test]
@@ -321,7 +323,7 @@ fn should_clear_aggregate_memtable_pressure_when_cloud_writers_go_idle() -> Midg
         .local_storage_budget(128 * 1024 * 1024);
 
     // Act
-    let outcome = verify_idle_aggregate_pressure(options, WriteOptions::cloud_strict());
+    let outcome = verify_idle_aggregate_pressure(options, WriteOptions::strict());
 
     // Assert
     outcome.expect("cloud writes should resume and acknowledged values should survive reopen");
@@ -337,8 +339,8 @@ fn verify_idle_aggregate_pressure(
     const WAIT: Duration = Duration::from_secs(5);
     let options = options
         .memory_budget(cntryl_midge::MemoryBudget::Bytes(64 * 1024 * 1024))
-        .with_memtable_flush_threshold(1024 * 1024)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(1024 * 1024)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options.clone())?;
     let families = [
@@ -360,7 +362,7 @@ fn verify_idle_aggregate_pressure(
             tx.commit(write_options)
         })();
         match result {
-            Ok(()) => acknowledged[index] = Some(version),
+            Ok(_) => acknowledged[index] = Some(version),
             Err(MidgeError::WriteStall(_)) => break,
             Err(error) => return Err(error),
         }
@@ -428,7 +430,7 @@ fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64)
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -452,10 +454,10 @@ fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64)
                 index.to_be_bytes().to_vec(),
                 None,
             )?;
-            tx.commit(WriteOptions::sync())
+            tx.commit(WriteOptions::strict())
         };
         match commit() {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(MidgeError::WriteStall(_)) => {
                 rejected += 1;
                 let after = engine.metrics().get_runtime_metrics().unwrap();
@@ -491,7 +493,7 @@ fn exercise_l0_pressure_recovery(recover_before_commit: bool) -> (u64, u64, u64)
     engine.shutdown(Duration::from_secs(30)).unwrap();
     let reopened = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -539,8 +541,8 @@ fn should_settle_when_writes_are_stalled() -> MidgeResult<()> {
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
-            .write_backpressure(WriteBackpressureConfig {
+            .background_compaction_for_testing(false)
+            .write_backpressure_for_testing(WriteBackpressureConfig {
                 pending_compaction_hard_limit: Some(2),
                 ..Default::default()
             })
@@ -588,7 +590,7 @@ fn should_keep_every_family_writable_when_an_idle_cloud_reader_outlives_a_flush(
     verify_idle_reader_keeps_writes_open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "idle-reader")
             .local_storage_budget(256 * 1024 * 1024),
-        WriteOptions::cloud_async(),
+        WriteOptions::buffered(),
         512 << 10,
     );
 }
@@ -603,7 +605,7 @@ fn verify_idle_reader_keeps_writes_open(
     let rows = u32::try_from(3 * limit / 2_000).expect("row count");
     let options = options
         .with_memtable_size_limit(limit)
-        .with_memtable_flush_threshold(limit)
+        .memtable_flush_threshold_for_testing(limit)
         .build()
         .expect("valid options");
     let engine = Engine::open(options).expect("open engine");
@@ -618,7 +620,7 @@ fn verify_idle_reader_keeps_writes_open(
             tx.put(key.as_bytes().to_vec(), value.clone(), None)
                 .expect("stage row");
             match tx.commit(write_options) {
-                Ok(()) => return,
+                Ok(_) => return,
                 Err(error) => assert!(
                     matches!(error, MidgeError::WriteStall(_))
                         && engine
@@ -749,7 +751,7 @@ fn should_keep_other_readers_exact_when_one_flush_replaces_several_snapshots() -
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let family = engine.get_column_family("default").unwrap();
@@ -821,7 +823,7 @@ fn should_keep_an_expired_row_visible_when_compaction_runs_after_the_switch() ->
     let clock = std::sync::Arc::new(ManualClock(10_000.into()));
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .ttl_clock(clock.clone())
             .build()?,
     )?;
@@ -886,7 +888,7 @@ fn should_keep_the_new_table_when_compaction_retires_it_under_a_switched_reader(
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let family = engine.get_column_family("default").unwrap();

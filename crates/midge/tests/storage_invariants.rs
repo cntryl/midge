@@ -12,7 +12,7 @@ fn should_preserve_published_sst_bytes_given_later_flush_then_restart(
         .expect("default column family");
     let mut first = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     first.put(b"first".to_vec(), b"one".to_vec(), None)?;
-    first.commit(WriteOptions::sync())?;
+    first.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let layout = engine.metrics().get_storage_layout()?;
     let first_file = layout
@@ -28,7 +28,7 @@ fn should_preserve_published_sst_bytes_given_later_flush_then_restart(
     // Act
     let mut second = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     second.put(b"second".to_vec(), b"two".to_vec(), None)?;
-    second.commit(WriteOptions::sync())?;
+    second.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let after_flush = std::fs::read(&first_path)?;
     engine.shutdown(Duration::from_secs(5))?;
@@ -55,7 +55,7 @@ fn should_refuse_reopen_given_a_same_length_in_place_edit_of_a_selected_sst(
         .expect("default column family");
     let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())?;
+    tx.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let layout = engine.metrics().get_storage_layout()?;
     let table = layout

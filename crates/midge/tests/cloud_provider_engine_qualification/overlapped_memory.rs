@@ -48,7 +48,7 @@ fn exercise_envelope(provider: &CloudProviderConfig, budget: usize) -> usize {
         compact.id(),
         b"cold",
         vec![1; VALUE_BYTES],
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     )
     .unwrap();
     engine.flush_cf(&compact).unwrap();
@@ -60,7 +60,7 @@ fn exercise_envelope(provider: &CloudProviderConfig, budget: usize) -> usize {
         compact.id(),
         b"cold",
         vec![2; VALUE_BYTES],
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     )
     .unwrap();
     engine.flush_cf(&compact).unwrap();
@@ -71,7 +71,7 @@ fn exercise_envelope(provider: &CloudProviderConfig, budget: usize) -> usize {
         flush.id(),
         b"pending",
         pending_value.clone(),
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     )
     .unwrap();
     let pinned_generation = engine
@@ -82,7 +82,7 @@ fn exercise_envelope(provider: &CloudProviderConfig, budget: usize) -> usize {
         queued.id(),
         b"guard",
         vec![4; VALUE_BYTES],
-        WriteOptions::cloud_strict(),
+        WriteOptions::strict(),
     )
     .unwrap();
     engine.flush_cf(&queued).unwrap();
@@ -139,7 +139,7 @@ fn overlap(
                 queued,
                 b"first",
                 vec![5; 4096],
-                WriteOptions::cloud_async(),
+                WriteOptions::buffered(),
             )
         });
         append_hold.wait();
@@ -148,7 +148,7 @@ fn overlap(
             let mut transaction = engine.begin_tx(queued, TransactionMode::ReadWrite)?;
             transaction.put(b"second".to_vec(), vec![6; 4096], None)?;
             committing.send(()).unwrap();
-            transaction.commit(WriteOptions::cloud_async())
+            transaction.commit(WriteOptions::buffered())
         });
         second_started.recv_timeout(WAIT).unwrap();
 
@@ -184,7 +184,7 @@ fn overlap(
         compaction.join().unwrap().unwrap();
         let admitted = staged.len();
         for transaction in staged {
-            transaction.commit(WriteOptions::cloud_strict()).unwrap();
+            transaction.commit(WriteOptions::strict()).unwrap();
         }
         (admitted, ledger)
     })
@@ -290,12 +290,12 @@ fn open(cache: &Path, location: &CloudStorageLocation, budget: usize) -> Engine 
         OpenOptions::cloud(cache, location.clone())
             .cpu_budget_millicores(250)
             .memory_budget(MemoryBudget::Bytes(budget))
-            .transaction_memory_pool_size(budget / 4)
+            .transaction_memory_pool_size_for_testing(budget / 4)
             .with_memtable_size_limit(2 * MIB)
-            .with_memtable_flush_threshold(MIB)
-            .storage_io_timeout(PROVIDER_WAIT)
-            .runtime_response_timeout(WAIT)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(MIB)
+            .storage_io_timeout_for_testing(PROVIDER_WAIT)
+            .runtime_response_timeout_for_testing(WAIT)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -311,7 +311,8 @@ fn write_value(
 ) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value, None)?;
-    transaction.commit(options)
+    transaction.commit(options)?;
+    Ok(())
 }
 
 struct HeldWorker {

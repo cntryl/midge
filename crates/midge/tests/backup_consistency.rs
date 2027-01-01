@@ -20,8 +20,8 @@ fn should_require_a_flush_before_backing_up_unlogged_writes() -> cntryl_midge::M
             } else {
                 OpenOptions::local(path)
             }
-            .background_compaction(false)
-            .transaction_memory_pool_size(8 * 1024)
+            .background_compaction_for_testing(false)
+            .transaction_memory_pool_size_for_testing(8 * 1024)
             .build()
         };
         let timeout = Duration::from_secs(10);
@@ -33,14 +33,10 @@ fn should_require_a_flush_before_backing_up_unlogged_writes() -> cntryl_midge::M
         unlogged.commit(WriteOptions::best_effort())?;
         let mut spilled = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         spilled.put(b"large".to_vec(), value.clone(), None)?;
-        let first = spilled.commit_with_sequence(WriteOptions::best_effort())?;
+        let first = spilled.commit(WriteOptions::best_effort())?;
         let mut logged = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         logged.put(b"later".to_vec(), b"logged".to_vec(), None)?;
-        let latest = logged.commit_with_sequence(if cloud {
-            WriteOptions::cloud_strict()
-        } else {
-            WriteOptions::sync()
-        })?;
+        let latest = logged.commit(WriteOptions::strict())?;
         assert!(latest > first);
 
         // Act
@@ -89,7 +85,7 @@ fn should_refuse_restore_when_the_cloud_backup_uses_a_future_format(
     let engine = Engine::open(options("source")?)?;
     let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())?;
+    write.commit(WriteOptions::strict())?;
     engine.backup_to(&artifact, Duration::from_secs(10))?;
     let marker = artifact.join("CUT");
     let mut bytes = std::fs::read(&marker)?;
@@ -127,7 +123,7 @@ fn should_refuse_to_rebuild_a_damaged_cloud_backup_control_from_intact_objects(
     let engine = Engine::open(options("source")?)?;
     let mut write = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     write.put(b"key".to_vec(), b"durable".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_strict())?;
+    write.commit(WriteOptions::strict())?;
     engine.backup_to(&artifact, Duration::from_secs(10))?;
     let control = artifact.join("cloud_store/midge_primary_lease.json");
     let mut bytes = std::fs::read(&control)?;
@@ -406,11 +402,11 @@ fn should_restore_split_cloud_simulation_layout_given_valid_backup() -> cntryl_m
     let default = engine.get_column_family("default").expect("default family");
     let mut table = engine.begin_tx(default.id(), TransactionMode::ReadWrite)?;
     table.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    table.commit(WriteOptions::cloud_async())?;
+    table.commit(WriteOptions::buffered())?;
     engine.flush_cf(&default)?;
     let mut wal = engine.begin_tx(default.id(), TransactionMode::ReadWrite)?;
     wal.put(b"tail".to_vec(), b"logged".to_vec(), None)?;
-    let through = wal.commit_with_sequence(WriteOptions::cloud_strict())?;
+    let through = wal.commit(WriteOptions::strict())?;
     let staging_object = "cloud_store/wal/.unpublished.tmp";
     std::fs::write(source.join(staging_object), b"partial WAL")?;
     let timeout = Duration::from_secs(10);
@@ -464,10 +460,10 @@ fn commit_value(engine: &Engine, cf_id: u32, key: &[u8], value: &[u8]) {
         let attempt = (|| {
             let mut transaction = engine.begin_tx(cf_id, TransactionMode::ReadWrite)?;
             transaction.put(key.to_vec(), value.to_vec(), None)?;
-            transaction.commit(WriteOptions::sync())
+            transaction.commit(WriteOptions::strict())
         })();
         match attempt {
-            Ok(()) => return,
+            Ok(_) => return,
             Err(MidgeError::Busy(_)) => std::thread::yield_now(),
             Err(error) => panic!("concurrent writer failed: {error}"),
         }

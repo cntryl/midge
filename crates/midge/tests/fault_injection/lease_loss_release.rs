@@ -8,14 +8,14 @@ const TTL: Duration = Duration::from_secs(1);
 fn put(engine: &Engine, key: &'static [u8]) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict()).map(drop)
 }
 
 fn options(path: &std::path::Path) -> MidgeResult<OpenOptions> {
     OpenOptions::local(path)
         .lease_ttl(TTL)
-        .lease_clock_skew_tolerance(TTL)
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(TTL)
+        .background_compaction_for_testing(false)
         .build()
 }
 

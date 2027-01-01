@@ -35,7 +35,7 @@ fn open_with(clock: Option<Arc<ManualClock>>) -> MidgeResult<Engine> {
     let mut builder = OpenOptions::in_memory()
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
         .with_memtable_size_limit(THRESHOLD)
-        .with_memtable_flush_threshold(THRESHOLD);
+        .memtable_flush_threshold_for_testing(THRESHOLD);
     if let Some(clock) = clock {
         builder = builder.ttl_clock(clock);
     }
@@ -52,7 +52,8 @@ fn commit(
 ) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     stage(&mut tx)?;
-    tx.commit(WriteOptions::best_effort())
+    tx.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 fn key(prefix: &str, round: u32, row: u32) -> Vec<u8> {

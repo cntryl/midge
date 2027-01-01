@@ -8,7 +8,6 @@
 
 use super::iterator::ScanLatencyObserver;
 use super::{Query, ScanIterator};
-use crate::engine::api::write_options::effective_wal_durability_policy;
 use crate::engine::api::{CommitRelease, CommitSpan, ExpectedCommit};
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
@@ -16,7 +15,9 @@ use crate::runtime::read_snapshot::{SnapshotCell, SnapshotScan, BATCH_GET_CHUNK}
 use crate::runtime::transaction_spill::{
     IntentEntry, IntentKeyScan, IntentLookup, TransactionMemoryPool, TransactionWriteSet,
 };
-use crate::runtime::{Confirmation, KeyAssertion, PendingCommit, RuntimeHandle, SentCommit};
+use crate::runtime::{
+    CloudWaitScope, Confirmation, KeyAssertion, PendingCommit, RuntimeHandle, SentCommit,
+};
 use bytes::Bytes;
 use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
@@ -198,14 +199,10 @@ fn durability_kind(
     opts: crate::engine::api::WriteOptions,
 ) -> cntryl_midge_core::telemetry::metrics::CommitDurabilityKind {
     use cntryl_midge_core::telemetry::metrics::CommitDurabilityKind;
-    if opts.is_cloud_strict() {
-        CommitDurabilityKind::CloudStrict
-    } else if opts.is_cloud_async() {
-        CommitDurabilityKind::CloudAsync
+    if opts.is_strict() {
+        CommitDurabilityKind::Strict
     } else if opts.is_best_effort() {
         CommitDurabilityKind::BestEffort
-    } else if opts.is_sync() {
-        CommitDurabilityKind::Sync
     } else {
         CommitDurabilityKind::Buffered
     }
@@ -689,16 +686,22 @@ impl Transaction {
         self.conflict_policy = conflict_policy;
     }
 
-    /// Commit this transaction with the provided durability options.
+    /// Commit this transaction and return its sequence.
     ///
-    /// A read-only commit validates the options against the storage mode and
-    /// releases its snapshot without syncing the WAL or waiting for cloud
-    /// durability. This also applies to `sync()` and `cloud_strict()` where valid.
+    /// For a commit with writes this is the sequence the write was assigned.
+    /// [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable) can
+    /// wait for it. A commit without writes allocates no sequence and returns
+    /// the transaction's start sequence: everything it read is at or below it,
+    /// so waiting on it covers what the transaction depended on, except data
+    /// that `best_effort()` commits wrote and no flush has published yet.
+    ///
+    /// A read-only commit releases its snapshot without syncing the WAL or
+    /// waiting for cloud durability, whatever the options say. An empty
+    /// read-write commit with `strict()` makes every earlier logged commit as
+    /// safe as a `strict()` one.
     ///
     /// # Errors
     ///
-    /// Returns `MidgeError::InvalidArgument` for options incompatible with the
-    /// storage mode, including on a read-only commit.
     /// Returns an error when commit coordination, WAL durability, or cloud durability
     /// confirmation fails.
     ///
@@ -706,46 +709,24 @@ impl Transaction {
     /// means the write crossed a point where it may be visible or replayed
     /// after restart, but Midge could not confirm the requested durability.
     /// Check whether it applied, for example with an application-level
-    /// idempotency key, before writing it again. A runtime response timeout
-    /// for a commit with writes is reported as `OutcomeUnknown` too, because
-    /// the timeout removes the caller's response route without cancelling the
-    /// admitted transaction, which may still be applied and synced. A plain
+    /// idempotency key, before writing it again. A commit with writes that
+    /// takes longer than the operation timeout is reported as
+    /// `OutcomeUnknown` too, because the admitted transaction is not
+    /// cancelled and may still be applied and synced. A plain
     /// [`MidgeError::Timeout`](crate::MidgeError::Timeout) therefore only
     /// comes back from commits that cannot have changed state. Midge never
     /// retries a write after either response itself. `Fenced` is returned
     /// when the transaction was not applied and has no WAL record to replay.
-    pub fn commit(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<()> {
-        self.commit_with_sequence(opts).map(|_sequence| ())
-    }
-
-    /// Commit and return the sequence the caller can wait on for cloud
-    /// durability through [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable).
-    ///
-    /// A read-only commit validates the options, releases its snapshot and
-    /// returns the captured sequence without waiting for storage. Use
-    /// [`Engine::wait_cloud_durable`](crate::Engine::wait_cloud_durable) separately
-    /// to confirm cloud coverage of that sequence.
-    ///
-    /// For a commit with writes this is the sequence the write was assigned.
-    /// A commit without writes allocates no sequence and returns the
-    /// transaction's start sequence: everything it read is at or below it, so
-    /// waiting on it covers what the transaction depended on, except data that
-    /// `best_effort()` commits wrote and no flush has published yet. Errors and
-    /// their meaning are those of [`Self::commit`].
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::commit`].
     #[cfg_attr(
         not(feature = "otel"),
         tracing::instrument(
             name = "commit",
             level = "debug",
             skip_all,
-            fields(sync = opts.is_sync(), cloud_strict = opts.is_cloud_strict())
+            fields(strict = opts.is_strict())
         )
     )]
-    pub fn commit_with_sequence(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
+    pub fn commit(self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
         #[cfg(feature = "otel")]
         {
             let span = self.commit_span(opts);
@@ -788,7 +769,7 @@ impl Transaction {
     fn reports_sync(&self, opts: crate::engine::api::WriteOptions) -> bool {
         #[cfg(feature = "otel")]
         {
-            !self.memory_mode && self.has_writes() && (opts.is_sync() || opts.is_cloud_strict())
+            !self.memory_mode && self.has_writes() && opts.is_strict()
         }
         #[cfg(not(feature = "otel"))]
         {
@@ -888,23 +869,18 @@ impl Transaction {
         // answers.
         self.read_snapshot = None;
         let action = self.commit_action(request.opts);
-        let latency = (!self.is_read_only()
-            && (action.is_ok() || (!self.has_writes() && self.assertions.is_empty())))
-        .then(|| (durability_kind(request.opts), request.started));
+        let latency =
+            (!self.is_read_only()).then(|| (durability_kind(request.opts), request.started));
         let sent = match action {
-            Ok(CommitAction::ReleaseSnapshot) => {
+            CommitAction::ReleaseSnapshot => {
                 let result = Ok(self.start_sequence);
                 return Ok(Started::Done(self.finish_here(result, latency, timing)));
             }
-            Ok(CommitAction::SyncEmpty) => self.send_empty_sync(request, latency),
-            Ok(CommitAction::Submit {
+            CommitAction::SyncEmpty => self.send_empty_sync(request, latency),
+            CommitAction::Submit {
                 policy,
                 confirmation,
-            }) => self.send_intents(request, latency, policy, confirmation),
-            Err(error) => {
-                let result = Err(error);
-                return Ok(Started::Done(self.finish_here(result, latency, timing)));
-            }
+            } => self.send_intents(request, latency, policy, confirmation),
         };
         sent.map(|(sent, expected)| Started::Sent(sent, expected))
             .map_err(|error| name_family(error, family))
@@ -982,30 +958,31 @@ impl Transaction {
         Ok((sent, expected))
     }
 
-    fn commit_action(&self, opts: crate::WriteOptions) -> MidgeResult<CommitAction> {
-        let policy = effective_wal_durability_policy(self.cloud_mode, opts)?;
+    fn commit_action(&self, opts: crate::WriteOptions) -> CommitAction {
+        let policy = opts.wal_policy(self.cloud_mode);
         if self.is_read_only() {
-            return Ok(CommitAction::ReleaseSnapshot);
+            return CommitAction::ReleaseSnapshot;
         }
         if !self.has_writes() && self.assertions.is_empty() {
-            return Ok(if opts.is_sync() {
-                CommitAction::SyncEmpty
-            } else {
-                CommitAction::ReleaseSnapshot
-            });
+            return match (opts.is_strict(), self.cloud_mode) {
+                (true, false) => CommitAction::SyncEmpty,
+                (true, true) => CommitAction::Submit {
+                    policy,
+                    confirmation: Confirmation::CoverEarlier(CloudWaitScope::Logged),
+                },
+                _ => CommitAction::ReleaseSnapshot,
+            };
         }
-        let confirmation = match (self.has_writes(), opts.policy()) {
-            (true, crate::DurabilityPolicy::CloudStrict) => Confirmation::CoverWrite,
-            (false, crate::DurabilityPolicy::CloudStrict) => {
-                Confirmation::CoverAssertions(self.cf_id)
-            }
-            (false, crate::DurabilityPolicy::Sync) => Confirmation::SyncAssertions,
+        let confirmation = match (opts.is_strict(), self.cloud_mode, self.has_writes()) {
+            (true, true, true) => Confirmation::CoverWrite,
+            (true, true, false) => Confirmation::CoverEarlier(CloudWaitScope::Asserted(self.cf_id)),
+            (true, false, false) => Confirmation::SyncAssertions,
             _ => Confirmation::AtApplication,
         };
-        Ok(CommitAction::Submit {
+        CommitAction::Submit {
             policy,
             confirmation,
-        })
+        }
     }
 
     fn send_intents(

@@ -121,7 +121,7 @@ fn run(ctx: &mut StressContext) {
     }
     let mut engine = Engine::open(
         OpenOptions::local(&path)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local benchmark options"),
     )

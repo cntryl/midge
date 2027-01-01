@@ -11,7 +11,7 @@ fn commit(engine: &Engine, key: &[u8]) -> cntryl_midge::MidgeResult<u64> {
     let family = engine.get_column_family("default").expect("family").id();
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"value".to_vec(), None)?;
-    tx.commit_with_sequence(WriteOptions::cloud_async())
+    tx.commit(WriteOptions::buffered())
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn should_keep_accepting_writes_when_a_durability_wait_expires_during_the_seal()
     let _scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "wait")
-        .cloud_write_policy(CloudWritePolicy {
+        .cloud_write_policy_for_testing(CloudWritePolicy {
             wal_seal_min_segment_bytes: usize::MAX,
             wal_seal_max_flush_delay: Duration::from_secs(3600),
             wal_seal_max_pending_writes: usize::MAX,

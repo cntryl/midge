@@ -12,7 +12,7 @@ fn open(opts: &OpenOptions) -> MidgeResult<Engine> {
 }
 
 fn commit(engine: &Engine, value: &[u8]) -> MidgeResult<u64> {
-    write(engine, 0, b"key", value, WriteOptions::sync())
+    write(engine, 0, b"key", value, WriteOptions::strict())
 }
 
 fn write(
@@ -24,7 +24,7 @@ fn write(
 ) -> MidgeResult<u64> {
     let mut transaction = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     transaction.put(key.to_vec(), value.to_vec(), None)?;
-    transaction.commit_with_sequence(options)
+    transaction.commit(options)
 }
 
 fn verify_layout(path: &Path) -> MidgeResult<()> {
@@ -62,7 +62,7 @@ fn should_recover_every_accepted_large_key_when_local_sync_crashes_before_flush(
             OpenOptions::local(directory.path())
                 .memory_budget(crate::MemoryBudget::Bytes(64 * 1024 * 1024))
                 .local_storage_budget(128 * 1024 * 1024)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .filesystem_for_testing(Arc::new(device.fs()))
                 .lease_clock_for_testing(Arc::new(clock.clone()))
                 .build()?,
@@ -73,7 +73,7 @@ fn should_recover_every_accepted_large_key_when_local_sync_crashes_before_flush(
     let before = device.files();
 
     // Act
-    let committed = write(&writer, 0, &key, b"v", WriteOptions::sync());
+    let committed = write(&writer, 0, &key, b"v", WriteOptions::strict());
     let crash = device.fork();
     drop(writer);
     crash.power_loss(1);
@@ -104,7 +104,7 @@ fn should_restore_the_exclusive_writers_online_cut_when_reopening_a_selected_loc
     let backup = directory.path().join("backup");
     let target = directory.path().join("restored");
     let options = OpenOptions::local(&source)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = open(&options)?;
     verify_layout(&source)?;
@@ -127,7 +127,7 @@ fn should_restore_the_exclusive_writers_online_cut_when_reopening_a_selected_loc
     verify_layout(&source)?;
     let mut reopened = open(&options)?;
     let restore_options = OpenOptions::local(&target)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let restored_cut = Engine::restore_backup(&backup, restore_options.clone())?;
     let mut restored = open(&restore_options)?;
@@ -156,7 +156,7 @@ fn should_preserve_pinned_reads_when_compacting_selected_tables_before_reopen() 
     // Arrange
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = open(&options)?;
     let family = engine.get_column_family("default").unwrap();
@@ -164,13 +164,13 @@ fn should_preserve_pinned_reads_when_compacting_selected_tables_before_reopen() 
     first.put(b"a".to_vec(), b"old".to_vec(), None)?;
     first.put(b"m".to_vec(), b"removed".to_vec(), None)?;
     first.put(b"z".to_vec(), b"kept".to_vec(), None)?;
-    first.commit(WriteOptions::sync())?;
+    first.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let pinned = engine.begin_tx(0, TransactionMode::ReadOnly)?;
     let mut second = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     second.put(b"a".to_vec(), b"new".to_vec(), None)?;
     second.delete_range(b"b".to_vec(), b"z".to_vec())?;
-    second.commit(WriteOptions::sync())?;
+    second.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
     let before = engine.storage_verifier().verify_storage(TIMEOUT)?;
     assert_eq!(before.manifest_files_verified, 2);
@@ -322,11 +322,11 @@ fn should_keep_family_incarnations_isolated_when_recreating_and_reopening() -> M
     // Arrange
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = open(&options)?;
     let old = engine.create_column_family("events")?;
-    write(&engine, old.id(), b"key", b"old", WriteOptions::sync())?;
+    write(&engine, old.id(), b"key", b"old", WriteOptions::strict())?;
     let safe_drop = engine.drop_column_family(old.id());
     engine.flush_cf(&old)?;
     let pinned = engine.begin_tx(old.id(), TransactionMode::ReadOnly)?;
@@ -412,7 +412,7 @@ fn should_account_for_selected_readers_when_flushing_under_a_shared_limit() -> M
     let limit = 8 * 1024 * 1024;
     let options = OpenOptions::local(directory.path())
         .memory_budget(crate::MemoryBudget::Bytes(limit))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = open(&options)?;
     let family = engine.get_column_family("default").unwrap();

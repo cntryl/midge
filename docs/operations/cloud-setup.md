@@ -112,9 +112,9 @@ For advanced routing, start with `CloudStorageTopology::new(shared)`, override
 individual locations with `with_wal`, `with_sst`, or `with_control`, and pass
 the result to `OpenOptions::cloud_multi`.
 
-Choose the acknowledgment boundary on each cloud commit. `cloud_buffered()`
-returns after WAL append and visibility for replayable work. `cloud_async()`
-also waits for local durability. `cloud_strict()` waits for cloud publication.
+Choose the acknowledgment boundary on each commit. `buffered()` returns after
+WAL append and visibility for replayable work. `strict()` waits for cloud
+publication.
 See the [transaction durability contract](../user-guides/transaction-durability-contract.md)
 for recovery guarantees.
 
@@ -154,10 +154,7 @@ A writer stops when its lease window ends by its own clock. The conditional
 replacement of the control object rejects a writer that another one superseded.
 
 The default WAL seal delay remains 500 ms, with size and write-count limits
-also triggering seals. `OpenOptions::cloud_write_policy` can change that delay;
-a longer delay increases the time before asynchronous writes become cloud
-durable and can increase strict-commit latency. Request reduction does not
-require changing this durability timing.
+also triggering seals.
 
 ## Object versioning and lifecycle rules
 

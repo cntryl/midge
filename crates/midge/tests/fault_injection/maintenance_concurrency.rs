@@ -61,9 +61,9 @@ fn should_recover_both_column_family_publications_when_flush_workers_run_concurr
     let directory = tempfile::tempdir()?;
     let options = || {
         OpenOptions::local(directory.path())
-            .background_compaction(false)
-            .flush_concurrency(2)
-            .compaction_concurrency(2)
+            .background_compaction_for_testing(false)
+            .flush_concurrency_for_testing(2)
+            .compaction_concurrency_for_testing(2)
             .build()
     };
     let mut engine = Engine::open(options()?)?;

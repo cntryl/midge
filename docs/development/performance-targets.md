@@ -72,7 +72,7 @@ Cloud strict acknowledgement and sync seal:
 - `cloud_async_wal_uploads_failed == 0`.
 - For strict acknowledgement cases, `wal_cloud_durable_lag_end == 0`.
 - Sync seal cases tag durable lag but do not claim cloud acknowledgement unless
-  `WriteOptions::cloud_strict()` is used.
+  `WriteOptions::strict()` is used.
 
 Hybrid:
 
@@ -109,10 +109,10 @@ Hybrid:
   metric from ledger file/directory calls and the explicitly scoped accounted
   sum; adding those counters does not approve amortized ledger floors.
 - `tier2_subsystem_hybrid_durability_lag` owns the hybrid claim's two numbers
-  side by side on the object-store simulator: `cloud_async()` and
-  `cloud_strict()` commit p50/p99 against the cloud-durable lag sampled during
+  side by side on the object-store simulator: `buffered()` and
+  `strict()` cloud commit p50/p99 against the cloud-durable lag sampled during
   the run (sequences and probe wait time), provider puts per commit, and bytes
-  uploaded per committed byte, with the local `sync()` row as the floor. Rows
+  uploaded per committed byte, with the local `strict()` row as the floor. Rows
   also report sampled cloud-frontier interarrival and, on cloud rows, the
   configured upload memory budget; these do not represent exact catalog-CAS
   timing or live queue-byte utilization. Rows are `gate` trust; the simulator

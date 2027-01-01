@@ -288,7 +288,7 @@ fn cloud_engine(fixture: &Fixture, clock: SimulatedClock) -> MidgeResult<Engine>
             ),
         )
         .object_store_for_testing(fixture.backend())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .lease_clock_for_testing(Arc::new(clock))
         .build()?,
     )
@@ -304,7 +304,7 @@ fn flush_points(engine: &Engine, keys: &[u8], version: u8) -> MidgeResult<()> {
         value[0] = version;
         tx.put(vec![key], value, None)?;
     }
-    tx.commit(WriteOptions::cloud_strict())?;
+    tx.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)
 }
 
@@ -477,7 +477,7 @@ fn should_return_the_prefix_when_a_damaged_row_lies_past_the_limit() -> MidgeRes
     let mut writer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     writer.put(b"a".to_vec(), vec![1], None)?;
     writer.put(b"b".to_vec(), vec![2; 100], None)?;
-    writer.commit(WriteOptions::cloud_strict())?;
+    writer.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let intact = sst_paths(&fixture);
     flush_points(&engine, b"c", 3)?;

@@ -2028,8 +2028,8 @@ const PARTIAL_SPILL_CHILD: &str = "MIDGE_PARTIAL_SPILL_FLUSH_CHILD";
 #[cfg(feature = "failpoints")]
 fn partial_spill_options(path: &std::path::Path) -> crate::OpenOptions {
     crate::OpenOptions::local(path)
-        .transaction_memory_pool_size(1024)
-        .background_compaction(false)
+        .transaction_memory_pool_size_for_testing(1024)
+        .background_compaction_for_testing(false)
         .build()
         .expect("partial spill options")
 }
@@ -2062,7 +2062,7 @@ fn should_exit_after_flushing_partly_applied_spilled_transaction_in_child() {
 
     // Act: the strict commit is durably logged, but only `first` reaches the
     // memtable; a manual flush then persists that partial memtable before restart.
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::spilled_apply_op");
     assert!(may_be_applied_on_restart(&commit), "{commit:?}");
     let flushed = engine.flush_cf(&family);
@@ -2136,7 +2136,8 @@ fn put_one(
 ) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family.id(), crate::TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), b"after-partial-apply".to_vec(), None)?;
-    tx.commit(options)
+    tx.commit(options)?;
+    Ok(())
 }
 
 #[cfg(feature = "failpoints")]
@@ -2163,7 +2164,7 @@ fn should_exit_after_writing_to_partly_applied_family_in_child() {
         .expect("spill second");
     fail::cfg("midge::wal::spilled_apply_op", "1*off->return")
         .expect("fail the second post-commit apply");
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::spilled_apply_op");
     assert!(may_be_applied_on_restart(&commit), "{commit:?}");
 
@@ -2181,7 +2182,7 @@ fn should_exit_after_writing_to_partly_applied_family_in_child() {
         b"best-effort",
         crate::WriteOptions::best_effort(),
     );
-    let sync_same = put_one(&engine, &family, b"sync", crate::WriteOptions::sync());
+    let sync_same = put_one(&engine, &family, b"sync", crate::WriteOptions::strict());
     let flushed = engine.flush_cf(&family);
     let fresh = engine
         .begin_tx(family.id(), crate::TransactionMode::ReadOnly)
@@ -2258,9 +2259,9 @@ fn should_exit_after_rejecting_writes_beside_large_partly_applied_family_in_chil
     };
     let path = PathBuf::from(path);
     let options = crate::OpenOptions::local(&path)
-        .transaction_memory_pool_size(1024)
-        .with_memtable_flush_threshold(PARTIAL_SPILL_STALL_THRESHOLD)
-        .background_compaction(false)
+        .transaction_memory_pool_size_for_testing(1024)
+        .memtable_flush_threshold_for_testing(PARTIAL_SPILL_STALL_THRESHOLD)
+        .background_compaction_for_testing(false)
         .build()
         .expect("stall options");
     let mut engine = crate::Engine::open(options).expect("open spill writer");
@@ -2279,7 +2280,7 @@ fn should_exit_after_rejecting_writes_beside_large_partly_applied_family_in_chil
     }
     fail::cfg("midge::wal::spilled_apply_op", "3*off->return")
         .expect("fail the fourth post-commit apply");
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::spilled_apply_op");
     assert!(may_be_applied_on_restart(&commit), "{commit:?}");
 
@@ -2372,7 +2373,7 @@ fn should_exit_after_flushing_past_failed_strict_sync_in_child() {
             .expect("stage failed key");
     }
     fail::cfg("midge::wal::inject_no_space_on_sync", "return").expect("fail the strict sync");
-    let commit = tx.commit(crate::WriteOptions::sync());
+    let commit = tx.commit(crate::WriteOptions::strict());
     fail::remove("midge::wal::inject_no_space_on_sync");
     assert!(
         matches!(commit, Err(MidgeError::OutcomeUnknown(_))),

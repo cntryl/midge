@@ -9,7 +9,7 @@ use bytes::Bytes;
 use cntryl_midge::ResourceLimitReason;
 use cntryl_midge::{
     init_benchmark_telemetry, Engine, Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions,
-    Query, TransactionMode, WorkloadProfile, WriteOptions,
+    Query, TransactionMode, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -193,14 +193,13 @@ fn qualification_target_sst_size(base_records: u64) -> usize {
 fn options(path: &Path, base_records: u64) -> MidgeResult<OpenOptions> {
     OpenOptions::local(path)
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(MemoryBudget::Bytes(4 * 1024 * 1024 * 1024))
         .with_memtable_size_limit(256 * 1024 * 1024)
         .target_sst_size_for_testing(qualification_target_sst_size(base_records))
-        .runtime_response_timeout(Duration::from_hours(4))
+        .runtime_response_timeout_for_testing(Duration::from_hours(4))
         .lease_ttl(Duration::from_secs(2))
-        .lease_clock_skew_tolerance(Duration::ZERO)
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
+        .background_compaction_for_testing(false)
         .build()
 }
 
@@ -424,8 +423,8 @@ fn run_worker(base_records: u64, path: &Path, partial_path: &Path) -> MidgeResul
     init_benchmark_telemetry()?;
     let sampler = RssSampler::start()?;
     let open_options = options(path, base_records)?;
-    let target_sst_size = open_options.target_sst_size();
-    let block_size = open_options.block_size();
+    let target_sst_size = open_options.derived_for_testing().target_sst;
+    let block_size = open_options.derived_for_testing().block;
     let engine = Engine::open(open_options)?;
     let cf = engine.create_column_family("addresses")?;
 

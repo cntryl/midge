@@ -28,7 +28,7 @@ fn value(index: usize) -> Vec<u8> {
 fn open_two_sst_engine(options: OpenOptionsBuilder) -> (Engine, cntryl_midge::ColumnFamilyHandle) {
     let engine = Engine::open(
         options
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local options"),
     )

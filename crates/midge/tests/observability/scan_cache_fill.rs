@@ -22,7 +22,7 @@ fn open_small_cache_engine(temp_dir: &TempDir) -> (Engine, ColumnFamilyHandle) {
     let engine = Engine::open(
         OpenOptions::local(temp_dir.path())
             .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local options"),
     )

@@ -58,7 +58,7 @@ fn should_abort_at_local_replay_boundary_in_child() {
         for row in 0..ROWS {
             let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
             tx.put(vec![row], vec![row; MIB / 4], None).unwrap();
-            tx.commit(WriteOptions::sync()).unwrap();
+            tx.commit(WriteOptions::strict()).unwrap();
         }
         crash::abort_at_trigger("seed", AFTER_ACKNOWLEDGEMENT);
     }
@@ -77,13 +77,13 @@ fn options(path: &Path, writer: bool, clock_offset_seconds: u64) -> OpenOptions 
     let clock = cntryl_midge::__internal::simulation::SimulatedClock::new();
     clock.advance(Duration::from_secs(clock_offset_seconds));
     let opts = OpenOptions::local(path)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .lease_ttl(Duration::from_secs(30))
         .lease_clock_for_testing(std::sync::Arc::new(clock));
     if writer {
         opts.memory_budget(MemoryBudget::Bytes(2 * 1024 * MIB))
             .with_memtable_size_limit(128 * MIB)
-            .with_memtable_flush_threshold(96 * MIB)
+            .memtable_flush_threshold_for_testing(96 * MIB)
             .build()
     } else {
         opts.memory_budget(MemoryBudget::Bytes(32 * MIB)).build()

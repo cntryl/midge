@@ -26,8 +26,8 @@ fn should_keep_submission_order_when_one_thread_submits_mixed_commits_to_one_fam
     // Arrange: a published table makes checked commits leave the event loop.
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
-        .transaction_memory_pool_size(128 * 1024)
-        .background_compaction(false)
+        .transaction_memory_pool_size_for_testing(128 * 1024)
+        .background_compaction_for_testing(false)
         .build()
         .expect("options");
     let mut engine = Engine::open(options).expect("open");
@@ -37,7 +37,7 @@ fn should_keep_submission_order_when_one_thread_submits_mixed_commits_to_one_fam
         .expect("seed");
     seed.put(b"seed".to_vec(), b"value".to_vec(), None)
         .expect("seed put");
-    seed.commit(WriteOptions::sync()).expect("seed commit");
+    seed.commit(WriteOptions::strict()).expect("seed commit");
     engine.flush_cf(&family).expect("flush");
     let transactions = (0..9_u8)
         .map(|ordinal| {
@@ -60,7 +60,7 @@ fn should_keep_submission_order_when_one_thread_submits_mixed_commits_to_one_fam
     // Act
     let mut handles = transactions
         .into_iter()
-        .map(|tx| tx.submit(WriteOptions::sync()).expect("submit"))
+        .map(|tx| tx.submit(WriteOptions::strict()).expect("submit"))
         .collect::<Vec<_>>();
     let sequences = handles
         .iter_mut()
@@ -86,8 +86,8 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
         .goal(Goal::Economy)
-        .background_compaction(false)
-        .write_backpressure(WriteBackpressureConfig {
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(WriteBackpressureConfig {
             pending_compaction_hard_limit: Some(2),
             ..Default::default()
         })
@@ -102,8 +102,8 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
             .expect("begin");
         tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)
             .expect("put");
-        match tx.commit(WriteOptions::sync()) {
-            Ok(()) => engine.flush_cf(&family).expect("flush"),
+        match tx.commit(WriteOptions::strict()) {
+            Ok(_) => engine.flush_cf(&family).expect("flush"),
             Err(error) => {
                 assert!(matches!(error, MidgeError::WriteStall(_)), "{error}");
                 stalled = true;
@@ -118,7 +118,7 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
     tx.put(b"late".to_vec(), b"value".to_vec(), None)
         .expect("put");
     let mut handle = tx
-        .submit(WriteOptions::sync().with_admission_timeout(HANG_LIMIT))
+        .submit(WriteOptions::strict().with_admission_timeout(HANG_LIMIT))
         .expect("submit");
     assert!(handle.try_result().is_none(), "the commit did not wait");
     let (wake, woken) = std::sync::mpsc::channel();
@@ -145,8 +145,8 @@ fn should_not_sleep_when_submitting_under_soft_pressure() {
     // Arrange
     let directory = tempfile::tempdir().expect("directory");
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
-        .write_backpressure(WriteBackpressureConfig {
+        .background_compaction_for_testing(false)
+        .write_backpressure_for_testing(WriteBackpressureConfig {
             l0_soft_limit: Some(1),
             max_admission_delay: Duration::from_millis(20),
             ..Default::default()
@@ -160,7 +160,7 @@ fn should_not_sleep_when_submitting_under_soft_pressure() {
         .expect("seed");
     seed.put(b"seed".to_vec(), b"value".to_vec(), None)
         .expect("seed put");
-    seed.commit(WriteOptions::sync()).expect("seed commit");
+    seed.commit(WriteOptions::strict()).expect("seed commit");
     engine.flush_cf(&family).expect("flush");
     let before = engine.metrics().get_runtime_metrics().expect("metrics");
     let mut tx = engine
@@ -170,7 +170,7 @@ fn should_not_sleep_when_submitting_under_soft_pressure() {
         .expect("put");
 
     // Act
-    let mut handle = tx.submit(WriteOptions::sync()).expect("submit");
+    let mut handle = tx.submit(WriteOptions::strict()).expect("submit");
     answer(&mut handle).expect("commit");
 
     // Assert
@@ -225,7 +225,7 @@ fn should_wake_one_thread_for_each_commit_when_its_answer_is_there() {
     let mut handles: Vec<_> = (0..COMMITS)
         .map(|key| {
             let handle = write(&engine, key, b"value")
-                .submit(WriteOptions::sync())
+                .submit(WriteOptions::strict())
                 .expect("submit");
             let wake = wake.clone();
             handle.on_answer(move || wake.send(key).expect("receiver"));

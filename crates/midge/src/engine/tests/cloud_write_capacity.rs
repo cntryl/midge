@@ -19,7 +19,7 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
     let engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "write-capacity", "retained-flush")
             .local_storage_budget(512 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let storage = cloud_disk(&engine);
@@ -56,7 +56,7 @@ fn should_release_write_waiters_when_the_only_reclaimable_flush_becomes_retained
 
     let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     writer.put(b"fit".to_vec(), b"writable".to_vec(), None)?;
-    writer.commit(WriteOptions::cloud_strict())?;
+    writer.commit(WriteOptions::strict())?;
     let read = engine.begin_tx(0, TransactionMode::ReadOnly)?;
     assert_eq!(read.get(b"fit")?.as_deref(), Some(b"writable".as_slice()));
     Ok(())
@@ -69,7 +69,7 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
     let engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "write-capacity", "compaction-held")
             .local_storage_budget(512 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let storage = cloud_disk(&engine);
@@ -79,7 +79,7 @@ fn should_stall_a_write_when_running_compaction_holds_the_needed_capacity() -> M
     let write = || {
         let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         transaction.put(b"key".to_vec(), vec![7; 32 * 1024], None)?;
-        transaction.commit(WriteOptions::cloud_strict())
+        transaction.commit(WriteOptions::strict())
     };
 
     // Act
@@ -102,7 +102,7 @@ const LARGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 fn upload_memory_options(directory: &tempfile::TempDir, prefix: &str) -> OpenOptionsBuilder {
     OpenOptions::cloud_simulated(directory.path(), "write-capacity", prefix)
         .memory_budget(MemoryBudget::Bytes(2 * 1024 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
 }
 
 /// `len` bytes that no codec makes smaller.
@@ -129,13 +129,15 @@ fn commit_large(engine: &Engine, mib: usize, options: WriteOptions) -> MidgeResu
             None,
         )?;
     }
-    transaction.commit(options)
+    transaction.commit(options)?;
+    Ok(())
 }
 
 fn commit_small(engine: &Engine) -> MidgeResult<()> {
     let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     transaction.put(b"small".to_vec(), b"value".to_vec(), None)?;
-    transaction.commit(WriteOptions::cloud_strict())
+    transaction.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
@@ -147,13 +149,13 @@ fn commit_cloud_strict_of(mib: usize) -> (MidgeResult<()>, MidgeResult<()>) {
             .expect("options"),
     )
     .expect("engine");
-    let large = commit_large(&engine, mib, WriteOptions::cloud_strict());
+    let large = commit_large(&engine, mib, WriteOptions::strict());
     let small = commit_small(&engine);
     (large, small)
 }
 
 #[test]
-fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory() {
+fn should_confirm_strict_cloud_commit_when_segment_needs_less_than_upload_memory() {
     // Arrange
     let mib = 32;
 
@@ -166,7 +168,7 @@ fn should_confirm_cloud_strict_commit_when_segment_needs_less_than_upload_memory
 }
 
 #[test]
-fn should_confirm_cloud_strict_commits_when_accepted_segment_exceeds_upload_memory() {
+fn should_confirm_strict_cloud_commits_when_accepted_segment_exceeds_upload_memory() {
     // Arrange: the store is healthy and the commit is below the replay limit.
     let mib = 40;
 
@@ -200,7 +202,7 @@ fn should_upload_oversized_segment_when_database_reopens_with_its_upload_owed() 
             .shutdown_cloud_drain_timeout_for_testing(Duration::from_millis(100))
             .build()?,
     )?;
-    commit_large(&engine, 40, WriteOptions::cloud_async())?;
+    commit_large(&engine, 40, WriteOptions::buffered())?;
     let stopped = engine.shutdown(Duration::from_secs(60));
     drop(engine);
     fail::remove("midge::cloud::inject_fail_wal_upload");
@@ -245,9 +247,9 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
     let mut result = Ok(());
     for index in 0..=earlier {
         let options = if index < earlier {
-            WriteOptions::cloud_async()
+            WriteOptions::buffered()
         } else {
-            WriteOptions::cloud_strict()
+            WriteOptions::strict()
         };
         let mut transaction = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         transaction.put(
@@ -255,14 +257,14 @@ fn commit_strict_behind_slow_uploads(earlier: usize) -> MidgeResult<()> {
             incompressible(&mut state, 17 * 1024 * 1024),
             None,
         )?;
-        result = transaction.commit(options);
+        result = transaction.commit(options).map(drop);
     }
     result
 }
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
+fn should_confirm_strict_cloud_commit_when_slow_uploads_fit_upload_memory() {
     // Arrange
     let earlier_uploads = 1;
 
@@ -275,7 +277,7 @@ fn should_confirm_cloud_strict_commit_when_slow_uploads_fit_upload_memory() {
 
 #[cfg(feature = "failpoints")]
 #[test]
-fn should_confirm_cloud_strict_commit_when_slow_uploads_hold_the_upload_memory() {
+fn should_confirm_strict_cloud_commit_when_slow_uploads_hold_the_upload_memory() {
     // Arrange: the third upload only has to wait for the first two.
     let earlier_uploads = 2;
 

@@ -17,7 +17,8 @@ fn write_generations(engine: &Engine) {
             )
             .expect("stage exact value");
         }
-        tx.commit(WriteOptions::sync()).expect("commit generation");
+        tx.commit(WriteOptions::strict())
+            .expect("commit generation");
         engine.flush_cf(&cf).expect("publish generation");
     }
 }
@@ -40,7 +41,7 @@ fn should_complete_manual_compaction_without_false_late_worker_response() {
     // Arrange
     let directory = tempfile::tempdir().expect("database directory");
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("options");
     let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -86,7 +87,7 @@ fn should_complete_automatic_compaction_without_false_late_caller_response() {
     let directory = tempfile::tempdir().expect("database directory");
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(true)
+            .background_compaction_for_testing(true)
             .build()
             .expect("options"),
     )

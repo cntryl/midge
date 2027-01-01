@@ -27,7 +27,8 @@ fn traces() -> &'static TraceHost {
 fn put(engine: &Engine, cf: u32, key: &[u8], value: Vec<u8>) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value, None)?;
-    tx.commit(WriteOptions::sync())
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn seed_compaction(engine: &Engine) -> MidgeResult<()> {
@@ -127,7 +128,7 @@ fn should_link_the_automatic_flush_to_the_commit_inside_a_host_span() -> MidgeRe
         .any(|event| event.name == "midge.wal.fsync"));
     assert_eq!(
         attribute(commit, "midge.durability").as_deref(),
-        Some("sync")
+        Some("strict")
     );
     assert_eq!(
         attribute(flush, "midge.sst.files_written").as_deref(),
@@ -238,7 +239,7 @@ fn should_export_compaction_work_when_local_ssts_are_rewritten() -> MidgeResult<
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .otel_meter(metrics.meter())
             .build()?,
     )?;
@@ -309,7 +310,7 @@ fn should_export_every_numeric_attribute_as_a_number_when_work_completes() -> Mi
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::cloud_simulated(directory.path(), "bucket", "numbers")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let cf = engine.get_column_family("default").expect("default family");
@@ -318,7 +319,7 @@ fn should_export_every_numeric_attribute_as_a_number_when_work_completes() -> Mi
     for version in 1_u8..=3 {
         let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         tx.put(b"overlap".to_vec(), vec![version], None)?;
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&cf)?;
     }
     engine.compact_all()?;
@@ -365,7 +366,7 @@ fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeRes
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     seed_compaction(&engine)?;
@@ -394,7 +395,7 @@ fn should_mark_the_compaction_span_when_manifest_publication_fails() -> MidgeRes
 
 #[cfg(feature = "cloud-common")]
 #[test]
-fn should_export_wal_upload_when_a_cloud_strict_commit_completes() -> MidgeResult<()> {
+fn should_export_wal_upload_when_a_strict_cloud_commit_completes() -> MidgeResult<()> {
     // Arrange
     let trace = traces();
     let metrics = MetricsHost::new();
@@ -409,13 +410,13 @@ fn should_export_wal_upload_when_a_cloud_strict_commit_completes() -> MidgeResul
     tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
 
     // Act
-    tx.commit(WriteOptions::cloud_strict())?;
+    tx.commit(WriteOptions::strict())?;
 
     // Assert
     assert!(metrics
         .points("midge.commit.duration")
         .iter()
-        .any(|point| { point.has("midge.durability", "cloud_strict") && point.count > 0 }));
+        .any(|point| { point.has("midge.durability", "strict") && point.count > 0 }));
     assert!(metrics
         .points("midge.cloud.upload.duration")
         .iter()
@@ -499,7 +500,7 @@ fn should_export_the_error_category_when_a_commit_assertion_fails() -> MidgeResu
     )?;
 
     // Act
-    let result = tx.commit(WriteOptions::sync());
+    let result = tx.commit(WriteOptions::strict());
 
     // Assert
     assert!(
@@ -548,7 +549,7 @@ mod upload_links {
     /// A simulated-cloud engine that seals a WAL segment only when a caller
     /// waits for cloud durability, so a test decides what each segment holds.
     fn options_sealing_on_demand(root: &Path) -> cntryl_midge::OpenOptionsBuilder {
-        OpenOptions::cloud_simulated(root, "bucket", "otel-link").cloud_write_policy(
+        OpenOptions::cloud_simulated(root, "bucket", "otel-link").cloud_write_policy_for_testing(
             CloudWritePolicy {
                 wal_seal_min_segment_bytes: usize::MAX,
                 wal_seal_max_flush_delay: Duration::from_secs(3600),
@@ -588,7 +589,7 @@ mod upload_links {
     fn commit_async(engine: &Engine, key: &[u8]) -> MidgeResult<u64> {
         let mut tx = engine.begin_tx(default_family(engine), TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), b"value".to_vec(), None)?;
-        tx.commit_with_sequence(WriteOptions::cloud_async())
+        tx.commit(WriteOptions::buffered())
     }
 
     /// Commit, waiting out the stall while a sealed segment is still being
@@ -656,7 +657,7 @@ mod upload_links {
     }
 
     #[test]
-    fn should_link_the_wal_upload_to_the_cloud_strict_commit_inside_a_host_span() -> MidgeResult<()>
+    fn should_link_the_wal_upload_to_the_strict_cloud_commit_inside_a_host_span() -> MidgeResult<()>
     {
         // Arrange
         let (trace, dispatch) = TraceHost::new();
@@ -670,8 +671,7 @@ mod upload_links {
         tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
 
         // Act
-        tracing::info_span!("host.cloud_request")
-            .in_scope(|| tx.commit(WriteOptions::cloud_strict()))?;
+        tracing::info_span!("host.cloud_request").in_scope(|| tx.commit(WriteOptions::strict()))?;
         engine.shutdown(WAIT)?;
 
         // Assert
@@ -691,7 +691,7 @@ mod upload_links {
     }
 
     #[test]
-    fn should_link_the_upload_when_it_starts_after_an_async_commit_returns() -> MidgeResult<()> {
+    fn should_link_the_upload_when_it_starts_after_a_buffered_commit_returns() -> MidgeResult<()> {
         // Arrange
         let (trace, dispatch) = TraceHost::new();
         let _host = tracing::dispatcher::set_default(&dispatch);
@@ -733,7 +733,7 @@ mod upload_links {
 
         // Act
         tracing::info_span!("host.request")
-            .in_scope(|| tx.submit(WriteOptions::cloud_strict()).map(drop))?;
+            .in_scope(|| tx.submit(WriteOptions::strict()).map(drop))?;
         wait_for("a failed attempt", || {
             !named(&trace, "midge.cloud.upload").is_empty()
         });
@@ -976,7 +976,7 @@ mod upload_links {
                             .begin_tx(cf, TransactionMode::ReadWrite)
                             .expect("begin");
                         tx.put(vec![writer, round], vec![round], None).expect("put");
-                        tx.commit(WriteOptions::cloud_strict()).expect("commit");
+                        tx.commit(WriteOptions::strict()).expect("commit");
                     }
                 });
             }
@@ -1011,13 +1011,13 @@ mod upload_links {
         let winner = commit_async(&engine, PRIVATE_KEY.as_bytes())?;
 
         // Act
-        let rejected = loser.commit(WriteOptions::cloud_async());
+        let rejected = loser.commit(WriteOptions::buffered());
         let mut unlogged = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
         unlogged.put(b"unlogged".to_vec(), b"value".to_vec(), None)?;
         unlogged.commit(WriteOptions::best_effort())?;
         let mut assertion = engine.begin_tx(cf, TransactionMode::ReadWrite)?;
         assertion.assert_value(b"absent".to_vec(), None)?;
-        assertion.commit(WriteOptions::cloud_async())?;
+        assertion.commit(WriteOptions::buffered())?;
         wait_until_durable(&engine, winner)?;
         wait_for("the upload and commit spans", || {
             !named(&trace, "midge.cloud.upload").is_empty()
@@ -1175,7 +1175,7 @@ fn should_export_compaction_debt_when_no_backpressure_limit_is_configured() -> M
     let engine = Engine::open(
         OpenOptions::local(directory.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .otel_meter(host.meter())
             .build()?,
     )?;
@@ -1241,7 +1241,7 @@ fn should_count_uploaded_sst_bytes_when_a_cloud_flush_completes() -> MidgeResult
         .collect();
         tx.put(row.to_be_bytes().to_vec(), value, None)?;
     }
-    tx.commit(WriteOptions::cloud_strict())?;
+    tx.commit(WriteOptions::strict())?;
     let after_wal = uploaded();
 
     // Act

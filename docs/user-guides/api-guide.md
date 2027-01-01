@@ -5,33 +5,21 @@ root. The [Rust API documentation](https://docs.rs/cntryl-midge) and executable
 [quick-start example](../../crates/midge/examples/documented_quick_start.rs) are the most
 precise references.
 
-## Mockable interfaces
+## Mockable transactions
 
-`Engine` and `Transaction` remain the concrete production types. Code that
-accepts an `E: EngineApi` can use either a real `Engine` or a consumer-defined
-mock; `E::Transaction` implements `TransactionApi`. Generic calls use static
-dispatch. Implement `EngineAdministration` or `TransactionConditions` only when
-the consumer needs those operations. Alternative transactions can build scan
-results with `ScanIterator::from_iter`; the implementation supplies rows in the
-requested direction and order.
+`Engine` and `Transaction` are the concrete production types. Code that accepts
+an `&impl TransactionApi` can use either a real `Transaction` or a test double.
+An alternative transaction can build scan results with
+`ScanIterator::from_iter`; it supplies rows in the requested direction and
+order.
 
 ```rust
-use cntryl_midge::{EngineApi, MidgeResult, TransactionApi, TransactionMode};
+use cntryl_midge::{Bytes, MidgeResult, TransactionApi};
 
-fn read_default<E: EngineApi>(engine: &E, key: &[u8]) -> MidgeResult<Option<cntryl_midge::Bytes>> {
-    let family = engine.get_column_family("default").expect("default family");
-    let tx = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
-    let value = tx.get(key)?;
-    tx.rollback()?;
-    Ok(value)
+fn read_name(tx: &impl TransactionApi) -> MidgeResult<Option<Bytes>> {
+    tx.get(b"name")
 }
 ```
-
-For runtime selection, wrap an engine in `ErasedEngine::new(engine)` and accept
-`&dyn DynEngine` or `Box<dyn DynEngine>`. The adapter supports any `EngineApi`
-whose transaction type is `Send + 'static`; it boxes each transaction and covers
-only data operations (column family lookup and transactions). Use the generic
-interface for administration, conditional writes, or non-`Send` transactions.
 
 ## Open and close
 
@@ -44,11 +32,9 @@ engine.shutdown(Duration::from_secs(30))?;
 
 `OpenOptions` also provides `in_memory`, `cloud`, and `cloud_simulated`. Build
 options before opening. Public builder controls include `goal`,
-`memory_budget`, `workload`, `with_memtable_size_limit`,
-`with_memtable_flush_threshold`, `transaction_memory_pool_size`,
-`cloud_write_policy`, `background_compaction`, `storage_io_timeout`,
-`runtime_response_timeout`,
-`on_lease_loss`, `lease_clock_skew_tolerance`, and `ttl_clock`.
+`memory_budget`, `with_memtable_size_limit`,
+`operation_timeout`, `open_timeout`, `lease_ttl`, `on_lease_loss`, and
+`ttl_clock`. Most applications need only a location and a memory budget.
 
 Writable open uses strict recovery. Use
 [`midge salvage`](verification.md#read-only-format-12-salvage) to export evidence
@@ -110,39 +96,34 @@ buffers. Compaction writes oversized blocks uncompressed, even when compression
 is configured. This keeps such files usable without relaxing compressed decoder
 limits or repairing previously written oversized compressed blocks.
 
-Disabling `background_compaction` suppresses ordinary automatic work. Reaching
-the hard L0 admission ceiling still schedules pressure-recovery compaction during
-live maintenance and after flush publication, as well as at startup. Writes can
-temporarily return `WriteStall` until publication frees capacity. Ingest mode
-continues to prohibit concurrent compaction, and storage errors can still prevent
-progress.
+Reaching the hard L0 admission ceiling schedules pressure-recovery compaction
+during live maintenance and after flush publication, as well as at startup.
+Writes can temporarily return `WriteStall` until publication frees capacity.
 
-## Runtime response deadlines
+## Operation timeout
 
 Every Engine operation that submits a `RuntimeMsg` and waits for its response is
 bounded. Transactions, column-family changes, flushes, compaction, metrics,
-storage-layout capture use
-`runtime_response_timeout`. The default is 60 seconds. When
-`storage_io_timeout` is raised without an explicit runtime override, Midge
-derives the enclosing deadline as at least 30 seconds longer than the storage
-deadline; an explicit runtime timeout must be greater than
-`storage_io_timeout`.
+storage-layout capture use `operation_timeout`. The default is 60 seconds. One
+storage request, such as a sync or an upload, gets half of it, so the operation
+can still answer after a request that timed out. This document calls that half
+the storage deadline.
 
 APIs that already accept a timeout, including `shutdown`, `verify_storage`,
 `wait_for_write_stall_clear`, `settle_commits`, `wait_cloud_durable`, and
 `get_runtime_metrics_with_timeout`, honor the caller's operation-specific
 budget. A commit made with `WriteOptions::with_admission_timeout` may wait that
-long for room, and its response is due `runtime_response_timeout` later.
+long for room, and its response is due `operation_timeout` later.
 Fire-and-forget messages do not wait for a
 response. Engine drop hands teardown to a reaper which may continue waiting for
 durability workers so writer fencing is not released early.
 
 Engine open and recovery happen before the event loop accepts runtime messages,
-so `runtime_response_timeout` does not bound startup. Set
+so `operation_timeout` does not bound startup. Set
 `OpenOptionsBuilder::open_timeout(Duration)` to give one open attempt an aggregate
 monotonic budget, including epoch discovery, lease acquisition, recovery and
 runtime preparation. Each provider request uses the smaller of its ordinary
-`storage_io_timeout` and the remaining startup budget. The default is `None`.
+storage deadline and the remaining startup budget. The default is `None`.
 
 An exhausted startup budget returns `MidgeError::Timeout` without admitting the
 runtime. If a lease mutation has an unresolved outcome, the result is
@@ -184,16 +165,16 @@ break; metric snapshots and verification reports retain their existing shapes.
 
 Deadline-aware foreground paths—including strict WAL sealing and acknowledgement
 validation, remote DDL compare-exchange, and direct manifest mirroring—share the
-caller's remaining budget rather than restarting a full `storage_io_timeout` per
+caller's remaining budget rather than restarting a full storage deadline per
 round trip. Accepted flush, WAL-prune, and reclamation work can continue through
 callerless workers or maintenance retries after the response waiter leaves. A
 sealed WAL is already a durability obligation and must still close its inflight
 frontier gap; this keeps later strict waits from stalling, but also means a
 caller timeout remains outcome-ambiguous.
 
-A cloud flush has one `storage_io_timeout` to build and upload its SSTs, then a
+A cloud flush has one storage deadline to build and upload its SSTs, then a
 second one to check WAL coverage, publish the tables and open them. A running
-flush can therefore hold teardown for about twice `storage_io_timeout`, although
+flush can therefore hold teardown for about twice the storage deadline, although
 `shutdown` still returns at the caller's own budget, and a `flush_cf` caller can
 time out before a slow flush finishes. Recovery checkpoints during open keep a
 single budget.
@@ -272,7 +253,7 @@ tx.assert_value(b"key".to_vec(), expected)?;
 tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
 tx.delete(b"old".to_vec())?;
 tx.delete_range(b"prefix/".to_vec(), b"prefix0".to_vec())?;
-tx.commit(WriteOptions::sync())?;
+tx.commit(WriteOptions::strict())?;
 
 let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
 let value = read.get(b"key")?;
@@ -288,7 +269,7 @@ A commit that write pressure refuses fails with `WriteStall`. To wait for room
 instead of building the transaction again, give the commit a deadline:
 
 ```rust
-let opts = WriteOptions::sync().with_admission_timeout(Duration::from_secs(30));
+let opts = WriteOptions::strict().with_admission_timeout(Duration::from_secs(30));
 tx.commit(opts)?;
 ```
 
@@ -300,7 +281,7 @@ To commit without waiting, submit and ask for the result later:
 ```rust
 let mut handles = Vec::new();
 for tx in transactions {
-    handles.push(tx.submit(WriteOptions::cloud_strict())?);
+    handles.push(tx.submit(WriteOptions::strict())?);
 }
 for handle in &mut handles {
     let sequence = handle.wait(Duration::from_secs(60)).transpose()?;
@@ -312,7 +293,7 @@ A thread that also has other work can be told when to ask, instead of polling
 or blocking:
 
 ```rust
-let handle = tx.submit(WriteOptions::cloud_strict())?;
+let handle = tx.submit(WriteOptions::strict())?;
 let inbox = inbox.clone();
 handle.on_answer(move || {
     let _ = inbox.try_send(Event::CommitAnswered(id));
@@ -381,13 +362,52 @@ registration installed a guard. See the
 [transaction durability contract](transaction-durability-contract.md)
 for the exact isolation and durability boundaries.
 
+### Calling from async code
+
+Every Midge call is synchronous. These can block the calling thread, and an
+async runtime then cannot run other tasks on it:
+
+- `get`, `batch_get`, `scan` and its iterator, `count_scan` and `try_fold_scan`
+  read from disk, and on cloud storage wait for the provider on a cache miss.
+- `commit` waits until the write is as safe as its `WriteOptions` ask, and
+  `wait_cloud_durable` for an upload.
+- `put` and `delete` can write a large transaction to disk.
+- `Engine::open`, `shutdown`, `flush_cf` and `compact_all` can take long.
+
+Run a whole read transaction, including its scan, on a blocking thread, and hand
+the rows back through a bounded channel. A slow receiver then slows the scan:
+
+```rust
+let (rows, mut receiver) = tokio::sync::mpsc::channel(16);
+let scan = tokio::task::spawn_blocking(move || {
+    let read = engine.begin_tx(family, TransactionMode::ReadOnly)?;
+    read.try_fold_scan(&query, 0_u64, |sent, key, value| -> MidgeResult<_> {
+        let row = (Bytes::copy_from_slice(key), Bytes::copy_from_slice(value));
+        Ok(match rows.blocking_send(row) {
+            Ok(()) => ControlFlow::Continue(sent + 1),
+            Err(_) => ControlFlow::Break(sent),
+        })
+    })
+});
+```
+
+Dropping or aborting the async task does not stop a blocking scan. Here the scan
+ends with `ControlFlow::Break` at the next row once the receiver is gone. Check
+the scan's own result too: an error also closes the channel, and the rows before
+it are not the whole answer.
+
+A commit needs no thread while it waits: `submit` it, and let `on_answer` wake
+the task. The complete program is
+[`async_callers.rs`](../../crates/midge/examples/async_callers.rs).
+
 ## Durability and cloud
 
-`WriteOptions::sync`, `buffered`, and `best_effort` describe local behavior.
-For cloud-backed storage, `cloud_async` returns after the local barrier while
-upload continues, and `cloud_strict` waits for the cloud upload. To pay the
-cloud wait only where it matters, commit with `cloud_async` through
-`Transaction::commit_with_sequence`, then call
+Every commit chooses when its write becomes safe, with the same three options
+on every storage. `WriteOptions::strict` returns when the write is safe: synced
+on local storage, uploaded on cloud storage. `buffered` logs the write, which
+becomes safe soon after. `best_effort` does not log it, so it becomes safe when
+it is flushed. To pay the cloud wait only where it matters, commit with
+`buffered` and pass the sequence that `commit` returns to
 `Engine::wait_cloud_durable(sequence, timeout)` where the caller needs the
 write to survive loss of the local cache; `Engine::cloud_durable_sequence`
 reports the frontier directly. The frontier counts WAL records, so it says

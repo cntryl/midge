@@ -25,7 +25,7 @@ fn should_open_one_span_per_public_operation_given_scoped_subscriber_when_api_is
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )

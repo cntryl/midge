@@ -31,12 +31,12 @@ check; assurance work specifies detection power and compute budget.
 | --- | --- | --- |
 | fillseq | `tier2_subsystem_baseline_matrix` | 100k sequential single-put `buffered()` commits |
 | fillrandom | `tier2_subsystem_baseline_matrix` | 100k random single-put `buffered()` commits |
-| fillrandom sync | `tier2_subsystem_baseline_matrix` | 10k random single-put `sync()` commits |
+| fillrandom sync | `tier2_subsystem_baseline_matrix` | 10k random single-put `strict()` commits |
 | readrandom hot | `tier2_subsystem_baseline_matrix` | 100k random gets against a memtable-resident set |
 | readrandom cold | `tier2_subsystem_baseline_matrix` | 100k random gets after flush and a cold reopen |
 | seekrandom | `tier2_subsystem_baseline_matrix` | 20k scans of 10 rows from random start keys |
 | point-read amplification | `tier2_subsystem_read_amplification` | SSTs and blocks touched per read |
-| strict commit latency | `tier2_subsystem_durability_commit_latency` | 1/16/64-writer `sync()` commits |
+| strict commit latency | `tier2_subsystem_durability_commit_latency` | 1/16/64-writer `strict()` commits |
 | hybrid durability lag | `tier2_subsystem_hybrid_durability_lag` | commit latency against cloud-durable lag |
 | YCSB A–F | `tier4_ycsb_workload_a` … `_f` | long-running mixed workloads |
 | recovery | `tier4_system_recovery_throughput` | reopen after flush and compaction |

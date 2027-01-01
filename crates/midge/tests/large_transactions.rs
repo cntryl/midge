@@ -29,7 +29,7 @@ fn options(
 ) -> MidgeResult<OpenOptions> {
     let options = OpenOptions::local(directory).memory_budget(MemoryBudget::Bytes(2048 * MIB));
     match transaction_pool {
-        Some(bytes) => options.transaction_memory_pool_size(bytes),
+        Some(bytes) => options.transaction_memory_pool_size_for_testing(bytes),
         None => options,
     }
     .build()
@@ -48,7 +48,7 @@ fn commit_and_reopen(transaction_pool: Option<usize>, sizes: &[usize]) -> MidgeR
     for index in 0..sizes.len() {
         tx.put(row(index), value(index), None)?;
     }
-    tx.commit(WriteOptions::sync())?;
+    tx.commit(WriteOptions::strict())?;
     engine.shutdown(Duration::from_secs(60))?;
     drop(engine);
 
@@ -125,7 +125,8 @@ fn should_keep_accepting_writes_when_one_entry_is_too_large_for_a_wal_record() -
     let put = |engine: &Engine, key: &[u8], value: Vec<u8>| -> MidgeResult<()> {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
         tx.put(key.to_vec(), value, None)?;
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())?;
+        Ok(())
     };
     let largest_admitted = WAL_RECORD - 3 - 31;
 

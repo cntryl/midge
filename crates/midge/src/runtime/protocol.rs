@@ -147,6 +147,19 @@ pub struct CloudHandoff {
     pub receipt: Sender<MidgeResult<cntryl_midge_durability::selection::Root>>,
 }
 
+/// Which commits a cloud durability wait covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudWaitScope {
+    /// Every commit. Those that skipped the WAL are waited for until a flush
+    /// publishes them.
+    Every,
+    /// Logged commits, for an empty strict commit.
+    Logged,
+    /// Logged commits, for a commit that asserted values of this family.
+    /// Refused while the family holds unflushed commits that skipped the WAL.
+    Asserted(cntryl_midge_core::types::ColumnFamilyId),
+}
+
 /// Messages that can be sent to the runtime.
 ///
 /// Maintainer: each variant that expects a response MUST carry a `request_id: u64`.
@@ -223,13 +236,11 @@ pub enum RuntimeMsg {
     /// Wait until the cloud holds everything at or below `sequence` that has a
     /// WAL record, and the commit at `sequence` itself if it has none.
     ///
-    /// `asserted_family` is set for a commit that only asserted values of that
-    /// family. It asks for every commit of the family at or below `sequence`,
-    /// and it fails at once if one of them still needs a flush.
+    /// `scope` says what to do about commits that skipped the WAL.
     WaitCloudDurable {
         request_id: u64,
         sequence: u64,
-        asserted_family: Option<cntryl_midge_core::types::ColumnFamilyId>,
+        scope: CloudWaitScope,
     },
 
     // === Manifest Actor ===

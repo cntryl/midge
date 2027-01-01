@@ -69,7 +69,7 @@ impl Mode {
         let cloud = |builder: OpenOptionsBuilder| {
             builder
                 .object_store_for_testing(Arc::new(store.clone()))
-                .cloud_write_policy(CloudWritePolicy {
+                .cloud_write_policy_for_testing(CloudWritePolicy {
                     wal_seal_max_pending_writes: SEAL_EVERY_WRITES,
                     ..CloudWritePolicy::default()
                 })
@@ -84,21 +84,6 @@ impl Mode {
                     format!("{PREFIX}/"),
                 ),
             )),
-        }
-    }
-
-    /// What `durability` asks of the engine here.
-    pub(crate) fn write_options(self, durability: Durability) -> WriteOptions {
-        match (durability, self) {
-            (Durability::Sync, Self::Local) => WriteOptions::sync(),
-            (Durability::Buffered, Self::Local) => WriteOptions::buffered(),
-            (Durability::Sync, Self::SimulatedCloud | Self::ProviderCloud) => {
-                WriteOptions::cloud_strict()
-            }
-            (Durability::Buffered, Self::SimulatedCloud | Self::ProviderCloud) => {
-                WriteOptions::cloud_async()
-            }
-            (Durability::BestEffort, _) => WriteOptions::best_effort(),
         }
     }
 
@@ -217,5 +202,16 @@ impl Config {
 
     pub(crate) fn faulting(self) -> bool {
         self.store_faults != StoreFaults::None
+    }
+}
+
+impl Durability {
+    pub(crate) fn write_options(self) -> WriteOptions {
+        match self {
+            Self::Sync => WriteOptions::strict(),
+            Self::Buffered => WriteOptions::buffered(),
+            Self::CacheSynced => WriteOptions::cache_synced_for_testing(),
+            Self::BestEffort => WriteOptions::best_effort(),
+        }
     }
 }

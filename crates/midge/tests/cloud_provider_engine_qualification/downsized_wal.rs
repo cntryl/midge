@@ -85,13 +85,13 @@ fn should_abort_at_native_wal_recovery_boundary_in_child() {
             .is_ok_and(|mut entries| entries.next().is_some()),
         mode == "split",
     );
-    txn.commit(WriteOptions::cloud_strict()).unwrap();
+    txn.commit(WriteOptions::strict()).unwrap();
     if mode == "independent" {
         let mut tail = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         let last = ROWS + 1;
         tail.put(last.to_be_bytes().to_vec(), value(last), None)
             .unwrap();
-        tail.commit(WriteOptions::cloud_strict()).unwrap();
+        tail.commit(WriteOptions::strict()).unwrap();
     }
     crash::abort_at_trigger(&mode, ACKNOWLEDGED);
 }
@@ -189,14 +189,14 @@ fn independent_options(
         CloudStorageLocation::new(CloudProviderConfig::sqrzl_s3(BUCKET), prefix),
     )
     .lease_ttl(TIMEOUT)
-    .lease_clock_skew_tolerance(Duration::ZERO)
+    .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
     .lease_clock_for_testing(Arc::new(clock))
     .startup_observer_for_testing(epoch.clone())
     .memory_budget(MemoryBudget::Bytes(64 * MIB))
     .cloud_wal_recovery_memory_budget(replay_mib * MIB)
     .shared_memory_budget(shared.clone())
     .local_storage_budget(256 * MIB as u64)
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .unwrap()
 }
@@ -261,10 +261,10 @@ fn options(path: &Path, prefix: &str, mode: &str) -> OpenOptions {
         CloudStorageLocation::new(CloudProviderConfig::sqrzl_s3(BUCKET), prefix),
     )
     .lease_ttl(Duration::from_secs(60))
-    .lease_clock_skew_tolerance(Duration::ZERO)
+    .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
     .lease_clock_for_testing(Arc::new(clock.clone()))
     .local_storage_budget(256 * MIB as u64)
-    .background_compaction(false);
+    .background_compaction_for_testing(false);
     match mode {
         "interrupt" | "recover" => {
             let offset = if mode == "interrupt" { 90 } else { 180 };
@@ -275,8 +275,12 @@ fn options(path: &Path, prefix: &str, mode: &str) -> OpenOptions {
             .memory_budget(MemoryBudget::Bytes(16 * 1024 * MIB))
             .local_storage_budget(512 * MIB as u64)
             .with_memtable_size_limit(256 * MIB)
-            .with_memtable_flush_threshold(128 * MIB)
-            .transaction_memory_pool_size(if mode == "split" { 8 * MIB } else { 128 * MIB })
+            .memtable_flush_threshold_for_testing(128 * MIB)
+            .transaction_memory_pool_size_for_testing(if mode == "split" {
+                8 * MIB
+            } else {
+                128 * MIB
+            })
             .build(),
     }
     .unwrap()

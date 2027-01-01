@@ -1,6 +1,6 @@
 use cntryl_midge::{
-    Bytes, Clock, DynEngine, Engine, ErasedEngine, MemoryBudget, MidgeResult, OpenOptions,
-    Transaction, TransactionApi, TransactionMode, WriteOptions,
+    Bytes, Clock, Engine, MemoryBudget, MidgeResult, OpenOptions, Transaction, TransactionApi,
+    TransactionMode, WriteOptions,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ fn should_match_point_reads_when_batches_cross_chunks_and_snapshot_sources() -> 
     let clock = Arc::new(TestClock(AtomicU64::new(100_000)));
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .ttl_clock(clock.clone())
             .build()?,
     )?;
@@ -30,13 +30,13 @@ fn should_match_point_reads_when_batches_cross_chunks_and_snapshot_sources() -> 
     for key in [b"a", b"b", b"c", b"d", b"e"] {
         older.put(key.to_vec(), b"old".to_vec(), None)?;
     }
-    older.commit(WriteOptions::sync())?;
+    older.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let mut newer = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     newer.put(b"a".to_vec(), b"expires".to_vec(), Some(1))?;
     newer.delete(b"b".to_vec())?;
     newer.delete_range(b"c".to_vec(), b"e".to_vec())?;
-    newer.commit(WriteOptions::sync())?;
+    newer.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let before_expiry = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     clock.0.store(102_000, Ordering::Relaxed);
@@ -85,21 +85,6 @@ fn should_match_point_reads_when_batches_cross_chunks_and_snapshot_sources() -> 
         after_expiry.batch_get(&[b"c"])?,
         [Some(Bytes::from_static(b"staged"))]
     );
-    let erased = ErasedEngine::new(engine);
-    let erased_tx = DynEngine::begin_tx(&erased, cf.id(), TransactionMode::ReadOnly)?;
-    assert_eq!(
-        erased_tx.batch_get(&pattern)?,
-        [
-            None,
-            Some(Bytes::from_static(b"old")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None
-        ]
-    );
     Ok(())
 }
 
@@ -110,7 +95,7 @@ fn should_match_point_reads_when_a_transaction_spills_and_then_stages_overrides(
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .transaction_memory_pool_size(64 * 1024)
+            .transaction_memory_pool_size_for_testing(64 * 1024)
             .build()?,
     )?;
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
@@ -168,7 +153,7 @@ fn should_resume_a_bounded_batch_when_flushed_values_exceed_the_limit() -> Midge
     for &[index] in &keys {
         writer.put(vec![index], vec![index; VALUE_BYTES], None)?;
     }
-    writer.commit(WriteOptions::sync())?;
+    writer.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let keys: Vec<_> = keys.iter().map(<[u8; 1]>::as_slice).collect();
     let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
@@ -208,7 +193,7 @@ fn should_read_little_past_the_limit_when_large_values_follow_small_ones() -> Mi
         let bytes = if index < 8 { 1 } else { LARGE };
         writer.put(vec![index], vec![index; bytes], None)?;
     }
-    writer.commit(WriteOptions::sync())?;
+    writer.commit(WriteOptions::strict())?;
     engine.flush_cf(&cf)?;
     let keys: Vec<_> = keys.iter().map(<[u8; 1]>::as_slice).collect();
     let reader = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
@@ -235,7 +220,7 @@ fn should_preserve_bounded_batch_prefix_when_keys_repeat_or_are_missing() -> Mid
     writer.put(b"large".to_vec(), b"0123456789".to_vec(), None)?;
     writer.put(b"removed".to_vec(), b"hidden".to_vec(), None)?;
     writer.put(b"empty".to_vec(), Vec::new(), None)?;
-    writer.commit(WriteOptions::sync())?;
+    writer.commit(WriteOptions::strict())?;
     let mut reader = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     reader.put(b"own".to_vec(), b"abc".to_vec(), None)?;
     reader.delete(b"removed".to_vec())?;
@@ -264,13 +249,7 @@ fn should_preserve_bounded_batch_prefix_when_keys_repeat_or_are_missing() -> Mid
     }
     assert_eq!(reader.batch_get_bounded(&keys, 0)?, [None]);
     assert_eq!(reader.batch_get_bounded(&[], 0)?, [] as [Option<Bytes>; 0]);
-    reader.rollback()?;
-
-    let erased = ErasedEngine::new(engine);
-    let mut erased_reader = DynEngine::begin_tx(&erased, 0, TransactionMode::ReadWrite)?;
-    erased_reader.put(b"own".to_vec(), b"abc".to_vec(), None)?;
-    assert_eq!(erased_reader.batch_get_bounded(&keys, 5)?, [None, own]);
-    erased_reader.rollback()
+    reader.rollback()
 }
 
 #[test]
@@ -288,7 +267,7 @@ fn should_cut_a_bounded_batch_at_the_same_row_when_value_sizes_vary() -> MidgeRe
     for index in (0..400_u16).filter(|index| index % 11 != 0) {
         writer.put(index.to_be_bytes().to_vec(), vec![7; size(index)], None)?;
     }
-    writer.commit(WriteOptions::sync())?;
+    writer.commit(WriteOptions::strict())?;
     let keys: Vec<_> = (0..600_u32)
         .map(|n| u16::try_from(n * 37 % 450).unwrap().to_be_bytes())
         .collect();
@@ -339,7 +318,7 @@ fn should_return_the_prefix_when_large_values_follow_small_ones_in_little_memory
         let value = vec![key; if key < 16 { 1 } else { LARGE }];
         let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         tx.put(vec![key], value, None)?;
-        tx.commit(WriteOptions::sync())?;
+        tx.commit(WriteOptions::strict())?;
         if key % 8 == 7 {
             engine.flush_cf(&cf)?;
         }

@@ -437,7 +437,7 @@ impl Worker {
         let deadline = OperationDeadline::from_budget(
             attempt_deadline(record, &self.opts.lease_clock())
                 .remaining()
-                .min(self.opts.runtime_response_timeout()),
+                .min(self.opts.operation_timeout()),
         );
         let submitted = Arc::new(crate::runtime::WriterFreezeGate::default());
         let closing = std::time::SystemTime::now();

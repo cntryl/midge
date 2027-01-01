@@ -90,7 +90,6 @@ fn run_workload_b(ctx: &mut StressContext, opts: MidgeOptions, profile: &str, cl
                                 .expect("begin");
                             tx.put(k.to_vec(), v.clone(), None).expect("warmup put");
                             tx.commit(cntryl_midge::WriteOptions::best_effort())
-                            // Fast warmup
                         })
                         .expect("warmup commit");
                     }

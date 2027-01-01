@@ -25,7 +25,7 @@ impl Store {
 
     fn options(&self) -> OpenOptions {
         let builder = OpenOptions::local(self.directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .filesystem_for_testing(self.fs.clone());
         builder.build().expect("options")
     }
@@ -69,7 +69,7 @@ fn commit_sync(engine: &Engine, key: &[u8]) {
         .expect("transaction");
     tx.put(key.to_vec(), b"acknowledged".to_vec(), None)
         .expect("put");
-    tx.commit(WriteOptions::sync()).expect("sync commit");
+    tx.commit(WriteOptions::strict()).expect("sync commit");
 }
 
 #[test]
@@ -140,9 +140,9 @@ impl Crashed {
     fn options(&self, device: &CrashDevice) -> OpenOptions {
         let root: Arc<dyn Fs> = Arc::new(device.fs());
         let builder = OpenOptions::local(self.named.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_ttl(LEASE_TTL)
-            .lease_clock_skew_tolerance(Duration::ZERO)
+            .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
             .lease_clock_for_testing(Arc::new(self.clock.clone()))
             .filesystem_for_testing(root);
         builder.build().expect("open options")

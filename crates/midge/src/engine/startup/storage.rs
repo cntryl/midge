@@ -284,7 +284,7 @@ impl RuntimeStorageMaterialization {
             ttl_clock: opts.ttl_clock(),
             wal_durability_policy: cntryl_midge_durability::wal::DurabilityPolicy::CloudAsync,
             storage_io_timeout: opts.storage_io_timeout(),
-            runtime_response_timeout: opts.runtime_response_timeout(),
+            runtime_response_timeout: opts.operation_timeout(),
             startup_observer: opts.startup_observer(),
             startup_scope: scope.cloned(),
             shutdown_cloud_drain_timeout: opts.shutdown_cloud_drain_timeout(),
@@ -323,7 +323,7 @@ impl RuntimeStorageMaterialization {
             startup_observer: opts.startup_observer(),
             startup_scope: scope.cloned(),
             storage_io_timeout: opts.storage_io_timeout(),
-            runtime_response_timeout: opts.runtime_response_timeout(),
+            runtime_response_timeout: opts.operation_timeout(),
             shutdown_cloud_drain_timeout: opts.shutdown_cloud_drain_timeout(),
             cloud_runtime_policy,
             retry_policy: opts.retry_policy(),
@@ -380,14 +380,14 @@ mod shared_simulated_authority_tests {
             OpenOptions::cloud_simulated(path, "shared", "takeover")
                 .object_store_for_testing(Arc::clone(&backend))
                 .lease_clock_for_testing(Arc::new(clock.clone()))
-                .lease_clock_skew_tolerance(Duration::ZERO)
+                .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
                 .build()
         };
         let mut predecessor = Engine::open(options(first_cache.path())?)?;
         let family = predecessor.create_column_family("preserved")?;
         let mut seed = predecessor.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         seed.put(b"seed".to_vec(), b"shared".to_vec(), None)?;
-        seed.commit(WriteOptions::cloud_strict())?;
+        seed.commit(WriteOptions::strict())?;
         predecessor.flush_cf(&family)?;
         let mut stale = predecessor.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         stale.put(b"stale".to_vec(), b"invalid".to_vec(), None)?;
@@ -409,7 +409,7 @@ mod shared_simulated_authority_tests {
         let read = successor.begin_tx(recovered.id(), TransactionMode::ReadOnly)?;
         let value = read.get(b"seed")?;
         drop(read);
-        let stale_result = stale.commit(WriteOptions::cloud_strict());
+        let stale_result = stale.commit(WriteOptions::strict());
 
         // Assert
         assert!(epoch(&options(second_cache.path())?)? > old_epoch);

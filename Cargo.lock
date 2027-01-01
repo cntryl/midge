@@ -255,6 +255,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "time",
+ "tokio",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

@@ -64,7 +64,7 @@ fn downsizing_options(
     OpenOptions::cloud_simulated(path.join("db"), "bucket", "downsizing")
         .memory_budget(crate::MemoryBudget::Bytes(memory))
         .local_storage_budget(disk)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
 }
 
@@ -163,7 +163,7 @@ fn options(path: &std::path::Path, budget: u64) -> OpenOptions {
     OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(budget)
         .with_memtable_size_limit(64 * 1024)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("options")
 }
@@ -318,7 +318,7 @@ fn restart_options(path: &std::path::Path, budget: u64) -> OpenOptions {
     OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(budget)
         .with_memtable_size_limit(64 * 1024)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .lease_clock_for_testing(restart_clock(path, budget))
         .build()
         .unwrap()
@@ -488,9 +488,9 @@ fn should_recover_every_family_after_only_first_family_checkpoint_is_published()
 fn spilled_options(path: &std::path::Path) -> crate::OpenOptionsBuilder {
     OpenOptions::cloud_simulated(path.join("db"), "bucket", "streaming-recovery")
         .local_storage_budget(4 * 1024 * 1024)
-        .transaction_memory_pool_size(8 * 1024)
+        .transaction_memory_pool_size_for_testing(8 * 1024)
         .with_memtable_size_limit(8 * 1024)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
 }
 
 #[cfg(feature = "failpoints")]
@@ -515,7 +515,7 @@ fn should_exit_after_cloud_durable_spilled_transaction_in_child() {
     // Act
     tx.put(b"spilled".to_vec(), spilled_value(), None)
         .expect("spill value larger than transaction pool");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("accept cloud durable spilled transaction");
 
     // Assert
@@ -643,9 +643,9 @@ fn should_flush_admitted_large_value_when_memtable_target_is_small() {
         .memory_budget(crate::MemoryBudget::Bytes(32 * 1024 * 1024))
         .local_storage_budget(16 * 1024 * 1024)
         .with_memtable_size_limit(8 * 1024)
-        .storage_io_timeout(std::time::Duration::from_secs(10))
-        .runtime_response_timeout(std::time::Duration::from_mins(1))
-        .background_compaction(false)
+        .storage_io_timeout_for_testing(std::time::Duration::from_secs(10))
+        .runtime_response_timeout_for_testing(std::time::Duration::from_mins(1))
+        .background_compaction_for_testing(false)
         .build()
         .expect("small target with larger engine resources");
     let mut engine = Engine::open(opts.clone()).expect("open");
@@ -656,7 +656,7 @@ fn should_flush_admitted_large_value_when_memtable_target_is_small() {
         .expect("write");
     tx.put(b"large".to_vec(), payload.clone(), None)
         .expect("large put");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("cloud acknowledgment");
 
     // Act
@@ -696,7 +696,7 @@ fn should_exit_after_runtime_flush_uploads_sst_in_child() {
         .expect("write");
     tx.put(b"before-crash".to_vec(), value(1), None)
         .expect("put");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("cloud acknowledgment");
     fail::cfg_callback("midge::flush_worker::after_cloud_sst_upload", || {
         std::process::exit(75);
@@ -742,7 +742,7 @@ fn should_not_reuse_flush_sst_name_when_crash_follows_remote_upload() {
         .expect("write");
     tx.put(b"after-crash".to_vec(), value(2), None)
         .expect("put");
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())
         .expect("cloud acknowledgment");
     engine
         .flush_cf(&cf)
@@ -787,7 +787,7 @@ fn replay_bounded_builder(builder: crate::OpenOptionsBuilder) -> crate::OpenOpti
     builder
         .memory_budget(crate::MemoryBudget::Bytes(16 * 1024 * 1024))
         .local_storage_budget(64 * 1024 * 1024)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
 }
 
 fn incompressible(len: usize) -> Vec<u8> {
@@ -797,7 +797,8 @@ fn incompressible(len: usize) -> Vec<u8> {
 fn commit_one(engine: &Engine, key: &[u8], value: Vec<u8>) -> crate::MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value, None)?;
-    tx.commit(crate::WriteOptions::cloud_strict())
+    tx.commit(crate::WriteOptions::strict())?;
+    Ok(())
 }
 
 #[test]
@@ -829,7 +830,7 @@ fn should_replay_only_admitted_writes_when_cloud_topologies_share_the_same_limit
             };
             let mut builder = replay_bounded_builder(builder);
             if spilled {
-                builder = builder.transaction_memory_pool_size(8 * 1024);
+                builder = builder.transaction_memory_pool_size_for_testing(8 * 1024);
             }
             let options = builder.build()?;
             let limit = super::StartupWalReplay::writer_max_txn_bytes(&options);

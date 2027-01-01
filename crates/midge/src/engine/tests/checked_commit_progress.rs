@@ -7,10 +7,10 @@ fn open(directory: &std::path::Path) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(directory)
             .memory_budget(crate::MemoryBudget::Bytes(1024 * 1024 * 1024))
-            .transaction_memory_pool_size(1024 * 1024)
+            .transaction_memory_pool_size_for_testing(1024 * 1024)
             // Long enough that only a commit without progress runs into them.
-            .storage_io_timeout(Duration::from_mins(1))
-            .runtime_response_timeout(Duration::from_mins(2))
+            .storage_io_timeout_for_testing(Duration::from_mins(1))
+            .runtime_response_timeout_for_testing(Duration::from_mins(2))
             .build()?,
     )
 }
@@ -18,7 +18,8 @@ fn open(directory: &std::path::Path) -> MidgeResult<Engine> {
 fn put(engine: &Engine, family: u32, key: Vec<u8>) -> MidgeResult<()> {
     let mut write = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     write.put(key, b"value".to_vec(), None)?;
-    write.commit(WriteOptions::best_effort())
+    write.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 /// Runs `commit` while a client overwrites small keys in `busy`, waiting
@@ -69,7 +70,8 @@ fn bulk_write(engine: &Engine, family: u32, round: u8, checked: bool) -> MidgeRe
             write.put(key, vec![round; 4096], None)?;
         }
     }
-    write.commit(WriteOptions::best_effort())
+    write.commit(WriteOptions::best_effort())?;
+    Ok(())
 }
 
 /// Commit a bulk write beside a client that writes to `busy_family`, or to the

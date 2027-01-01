@@ -57,9 +57,8 @@ pub(crate) enum CommitMode {
 impl CommitMode {
     fn write_options(self) -> WriteOptions {
         match self {
-            Self::CloudAsync => WriteOptions::cloud_async(),
-            Self::CloudStrict => WriteOptions::cloud_strict(),
-            Self::LocalSync => WriteOptions::sync(),
+            Self::CloudAsync => WriteOptions::buffered(),
+            Self::CloudStrict | Self::LocalSync => WriteOptions::strict(),
         }
     }
 
@@ -195,7 +194,7 @@ fn provider_options(cache: &std::path::Path, store: &SimulatedObjectStore) -> Op
     // A cloud seal drains memtables, so strict commits publish one L0 file
     // each; without compaction the L0 ceiling stalls the writer within a few
     // hundred commits. Production runs compaction, so the rows do too.
-    .background_compaction(true)
+    .background_compaction_for_testing(true)
     .object_store_for_testing(Arc::new(store.process()))
     .build()
     .expect("hybrid durability lag options")
@@ -227,7 +226,7 @@ pub(crate) fn sqrzl_options(cache: &std::path::Path, namespace: &str) -> OpenOpt
         .with_endpoint(endpoint)
         .expect("Sqrzl endpoint");
     OpenOptions::cloud(cache, CloudStorageLocation::new(provider, OBJECT_PREFIX))
-        .background_compaction(true)
+        .background_compaction_for_testing(true)
         .build()
         .expect("provider lag options")
 }

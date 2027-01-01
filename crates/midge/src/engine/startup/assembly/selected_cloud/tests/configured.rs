@@ -22,7 +22,7 @@ fn split_options(
     OpenOptions::cloud_multi(path, topology)
         .object_store_for_testing(Arc::new(objects.process()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
 }
 

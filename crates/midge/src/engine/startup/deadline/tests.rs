@@ -22,7 +22,7 @@ fn should_inherit_caller_failpoint_scope_when_timed_open_starts_runtime() {
     .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .open_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -87,7 +87,7 @@ impl ReadyWorker {
         let directory = tempfile::tempdir().unwrap();
         let events = Arc::new(Events::default());
         let options = OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .startup_observer_for_testing(events.clone())
             .build()
             .unwrap();
@@ -237,7 +237,7 @@ fn should_keep_actual_ready_engine_when_acceptance_wins_before_cancellation() {
     write
         .put(b"acknowledged".to_vec(), b"value".to_vec(), None)
         .unwrap();
-    write.commit(WriteOptions::sync()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(5)).unwrap();
     let released_first_owner = store.read_current().unwrap();
@@ -402,7 +402,7 @@ fn should_inherit_actual_caller_tracing_context_when_timed_startup_uses_worker()
     let subscriber =
         tracing_subscriber::registry().with(PhaseSubscriber(Arc::clone(&observations)));
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .open_timeout(Duration::from_secs(5))
         .build()
         .unwrap();

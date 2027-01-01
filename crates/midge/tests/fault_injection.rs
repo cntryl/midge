@@ -193,7 +193,7 @@ mod failure_injection {
             .begin_tx(family.id(), TransactionMode::ReadWrite)
             .and_then(|mut tx| {
                 tx.put(b"after-error".to_vec(), b"acknowledged".to_vec(), None)?;
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
             });
         let retry_drop = engine.drop_column_family(family.id());
         let retry_create = engine.create_column_family("must-not-create");
@@ -201,7 +201,7 @@ mod failure_injection {
             .begin_tx(default.id(), TransactionMode::ReadWrite)
             .and_then(|mut tx| {
                 tx.put(b"other".to_vec(), b"value".to_vec(), None)?;
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
             });
         let shutdown_result = engine.shutdown(std::time::Duration::from_secs(5));
         drop(engine);
@@ -310,7 +310,7 @@ mod failure_injection {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let reopened = loop {
             let options = OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("local options");
             match Engine::open(options) {
@@ -368,7 +368,7 @@ mod failure_injection {
             .begin_tx(default.id(), TransactionMode::ReadWrite)
             .and_then(|mut tx| {
                 tx.put(b"during-fence".to_vec(), b"value".to_vec(), None)?;
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
             });
         let shutdown = engine.shutdown(std::time::Duration::from_secs(5));
         assert!(
@@ -461,7 +461,7 @@ mod failure_injection {
 
         // Act: the sync completed, but no caller acknowledgment may claim the
         // logical frontier update succeeded.
-        let commit = transaction.commit(WriteOptions::sync());
+        let commit = transaction.commit(WriteOptions::strict());
         fail::remove(point);
         scenario.teardown();
         assert!(commit.is_err(), "frontier failure must fail the commit");
@@ -475,7 +475,7 @@ mod failure_injection {
         // the previously recorded floor instead of discarding synced data.
         let reopened = Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build strict recovery options"),
         )
@@ -596,7 +596,7 @@ mod failure_injection {
 
         // Act
         let error = tx
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect_err("txn append batch should fail with no space");
 
         // Assert
@@ -613,7 +613,7 @@ mod failure_injection {
             .put(b"batch-recovery".to_vec(), b"value".to_vec(), None)
             .expect("put recovery value");
         recovery_tx
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit recovery txn");
 
         shutdown_engine(engine);
@@ -663,7 +663,7 @@ mod failure_injection {
         failed
             .put(b"failed-new".to_vec(), b"must-not-appear".to_vec(), None)
             .expect("stage failed insertion");
-        let failed_result = failed.commit(WriteOptions::sync());
+        let failed_result = failed.commit(WriteOptions::strict());
         let wal_len_after_failure = std::fs::metadata(&wal_path)
             .expect("WAL metadata after partial write")
             .len();
@@ -681,7 +681,7 @@ mod failure_injection {
         followup
             .put(b"followup".to_vec(), b"must-be-fenced".to_vec(), None)
             .expect("stage followup mutation");
-        let followup_result = followup.commit(WriteOptions::sync());
+        let followup_result = followup.commit(WriteOptions::strict());
 
         // Assert
         assert_no_space_like(&failed_result.expect_err("partial WAL write must fail"));
@@ -751,7 +751,7 @@ mod failure_injection {
 
         // Act
         let error = tx
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect_err("txn commit append should fail with no space");
 
         // Assert
@@ -796,7 +796,7 @@ mod failure_injection {
         tx.delete_range(b"range-03".to_vec(), b"range-07".to_vec())
             .expect("stage delete_range");
         let error = tx
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect_err("delete_range should fail with no space");
 
         // Assert
@@ -1023,7 +1023,7 @@ mod failure_injection {
             .put(b"retry-flush-later".to_vec(), b"later-value".to_vec(), None)
             .expect("put later active-memtable value");
         later
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit later active-memtable value");
 
         // Act
@@ -1095,7 +1095,7 @@ mod failure_injection {
             .put(b"younger".to_vec(), vec![0x42; 512 * 1024], None)
             .expect("put younger value");
         later
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit younger value");
 
         // Act
@@ -1118,7 +1118,7 @@ mod failure_injection {
             .unwrap();
         tx.put(b"successor".to_vec(), b"value".to_vec(), None)
             .unwrap();
-        tx.commit(WriteOptions::sync()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         reopened.flush_cf(&cf).unwrap();
         let recovered_names = manifest_sst_file_names(&reopened);
         assert_eq!(recovered_names.len(), 3);
@@ -1282,7 +1282,7 @@ mod failure_injection {
         let device = CrashDevice::new();
         let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "failed-scratch")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .filesystem_for_testing(Arc::new(device.fs()))
             .object_store_for_testing(Arc::new(objects.process()))
             .build()
@@ -1294,7 +1294,7 @@ mod failure_injection {
             .unwrap();
         tx.put(b"durable".to_vec(), b"original".to_vec(), None)
             .unwrap();
-        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         let private = device.clone();
         let observed = Arc::new(OnceLock::new());
         let armed = observed.clone();
@@ -1369,7 +1369,7 @@ mod failure_injection {
         let device = CrashDevice::new();
         let objects = SimulatedObjectStore::versioned(Schedule::Eager);
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "partition-sync")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .filesystem_for_testing(Arc::new(device.fs()))
             .object_store_for_testing(Arc::new(objects.process()))
@@ -1383,7 +1383,7 @@ mod failure_injection {
                 .unwrap();
             tx.put(vec![index], vec![index; 512], None).unwrap();
             tx.put(b"shared".to_vec(), vec![index], None).unwrap();
-            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            tx.commit(WriteOptions::strict()).unwrap();
             engine.flush_cf(&cf).unwrap();
         }
         let inputs = manifest_sst_file_names(&engine);
@@ -1468,7 +1468,7 @@ mod failure_injection {
         let root = directory.path();
         let clock = cntryl_midge_core::simulation::clock::SimulatedClock::new();
         let options = OpenOptions::cloud_simulated(root, "bucket", "replaced-flush")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
             .build()
             .unwrap();
@@ -1479,7 +1479,7 @@ mod failure_injection {
             .unwrap();
         tx.put(b"preserved".to_vec(), b"original".to_vec(), None)
             .unwrap();
-        tx.commit(WriteOptions::cloud_strict()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         let cache = root.join("cache");
         let (sender, observed) = std::sync::mpsc::channel();
         // Before reading the candidate the upload must fail. Once the worker
@@ -1533,7 +1533,7 @@ mod failure_injection {
         let temp_dir = TempDir::new().expect("temp dir");
         let engine = Engine::open(
             OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "retry-prefix")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -1546,7 +1546,7 @@ mod failure_injection {
             "cloud-retry",
             // Shared acknowledgement can precede private WAL reclamation.
             // Compare the flush ledger independently of any WAL retirement.
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
         );
         let before = engine
             .metrics()
@@ -1715,7 +1715,7 @@ mod failure_injection {
             Engine::open(
                 OpenOptions::local(path)
                     .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .build()
                     .unwrap(),
             )
@@ -1772,10 +1772,10 @@ mod failure_injection {
                     .expect("begin batch tx");
                 tx.put(key.into_bytes(), value.into_bytes(), None)
                     .expect("put compaction seed");
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
                     .expect("commit compaction seed");
             }
-            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::sync());
+            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::strict());
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
 
@@ -1835,7 +1835,7 @@ mod failure_injection {
         let engine = open_local_engine_with_target(db_path, 128);
         let cf = default_cf(&engine);
 
-        seed_compaction_batches(&engine, &cf, "cmp-recover", 4, 25, WriteOptions::sync());
+        seed_compaction_batches(&engine, &cf, "cmp-recover", 4, 25, WriteOptions::strict());
 
         let initial_layout = engine
             .metrics()
@@ -2245,7 +2245,7 @@ mod failure_injection {
         let open_cloud = || {
             Engine::open(
                 OpenOptions::cloud_simulated(db_path, "test-bucket", "compaction-cleanup")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .target_sst_size_for_testing(64)
                     .build()
                     .expect("build simulated cloud options"),
@@ -2261,7 +2261,7 @@ mod failure_injection {
                 .expect("begin compaction seed");
             tx.put(key.into_bytes(), b"value".to_vec(), None)
                 .expect("put compaction seed");
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
                 .expect("commit compaction seed");
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
@@ -2300,7 +2300,7 @@ mod failure_injection {
         let open_cloud = || {
             Engine::open(
                 OpenOptions::cloud_simulated(db_path, "test-bucket", "partial-mirror")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .target_sst_size_for_testing(64)
                     .build()
                     .expect("build simulated cloud options"),
@@ -2319,9 +2319,9 @@ mod failure_injection {
                 None,
             )
             .expect("put compaction seed");
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
                 .expect("commit compaction seed");
-            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::cloud_async());
+            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::buffered());
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let cloud_root = db_path.join("cloud_store");
@@ -2387,12 +2387,12 @@ mod failure_injection {
         let temp = TempDir::new().unwrap();
         let path = temp.path();
         let options = OpenOptions::cloud_simulated(path, "bucket", "drop-replacement")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let engine = Engine::open(options.clone()).unwrap();
         let cf = engine.create_column_family("retired").unwrap();
-        seed_range_with_options(&engine, &cf, 0..6, "pin", WriteOptions::cloud_strict());
+        seed_range_with_options(&engine, &cf, 0..6, "pin", WriteOptions::strict());
         engine.flush_cf(&cf).unwrap();
         let remote = path.join("cloud_store");
         let tables = sst_file_names(&remote);
@@ -2448,7 +2448,7 @@ mod failure_injection {
         let db_path = temp_dir.path();
         let cloud_options = || {
             OpenOptions::cloud_simulated(db_path, "test-bucket", "guarded-compaction-cleanup")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build simulated cloud options")
         };
@@ -2461,9 +2461,9 @@ mod failure_injection {
                 .expect("begin compaction seed");
             tx.put(key.into_bytes(), b"value".to_vec(), None)
                 .expect("put compaction seed");
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
                 .expect("commit compaction seed");
-            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::cloud_async());
+            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::buffered());
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let cloud_root = db_path.join("cloud_store");
@@ -2519,7 +2519,7 @@ mod failure_injection {
         let open_cloud = || {
             Engine::open(
                 OpenOptions::cloud_simulated(db_path, "test-bucket", "dropped-cf-cleanup")
-                    .background_compaction(false)
+                    .background_compaction_for_testing(false)
                     .build()
                     .expect("build simulated cloud options"),
             )
@@ -2536,9 +2536,9 @@ mod failure_injection {
                 .expect("begin compaction seed");
             tx.put(key.into_bytes(), b"value".to_vec(), None)
                 .expect("put compaction seed");
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
                 .expect("commit compaction seed");
-            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::cloud_async());
+            write_compaction_overlap_anchor(&engine, &cf, batch, WriteOptions::buffered());
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
         let cloud_root = db_path.join("cloud_store");
@@ -2580,10 +2580,10 @@ mod failure_injection {
         // profile would publish only three in its first L0 batch.
         let options = OpenOptions::local(temp_dir.path())
             .goal(cntryl_midge::Goal::Economy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build four-input promotion");
-        assert_eq!(options.l0_compaction_trigger(), 4);
+        assert_eq!(options.derived_for_testing().l0_compaction_trigger, 4);
         let engine = Engine::open(options).expect("open promotion fixture");
         let kept = default_cf(&engine);
         write_cf_value(&engine, &kept, b"kept", b"value");
@@ -2631,7 +2631,7 @@ mod failure_injection {
         assert_eq!(report.intent_entries_loaded, 0);
         let reopened = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         );
@@ -2707,7 +2707,7 @@ mod failure_injection {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
         let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "intent-before-upload")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .build()
             .expect("build simulated cloud options");
@@ -2723,7 +2723,7 @@ mod failure_injection {
                 None,
             )
             .expect("put compaction seed");
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
                 .expect("commit compaction seed");
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
@@ -2920,7 +2920,7 @@ mod failure_injection {
     fn open_local_engine(db_path: &Path) -> Engine {
         Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -2930,7 +2930,7 @@ mod failure_injection {
     fn open_local_engine_with_target(db_path: &Path, target_sst_size: usize) -> Engine {
         Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .target_sst_size_for_testing(target_sst_size)
                 .build()
                 .expect("build small-target options"),
@@ -2969,7 +2969,7 @@ mod failure_injection {
             .expect("begin column-family write");
         tx.put(key.to_vec(), value.to_vec(), None)
             .expect("put column-family value");
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit column-family value");
     }
 
@@ -2990,7 +2990,7 @@ mod failure_injection {
         range: std::ops::Range<u32>,
         prefix: &str,
     ) {
-        seed_range_with_options(engine, cf, range, prefix, WriteOptions::sync());
+        seed_range_with_options(engine, cf, range, prefix, WriteOptions::strict());
     }
 
     fn seed_range_with_options(
@@ -3261,7 +3261,7 @@ mod failure_injection {
         let temp = TempDir::new().expect("tempdir");
         let options = || {
             OpenOptions::local(temp.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options")
         };
@@ -3308,9 +3308,9 @@ mod failure_injection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
-            .storage_io_timeout(std::time::Duration::from_millis(900))
-            .runtime_response_timeout(std::time::Duration::from_secs(1))
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(std::time::Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(std::time::Duration::from_secs(1))
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -3394,9 +3394,9 @@ mod failure_injection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
-            .background_compaction(false)
-            .storage_io_timeout(std::time::Duration::from_millis(900))
-            .runtime_response_timeout(std::time::Duration::from_secs(1))
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(std::time::Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(std::time::Duration::from_secs(1))
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -3487,8 +3487,8 @@ mod failure_injection {
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
                 .goal(cntryl_midge::Goal::Economy)
-                .background_compaction(false)
-                .write_backpressure(cntryl_midge::WriteBackpressureConfig {
+                .background_compaction_for_testing(false)
+                .write_backpressure_for_testing(cntryl_midge::WriteBackpressureConfig {
                     pending_compaction_hard_limit: Some(2),
                     ..Default::default()
                 })
@@ -3506,7 +3506,7 @@ mod failure_injection {
                 .expect("begin write");
             tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)
                 .expect("put value");
-            tx.commit(WriteOptions::sync()).expect("commit");
+            tx.commit(WriteOptions::strict()).expect("commit");
             engine.flush_cf(&family).expect("flush");
         }
         assert!(
@@ -3597,7 +3597,7 @@ mod failure_injection {
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
             .expect("begin");
         tx.put(b"k".to_vec(), b"v".to_vec(), None).expect("put");
-        let commit = tx.commit(WriteOptions::sync());
+        let commit = tx.commit(WriteOptions::strict());
         assert!(
             commit.is_err(),
             "the configured WAL sync fault must fail the commit"
@@ -3758,7 +3758,7 @@ mod backup_capture {
                 .put(b"post-capture".to_vec(), b"value".to_vec(), None)
                 .expect("put post-capture value");
             transaction
-                .commit(WriteOptions::sync())
+                .commit(WriteOptions::strict())
                 .expect("commit while backup copy is blocked");
             engine
                 .metrics()
@@ -4320,7 +4320,7 @@ mod chaos_real {
     fn child_local_deferred_checkpoint(db_path: &Path) {
         let engine = Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -4336,7 +4336,7 @@ mod chaos_real {
                     &cf,
                     key.as_bytes(),
                     value.as_bytes(),
-                    WriteOptions::sync(),
+                    WriteOptions::strict(),
                     &committed_path,
                 );
             }
@@ -4383,7 +4383,7 @@ mod chaos_real {
     fn child_local_forced_checkpoint_failure(db_path: &Path) {
         let engine = Engine::open(
             OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -4405,7 +4405,7 @@ mod chaos_real {
                 &cf,
                 format!("cheap-{round}").as_bytes(),
                 &value,
-                WriteOptions::sync(),
+                WriteOptions::strict(),
                 &committed_log_path(db_path),
             );
             engine.flush_cf(&cf).expect("acknowledged cheap flush");
@@ -4453,7 +4453,7 @@ mod chaos_real {
                 &default_cf,
                 key.as_bytes(),
                 value.as_bytes(),
-                WriteOptions::sync(),
+                WriteOptions::strict(),
                 &committed_path,
             );
         }
@@ -4510,7 +4510,7 @@ mod chaos_real {
                 &default_cf,
                 key.as_bytes(),
                 value.as_bytes(),
-                WriteOptions::sync(),
+                WriteOptions::strict(),
                 &committed_path,
             );
         }
@@ -4584,7 +4584,7 @@ mod chaos_real {
                     engine
                         .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
                         .unwrap()
-                        .commit(WriteOptions::sync())
+                        .commit(WriteOptions::strict())
                         .expect("select the buffered append");
                     append_commit_record(&committed_path, key.as_bytes(), value.as_bytes());
                 }
@@ -4919,7 +4919,7 @@ mod chaos_intent_log {
 
         let engine = Engine::open(
             OpenOptions::local(&db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5045,7 +5045,7 @@ mod chaos_intent_log {
         Engine::open(
             OpenOptions::local(db_path)
                 .lease_clock_for_testing(std::sync::Arc::new(clock))
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5495,7 +5495,7 @@ mod chaos_compaction {
             OpenOptions::local(db_path)
                 .goal(cntryl_midge::Goal::Economy)
                 .lease_clock_for_testing(std::sync::Arc::new(clock))
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5529,8 +5529,8 @@ mod background_flush_pipeline {
             Engine::open(
                 OpenOptions::local(temp_dir.path())
                     .with_memtable_size_limit(512 * 1024)
-                    .with_memtable_flush_threshold(128 * 1024)
-                    .background_compaction(false)
+                    .memtable_flush_threshold_for_testing(128 * 1024)
+                    .background_compaction_for_testing(false)
                     .build()
                     .expect("build options"),
             )
@@ -5543,7 +5543,7 @@ mod background_flush_pipeline {
             .begin_tx(cf_id, TransactionMode::ReadWrite)
             .expect("begin write transaction");
         tx.put(key.to_vec(), value, None).expect("stage put");
-        tx.commit(WriteOptions::sync()).expect("commit sync put");
+        tx.commit(WriteOptions::strict()).expect("commit sync put");
     }
 
     fn seed_visible_values(engine: &Engine, cf_id: ColumnFamilyId) {
@@ -5556,7 +5556,8 @@ mod background_flush_pipeline {
             .expect("seed point delete key");
         tx.put(b"range-b".to_vec(), b"old".to_vec(), None)
             .expect("seed range key");
-        tx.commit(WriteOptions::sync()).expect("commit seed values");
+        tx.commit(WriteOptions::strict())
+            .expect("commit seed values");
     }
 
     fn rotate_with_mixed_operations(engine: &Engine, cf_id: ColumnFamilyId) {
@@ -5571,7 +5572,7 @@ mod background_flush_pipeline {
             .expect("stage point delete");
         tx.put(b"rotation-payload".to_vec(), vec![0xA5; 160 * 1024], None)
             .expect("stage rotation payload");
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit rotation transaction");
     }
 
@@ -5638,7 +5639,7 @@ mod background_flush_pipeline {
             let result = (|| {
                 let mut tx = worker_engine.begin_tx(cf_id, TransactionMode::ReadWrite)?;
                 tx.put(b"foreground-followup".to_vec(), b"committed".to_vec(), None)?;
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
             })();
             result_tx.send(result).expect("send commit result");
         });
@@ -5682,8 +5683,8 @@ mod background_flush_pipeline {
         Engine::open(
             OpenOptions::local(temp_dir.path())
                 .with_memtable_size_limit(512 * 1024)
-                .with_memtable_flush_threshold(512 * 1024)
-                .background_compaction(false)
+                .memtable_flush_threshold_for_testing(512 * 1024)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -5713,7 +5714,7 @@ mod background_flush_pipeline {
             .expect("stage put");
 
         // Act
-        let committed = writer.commit(WriteOptions::sync());
+        let committed = writer.commit(WriteOptions::strict());
         scenario.teardown();
 
         // Assert
@@ -5746,7 +5747,7 @@ mod background_flush_pipeline {
             .expect("stage put");
 
         // Act
-        let stalled = writer.commit(WriteOptions::sync());
+        let stalled = writer.commit(WriteOptions::strict());
         drop(scan);
         let mut retry = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -5754,7 +5755,7 @@ mod background_flush_pipeline {
         retry
             .put(b"next".to_vec(), vec![3; 16], None)
             .expect("stage retry");
-        let retried = retry.commit(WriteOptions::sync());
+        let retried = retry.commit(WriteOptions::strict());
         scenario.teardown();
 
         // Assert
@@ -5864,8 +5865,8 @@ mod background_flush_pipeline {
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(128 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(128 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build options");
         let engine = Arc::new(Engine::open(options.clone()).expect("open engine"));
@@ -5886,7 +5887,7 @@ mod background_flush_pipeline {
             .expect("begin delete transaction");
         delete.delete(b"deleted".to_vec()).expect("stage delete");
         delete
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit followup delete");
         fail::remove("midge::flush_worker::before_build");
         engine.flush_cf(&cf).expect("flush followup memtable");
@@ -5960,8 +5961,8 @@ mod background_flush_pipeline {
         let temp_dir = TempDir::new().expect("temp dir");
         let options = OpenOptions::local(temp_dir.path())
             .with_memtable_size_limit(512 * 1024)
-            .with_memtable_flush_threshold(128 * 1024)
-            .background_compaction(false)
+            .memtable_flush_threshold_for_testing(128 * 1024)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build options");
         let mut engine = Engine::open(options.clone()).expect("open engine");
@@ -6147,7 +6148,7 @@ mod shutdown_orchestration {
             .put(b"shutdown-key".to_vec(), b"shutdown-value".to_vec(), None)
             .expect("stage cloud write");
         transaction
-            .commit(WriteOptions::cloud_async())
+            .commit(WriteOptions::buffered())
             .expect("commit CloudAsync write");
         entered_rx
             .recv_timeout(Duration::from_secs(2))
@@ -6285,7 +6286,7 @@ mod shutdown_orchestration {
             .put(b"drop-key".to_vec(), b"drop-value".to_vec(), None)
             .expect("stage cloud write");
         transaction
-            .commit(WriteOptions::cloud_async())
+            .commit(WriteOptions::buffered())
             .expect("commit CloudAsync write");
         entered_rx
             .recv_timeout(Duration::from_secs(2))
@@ -6379,9 +6380,9 @@ mod shutdown_orchestration {
     ) -> cntryl_midge::OpenOptions {
         OpenOptions::cloud_simulated(db_path, "shutdown-bucket", "shutdown/")
             .lease_clock_for_testing(Arc::new(clock))
-            .drop_transaction_wait_timeout(Duration::from_millis(20))
-            .background_compaction(false)
-            .cloud_write_policy(CloudWritePolicy {
+            .drop_transaction_wait_timeout_for_testing(Duration::from_millis(20))
+            .background_compaction_for_testing(false)
+            .cloud_write_policy_for_testing(CloudWritePolicy {
                 eventual_flush_segment_gap: 128,
                 wal_seal_min_segment_bytes: usize::MAX,
                 wal_seal_max_flush_delay: Duration::from_mins(1),
@@ -6444,7 +6445,7 @@ mod compaction_snapshot_publication {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -6543,7 +6544,7 @@ mod compaction_snapshot_publication {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let engine = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -7045,7 +7046,7 @@ mod transaction_crash_boundaries {
             )
             .expect("register buffered value assertion");
         asserting
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("establish assertion-only sync barrier");
         crash::abort_at_trigger(
             "after_assertion_only_sync_ack",
@@ -7064,7 +7065,7 @@ mod transaction_crash_boundaries {
             .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
             .expect("begin empty write transaction");
         empty
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit empty transaction synchronously");
         let mut buffered = engine
             .begin_tx(default_cf.id(), TransactionMode::ReadWrite)
@@ -7227,7 +7228,7 @@ mod transaction_crash_boundaries {
             )
             .expect("stage assertion-guarded value");
         guarded
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit assertion-guarded transaction");
     }
 
@@ -7255,7 +7256,7 @@ mod transaction_crash_boundaries {
             "assertion_guarded_spilled_after_sync_before_ack",
         );
         guarded
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit spilled assertion-guarded transaction");
     }
 
@@ -7280,7 +7281,7 @@ mod transaction_crash_boundaries {
                 tx.put(record.key.to_vec(), record.value.to_vec(), None)
                     .expect("put grouped record");
                 barrier.wait();
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
                     .expect("commit grouped sync transaction");
             }));
         }
@@ -7319,8 +7320,8 @@ mod transaction_crash_boundaries {
         .expect("tx2 put");
 
         // Act
-        tx1.commit(WriteOptions::sync()).expect("commit tx1");
-        let conflict = tx2.commit(WriteOptions::sync());
+        tx1.commit(WriteOptions::strict()).expect("commit tx1");
+        let conflict = tx2.commit(WriteOptions::strict());
 
         // Assert
         assert!(
@@ -7358,9 +7359,9 @@ mod transaction_crash_boundaries {
 
         // Act
         concurrent
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit concurrent value");
-        let conflict = asserting.commit(WriteOptions::sync());
+        let conflict = asserting.commit(WriteOptions::strict());
 
         // Assert
         assert!(matches!(
@@ -7385,7 +7386,7 @@ mod transaction_crash_boundaries {
             tx.put(record.key.to_vec(), record.value.to_vec(), None)
                 .expect("put record");
         }
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit fixed sync transaction");
     }
 
@@ -7397,7 +7398,7 @@ mod transaction_crash_boundaries {
     fn open_local_engine_with_transaction_pool(db_path: &Path, pool_bytes: usize) -> Engine {
         Engine::open(
             OpenOptions::local(db_path)
-                .transaction_memory_pool_size(pool_bytes)
+                .transaction_memory_pool_size_for_testing(pool_bytes)
                 .build()
                 .expect("build options"),
         )
@@ -7638,7 +7639,7 @@ mod cloud_crash_recovery {
             &reopened,
             b"crash-timeout-key",
             b"crash-timeout-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         assert_value_visible(&reopened, b"crash-timeout-key", b"crash-timeout-value");
         assert!(selected_cloud_root(db_path).epoch > crashed_epoch);
@@ -7668,7 +7669,7 @@ mod cloud_crash_recovery {
             &reopened,
             b"incomplete-lock-key",
             b"incomplete-lock-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         assert_value_visible(&reopened, b"incomplete-lock-key", b"incomplete-lock-value");
         assert!(selected_cloud_root(db_path).epoch > crashed_epoch);
@@ -7680,7 +7681,7 @@ mod cloud_crash_recovery {
     }
 
     #[test]
-    fn should_recover_cloud_strict_write_when_cache_lost_after_child_abort() {
+    fn should_recover_strict_cloud_write_when_cache_lost_after_child_abort() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -7736,7 +7737,7 @@ mod cloud_crash_recovery {
 
     #[cfg(feature = "failpoints")]
     #[test]
-    fn should_recover_local_cloud_async_wal_when_child_aborts_before_upload() {
+    fn should_recover_local_buffered_cloud_wal_when_child_aborts_before_upload() {
         // Arrange
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path();
@@ -8021,7 +8022,7 @@ mod cloud_crash_recovery {
                 .expect("update overlapping seed key");
             tx.put(unique_key.clone(), unique_value.clone(), None)
                 .expect("write distinct seed key");
-            tx.commit(WriteOptions::cloud_strict())
+            tx.commit(WriteOptions::strict())
                 .expect("commit overlapping compaction seed");
             engine.flush_cf(&cf).expect("publish selected seed SST");
             shared_value = next_shared_value;
@@ -8148,7 +8149,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-strict-crash-key",
             b"cloud-strict-crash-value",
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
         );
 
         abort_after_marking_ready(db_path, "cloud_strict_after_ack");
@@ -8160,7 +8161,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-async-active-crash-key",
             b"cloud-async-active-crash-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::cache_synced_for_testing(),
         );
         record_acknowledged_sequence(db_path, through);
 
@@ -8177,7 +8178,7 @@ mod cloud_crash_recovery {
                     &engine,
                     b"private-scratch",
                     &[value; 4096],
-                    WriteOptions::cloud_strict(),
+                    WriteOptions::strict(),
                 );
                 engine.flush_cf(&cf).unwrap();
             }
@@ -8186,7 +8187,7 @@ mod cloud_crash_recovery {
             &engine,
             b"private-scratch",
             &[3; 4096],
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
         );
         crash::configure_abort_failpoint(cloud_crash_trigger(scenario), scenario);
         engine.flush_cf(&cf).unwrap();
@@ -8202,12 +8203,7 @@ mod cloud_crash_recovery {
         let engine = open_cloud_engine(db_path, None);
         let cf = default_cf(&engine);
         for index in 0..9 {
-            commit_value(
-                &engine,
-                b"compacted-key",
-                &[index],
-                WriteOptions::cloud_strict(),
-            );
+            commit_value(&engine, b"compacted-key", &[index], WriteOptions::strict());
             engine.flush_cf(&cf).unwrap();
         }
         let names = remote_sst_paths(db_path)
@@ -8240,7 +8236,7 @@ mod cloud_crash_recovery {
             &engine,
             b"metadata-publication-crash-key",
             b"durable-before-flush-publication",
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
         );
         engine
             .flush_cf(&default_cf(&engine))
@@ -8278,7 +8274,7 @@ mod cloud_crash_recovery {
                 &engine,
                 b"pending-edits-crash-flush-key",
                 b"pending-edits-crash-flush-value",
-                WriteOptions::cloud_strict(),
+                WriteOptions::strict(),
             );
             fail::cfg_callback(
                 "midge::cloud::after_metadata_chain_upload_before_pointer_cas",
@@ -8320,7 +8316,7 @@ mod cloud_crash_recovery {
             &engine,
             b"metadata-key",
             b"acknowledged",
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
         );
         engine.create_column_family("before").unwrap();
         let manifest = manifest_object(path, &selected_cloud_root(path));
@@ -8347,7 +8343,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-async-local-crash-key",
             b"cloud-async-local-crash-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         uploading
             .recv_timeout(Duration::from_secs(10))
@@ -8374,7 +8370,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-async-drift-crash-key",
             b"cloud-async-drift-crash-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         record_acknowledged_sequence(db_path, through);
         let fenced = wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
@@ -8400,7 +8396,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-async-writer-loss-key",
             b"cloud-async-writer-loss-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         record_acknowledged_sequence(db_path, through);
         wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
@@ -8428,7 +8424,7 @@ mod cloud_crash_recovery {
             .put(b"rejected-after-fence".to_vec(), b"x".to_vec(), None)
             .expect("stage rejected value");
         assert!(matches!(
-            rejected.commit(WriteOptions::cloud_async()),
+            rejected.commit(WriteOptions::buffered()),
             Err(cntryl_midge::MidgeError::RecoveryFailed(_) | cntryl_midge::MidgeError::Fenced(_))
         ));
 
@@ -8441,16 +8437,20 @@ mod cloud_crash_recovery {
 
         for index in 0..16 {
             let key = format!("cloud-buffered-crash-key-{index:04}");
-            commit_value(
+            let sequence = commit_value(
                 &engine,
                 key.as_bytes(),
                 b"cloud-buffered-crash-value",
-                WriteOptions::cloud_async(),
+                WriteOptions::buffered(),
             );
+            // Commits made during an upload would share the next segment.
+            assert!(engine
+                .wait_cloud_durable(sequence, Duration::from_secs(10))
+                .expect("wait for the segment"));
         }
 
-        // The commits return before their segments seal. The writes alone must
-        // still trigger an eventual flush, and it must publish.
+        // No commit asked for a flush. The published segments alone must
+        // trigger an eventual flush, and it must publish.
         let _published = wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.flush_enqueued_total > 0
                 && metrics.sst_count >= 1
@@ -8463,7 +8463,7 @@ mod cloud_crash_recovery {
             &engine,
             b"cloud-buffered-crash-key-0016",
             b"cloud-buffered-crash-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         wait_for_metrics(&engine, Duration::from_secs(10), |metrics| {
             metrics.current_sequence >= 17
@@ -8564,7 +8564,7 @@ mod cloud_crash_recovery {
             .expect("begin write tx");
         tx.put(key.to_vec(), value.to_vec(), None)
             .expect("put value");
-        tx.commit_with_sequence(opts).expect("commit value")
+        tx.commit(opts).expect("commit value")
     }
 
     fn assert_value_visible(engine: &Engine, key: &[u8], expected: &[u8]) {
@@ -8671,7 +8671,7 @@ mod cloud_crash_recovery {
                 }
                 let key = format!("metadata-retention-key-{index:02}").into_bytes();
                 let value = format!("metadata-retention-value-{index:02}").into_bytes();
-                commit_value(engine, &key, &value, WriteOptions::cloud_strict());
+                commit_value(engine, &key, &value, WriteOptions::strict());
                 engine.flush_cf(&cf).expect("publish metadata version");
                 (key, value)
             })
@@ -8782,7 +8782,7 @@ mod cloud_persistence_hardening {
         let mut engine = Engine::open(opts.to_open_options()).expect("open cloud engine");
         let key = b"catalog-retirement-key";
         let value = Bytes::from_static(b"catalog-retirement-value");
-        put_default(&engine, key, &value, WriteOptions::cloud_strict());
+        put_default(&engine, key, &value, WriteOptions::strict());
         let files = wait_for_remote_wal_count_at_least(&db_path.join("cloud_store/wal"), 1);
         let wal_bytes = std::fs::read(&files[0]).unwrap();
         let before = selected_cloud_root(&db_path);
@@ -8875,7 +8875,7 @@ mod cloud_persistence_hardening {
         .object_store_for_testing(Arc::new(store.process()))
         .lease_clock_for_testing(Arc::new(clock.clone()))
         .lease_ttl(Duration::from_mins(2))
-        .storage_io_timeout(Duration::from_secs(2))
+        .storage_io_timeout_for_testing(Duration::from_secs(2))
     }
 
     fn refuse_wal_uploads(store: &SimulatedObjectStore) {
@@ -8888,13 +8888,13 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_keep_cloud_async_commit_visible_given_cloud_upload_failure_when_committing() {
+    fn should_keep_buffered_cloud_commit_visible_given_cloud_upload_failure_when_committing() {
         // Arrange
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
         let cache = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(outage_options(cache.path(), &store, &clock)).unwrap();
-        put_default(&engine, b"covered", b"safe", WriteOptions::cloud_strict());
+        put_default(&engine, b"covered", b"safe", WriteOptions::strict());
         let covered = engine.cloud_durable_sequence().unwrap();
         refuse_wal_uploads(&store);
 
@@ -8903,7 +8903,7 @@ mod cloud_persistence_hardening {
             &engine,
             b"buffered-local-only",
             b"buffered-value",
-            WriteOptions::cloud_async(),
+            WriteOptions::buffered(),
         );
         let metrics = wait_for_cloud_gap(&engine, covered + 1);
 
@@ -8929,7 +8929,7 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_recover_cloud_async_commit_given_intact_local_wal_when_upload_fails() {
+    fn should_recover_buffered_cloud_commit_given_intact_local_wal_when_upload_fails() {
         // Arrange
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
@@ -8938,7 +8938,7 @@ mod cloud_persistence_hardening {
         refuse_wal_uploads(&store);
         let key = b"intact-local-cloud-async";
         let value = Bytes::from_static(b"survives-same-node-restart");
-        put_default(&engine, key, &value, WriteOptions::cloud_async());
+        put_default(&engine, key, &value, WriteOptions::buffered());
         let claimed = wait_for_cloud_gap(&engine, 1).current_sequence;
         assert_shutdown_fails_with_pending_cloud_uploads(&mut engine);
         drop(engine);
@@ -8972,7 +8972,7 @@ mod cloud_persistence_hardening {
     }
 
     #[test]
-    fn should_finish_cloud_strict_upload_after_reporting_unknown_outcome_when_provider_recovers() {
+    fn should_finish_strict_cloud_upload_after_reporting_unknown_outcome_when_provider_recovers() {
         // Arrange
         let store = SimulatedObjectStore::versioned(Schedule::Eager);
         let clock = SimulatedClock::new();
@@ -8988,7 +8988,7 @@ mod cloud_persistence_hardening {
 
         // Act
         let error = tx
-            .commit(WriteOptions::cloud_strict())
+            .commit(WriteOptions::strict())
             .expect_err("cloud_strict cannot confirm durability while uploads fail");
         let before = engine.cloud_durable_sequence().unwrap();
         store.set_schedule(Schedule::Eager);
@@ -9115,7 +9115,7 @@ mod cloud_remote_sst_compaction_recovery {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "changed-private-partition")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .build()
             .unwrap();
@@ -9127,7 +9127,7 @@ mod cloud_remote_sst_compaction_recovery {
                 .unwrap();
             tx.put(vec![index], vec![index; 512], None).unwrap();
             tx.put(b"shared".to_vec(), vec![index], None).unwrap();
-            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            tx.commit(WriteOptions::strict()).unwrap();
             engine.flush_cf(&cf).unwrap();
         }
         let remote = root.join("cloud_store/sst");
@@ -9197,7 +9197,7 @@ mod cloud_remote_sst_compaction_recovery {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "changed-partition")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .target_sst_size_for_testing(64)
             .build()
             .unwrap();
@@ -9209,7 +9209,7 @@ mod cloud_remote_sst_compaction_recovery {
                 .unwrap();
             tx.put(vec![index], vec![index; 512], None).unwrap();
             tx.put(b"shared".to_vec(), vec![index], None).unwrap();
-            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            tx.commit(WriteOptions::strict()).unwrap();
             engine.flush_cf(&cf).unwrap();
         }
         let remote = root.join("cloud_store/sst");
@@ -9290,7 +9290,7 @@ mod cloud_remote_sst_compaction_recovery {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let options = OpenOptions::cloud_simulated(root, "bucket", "replaced-private-scratch")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap();
         let mut engine = Engine::open(options.clone()).unwrap();
@@ -9301,7 +9301,7 @@ mod cloud_remote_sst_compaction_recovery {
                 .unwrap();
             tx.put(key.to_vec(), b"preserved".to_vec(), None).unwrap();
             tx.put(b"overlap".to_vec(), key.to_vec(), None).unwrap();
-            tx.commit(WriteOptions::cloud_strict()).unwrap();
+            tx.commit(WriteOptions::strict()).unwrap();
             engine.flush_cf(&cf).unwrap();
         }
         let remote = root.join("cloud_store/sst");
@@ -9385,7 +9385,7 @@ mod cloud_remote_sst_compaction_recovery {
         let directory = tempfile::tempdir().expect("database directory");
         let options =
             OpenOptions::cloud_simulated(directory.path(), "bucket", "corrupt-local-orphan")
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -9402,8 +9402,7 @@ mod cloud_remote_sst_compaction_recovery {
                 None,
             )
             .expect("put shared physical-compaction anchor");
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            tx.commit(WriteOptions::strict()).expect("cloud commit");
             engine.flush_cf(&cf).expect("flush");
         }
         let remote_directory = directory.path().join("cloud_store/sst");
@@ -9476,7 +9475,7 @@ mod cloud_remote_sst_compaction_recovery {
         let directory = tempfile::tempdir().expect("database directory");
         let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "orphan-retry")
             .local_storage_budget(1024 * 1024)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("options");
         let mut engine = Engine::open(options.clone()).expect("open");
@@ -9493,8 +9492,7 @@ mod cloud_remote_sst_compaction_recovery {
                 None,
             )
             .expect("put shared physical-compaction anchor");
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            tx.commit(WriteOptions::strict()).expect("cloud commit");
             engine.flush_cf(&cf).expect("flush");
         }
         let remote_directory = directory.path().join("cloud_store/sst");
@@ -9597,10 +9595,10 @@ mod engine_gc_cloud {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let db_path = temp_dir.path();
         let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-delete-fail")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build simulated cloud options");
-        let l0_batch_size = options.l0_compaction_trigger();
+        let l0_batch_size = options.derived_for_testing().l0_compaction_trigger;
         let mut engine = Engine::open(options).expect("open simulated cloud engine");
         let cf = engine.create_column_family("test").expect("create cf");
 
@@ -9620,7 +9618,7 @@ mod engine_gc_cloud {
                 )
                 .expect("put");
             }
-            tx.commit(WriteOptions::cloud_async()).expect("commit");
+            tx.commit(WriteOptions::buffered()).expect("commit");
             engine.flush_cf(&cf).expect("flush batch");
         }
 
@@ -9729,7 +9727,7 @@ mod external_adopter_smoke {
                 .expect("begin write tx");
             tx.put(b"wal-key".to_vec(), b"wal-value".to_vec(), None)
                 .expect("put wal value");
-            tx.commit(WriteOptions::sync()).expect("sync commit");
+            tx.commit(WriteOptions::strict()).expect("sync commit");
             engine
                 .shutdown(Duration::from_secs(2))
                 .expect("shutdown before reopen");
@@ -9771,7 +9769,8 @@ mod external_adopter_smoke {
                 .expect("begin write tx");
             tx.put(key.into_bytes(), value.into_bytes(), None)
                 .expect("put flush seed");
-            tx.commit(WriteOptions::sync()).expect("commit flush seed");
+            tx.commit(WriteOptions::strict())
+                .expect("commit flush seed");
         }
 
         // Act
@@ -9821,7 +9820,7 @@ mod external_adopter_smoke {
         let db_path = temp_dir.path();
         let mut engine = cntryl_midge::Engine::open(
             cntryl_midge::OpenOptions::local(db_path)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .expect("build options"),
         )
@@ -9837,7 +9836,7 @@ mod external_adopter_smoke {
                     .expect("begin write tx");
                 tx.put(key.into_bytes(), value.into_bytes(), None)
                     .expect("put compaction seed");
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
                     .expect("commit compaction seed");
             }
             let mut anchor = engine
@@ -9851,7 +9850,7 @@ mod external_adopter_smoke {
                 )
                 .expect("put shared physical-compaction anchor");
             anchor
-                .commit(WriteOptions::sync())
+                .commit(WriteOptions::strict())
                 .expect("commit shared physical-compaction anchor");
             engine.flush_cf(&cf).expect("flush compaction seed");
         }
@@ -10216,7 +10215,7 @@ mod hybrid_storage {
         let temp_dir = test_temp_dir();
         let budget_bytes = 8 * 1024 * 1024; // Admit the flush so this test reaches the failed provider.
         let opts = OpenOptions::cloud_simulated(temp_dir.path(), "test-bucket", "test-prefix")
-            .with_simulated_cloud_local_storage_budget(budget_bytes)
+            .local_storage_budget(budget_bytes)
             .build()
             .expect("build options");
         let mut engine = Engine::open(opts.clone()).expect("open cloud-simulated engine");
@@ -10239,7 +10238,7 @@ mod hybrid_storage {
             .expect("configure cloud SST upload outage");
         // Commit may trigger an automatic flush under this working-disk budget.
         // Install the SST outage first so every publication attempt sees it.
-        tx.commit(WriteOptions::cloud_async()).expect("commit");
+        tx.commit(WriteOptions::buffered()).expect("commit");
 
         // Act: Flush with the remote SST provider unavailable.
         let flush_error = engine
@@ -10382,7 +10381,7 @@ mod storage_verification_hardening {
         let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(b"healthy".to_vec(), b"value".to_vec(), None)
             .unwrap();
-        let sequence = tx.commit_with_sequence(WriteOptions::buffered()).unwrap();
+        let sequence = tx.commit(WriteOptions::buffered()).unwrap();
 
         // Act
         let caller = std::thread::spawn(move || verifier.verify_storage(timeout));
@@ -10572,7 +10571,7 @@ mod storage_verification_hardening {
             .map(|_| ());
         let shutdown = engine.shutdown(Duration::from_secs(5));
         scenario.teardown();
-        [commit, verification, shutdown]
+        [commit.map(drop), verification, shutdown]
     }
 
     fn local_options(path: &Path) -> OpenOptions {
@@ -10581,7 +10580,7 @@ mod storage_verification_hardening {
 
     fn cloud_options(path: &Path) -> OpenOptions {
         OpenOptions::cloud_simulated(path, "bucket", "lost-barrier")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("cloud options")
     }
@@ -10611,7 +10610,7 @@ mod storage_verification_hardening {
         // Act
         let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
             options,
-            WriteOptions::sync(),
+            WriteOptions::strict(),
             verification_times_out,
         );
 
@@ -10627,7 +10626,7 @@ mod storage_verification_hardening {
         // Act
         let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
             options,
-            WriteOptions::sync(),
+            WriteOptions::strict(),
             backup_times_out,
         );
 
@@ -10643,7 +10642,7 @@ mod storage_verification_hardening {
         // Act
         let outcome = use_engine_after_a_probe_timed_out_behind_a_slow_sync(
             options,
-            WriteOptions::cloud_strict(),
+            WriteOptions::strict(),
             verification_times_out,
         );
 
@@ -10792,7 +10791,7 @@ mod transaction_spill_hardening {
             "midge::wal::spilled_txn_after_ops_append_before_commit",
             "before-commit-marker",
         );
-        let _ = tx.commit(WriteOptions::sync());
+        let _ = tx.commit(WriteOptions::strict());
 
         // Assert
         panic!("child commit returned without aborting before its commit marker");

@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 fn put(engine: &Engine, cf: u32, key: &[u8], value: &[u8]) -> u64 {
     let mut tx = engine.begin_tx(cf, TransactionMode::ReadWrite).unwrap();
     tx.put(key.to_vec(), value.to_vec(), None).unwrap();
-    tx.commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap()
+    tx.commit(WriteOptions::strict()).unwrap()
 }
 
 #[test]
@@ -16,7 +15,7 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
     // Arrange
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::cloud_simulated(directory.path(), "bucket", "gc-retention")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .with_memtable_size_limit(1024 * 1024)
         .build()
         .unwrap();
@@ -32,9 +31,7 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
         .begin_tx(data.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.delete(b"deleted".to_vec()).unwrap();
-    let deleted = tx
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted = tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&data).unwrap();
     engine.compact_all().unwrap();
     assert!(
@@ -70,7 +67,7 @@ fn should_retire_cloud_wal_after_compaction_collects_tombstones_before_idle_fami
 
 fn options(root: &std::path::Path) -> cntryl_midge::OpenOptions {
     OpenOptions::cloud_simulated(root, "bucket", "gc-retention")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .with_memtable_size_limit(1024 * 1024)
         .build()
         .unwrap()
@@ -291,9 +288,7 @@ fn retention_control(range: bool) {
         tx.delete(b"deleted-a".to_vec()).unwrap();
         tx.delete(b"deleted-b".to_vec()).unwrap();
     }
-    let deleted = tx
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted = tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&data).unwrap();
     let original = selected_cloud_root(root);
     assert!(original.wal.is_some());
@@ -408,7 +403,7 @@ fn current_proof_options(
     .object_store_for_testing(std::sync::Arc::new(store.process()))
     .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
     .lease_ttl(Duration::from_secs(18))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .unwrap()
 }
@@ -497,9 +492,7 @@ fn should_replay_deletion_when_cold_restart_has_no_sst_proof() {
         .begin_tx(data.id(), TransactionMode::ReadWrite)
         .unwrap();
     deletion.delete(b"deleted".to_vec()).unwrap();
-    let deleted = deletion
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted = deletion.commit(WriteOptions::strict()).unwrap();
     assert!(engine
         .metrics()
         .get_storage_layout()
@@ -602,9 +595,7 @@ fn should_collect_tombstones_while_unrelated_family_keeps_wal_pinned() {
         tx.delete(point.as_bytes().to_vec()).unwrap();
         tx.delete_range(range.as_bytes().to_vec(), end.as_bytes().to_vec())
             .unwrap();
-        let deleted = tx
-            .commit_with_sequence(WriteOptions::cloud_strict())
-            .unwrap();
+        let deleted = tx.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&data).unwrap();
         let original = selected_cloud_root(root);
         assert!(original.wal.is_some());

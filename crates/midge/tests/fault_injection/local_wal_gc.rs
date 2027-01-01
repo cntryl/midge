@@ -8,7 +8,7 @@ const UNLINK: &str = "midge::cloud::before_local_wal_unlink";
 
 fn options(root: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(root, "local-copy", "gc-proof")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
 }
@@ -45,15 +45,13 @@ fn surviving_copy(compact: bool) {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     put.put(b"k".to_vec(), b"v1".to_vec(), None).unwrap();
-    put.commit(WriteOptions::cloud_strict()).unwrap();
+    put.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     let mut delete = engine
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     delete.delete(b"k".to_vec()).unwrap();
-    let deleted_at = delete
-        .commit_with_sequence(WriteOptions::cloud_strict())
-        .unwrap();
+    let deleted_at = delete.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
 
     // Act: prove the deletion has remote coverage despite failed cache cleanup.

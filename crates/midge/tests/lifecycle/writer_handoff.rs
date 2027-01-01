@@ -44,7 +44,7 @@ fn should_drain_only_once_when_a_deferred_attempt_cannot_update_its_mailbox() {
         "repeatedly closing admission for the same request"
     );
     assert_eq!(owner.writer_state(), WriterState::Serving);
-    held.commit(WriteOptions::sync()).unwrap();
+    held.commit(WriteOptions::strict()).unwrap();
 }
 
 #[test]
@@ -106,8 +106,8 @@ fn verify_stalled_handoff_reopens(point: &'static str) {
         OpenOptions::local(directory.path())
             // The response timeout bounds the stalled attempt. The commit that
             // follows it needs time for a real sync on a busy disk.
-            .storage_io_timeout(Duration::from_secs(3))
-            .runtime_response_timeout(Duration::from_secs(4))
+            .storage_io_timeout_for_testing(Duration::from_secs(3))
+            .runtime_response_timeout_for_testing(Duration::from_secs(4))
             .writer_handoff(WriterHandoffConfig::new(generation).state_observer(observer.clone()))
             .build()
             .unwrap()
@@ -133,7 +133,7 @@ fn verify_stalled_handoff_reopens(point: &'static str) {
             .begin_tx(0, TransactionMode::ReadWrite)
             .and_then(|mut tx| {
                 tx.put(b"still serving".to_vec(), vec![17], None)?;
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
             });
         release.send(()).unwrap();
 
@@ -183,7 +183,7 @@ fn should_reject_a_changed_cloud_catalog_before_repairing_the_assigned_database(
     let incumbent = Engine::open(options(1).build().unwrap()).unwrap();
     let mut tx = incumbent.begin_tx(0, TransactionMode::ReadWrite).unwrap();
     tx.put(vec![9], vec![7], None).unwrap();
-    tx.commit(WriteOptions::cloud_async()).unwrap();
+    tx.commit(WriteOptions::buffered()).unwrap();
     let (acquired, owned) = crossbeam::channel::bounded(1);
     let (resume, changed) = crossbeam::channel::bounded(1);
     let opts = options(2)
@@ -312,7 +312,7 @@ fn should_settle_an_already_submitted_commit_when_application_drain_grace_expire
             writer_gate.run(|| {
                 let mut tx = incumbent.begin_tx(0, TransactionMode::ReadWrite).unwrap();
                 tx.put(b"submitted".to_vec(), vec![19], None).unwrap();
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
             })
         });
         pending.recv_timeout(TIMEOUT).unwrap();
@@ -372,7 +372,7 @@ fn verify_promoted_cloud_recovery(recovery_bytes: Option<usize>) {
     };
     let replacement = Engine::prepare_replacement(opts("two", 2), TIMEOUT).unwrap();
     write(0, b"volatile", WriteOptions::best_effort());
-    write(other.id(), b"later", WriteOptions::cloud_async());
+    write(other.id(), b"later", WriteOptions::buffered());
 
     // Act
     let mut successor = replacement.promote(TIMEOUT).unwrap();
@@ -556,7 +556,7 @@ fn should_bound_mailbox_traffic_when_a_cloud_writer_serves_commits_or_waits_for_
     for key in 0..128_u32 {
         let mut tx = owner.begin_tx(0, TransactionMode::ReadWrite).unwrap();
         tx.put(key.to_le_bytes().to_vec(), vec![1], None).unwrap();
-        tx.commit(WriteOptions::cloud_async()).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
     }
     let idle = counts();
     let prepared = Engine::prepare_replacement(opts(2), TIMEOUT).unwrap();
@@ -785,7 +785,7 @@ fn should_release_ownership_by_shutdown_when_an_admitted_transaction_blocks_prom
         "{promotion:?}"
     );
     assert!(matches!(
-        tx.commit(WriteOptions::sync()),
+        tx.commit(WriteOptions::strict()),
         Err(MidgeError::Busy(_))
     ));
     old.shutdown(TIMEOUT).unwrap();
@@ -827,10 +827,10 @@ fn write_slots_until_handoff(
             let mut value = vec![1; 1024];
             value[..4].copy_from_slice(&(last + 1).to_be_bytes());
             tx.put(b"slot".to_vec(), value, None)?;
-            tx.commit(WriteOptions::cloud_async())
+            tx.commit(WriteOptions::buffered())
         });
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 last += 1;
                 if last == 2 {
                     ready.send(()).unwrap();
@@ -962,7 +962,7 @@ fn should_close_admission_when_shutdown_times_out_waiting_for_deferral() {
         .begin_tx(0, TransactionMode::ReadWrite)
         .and_then(|mut tx| {
             tx.put(b"after shutdown".to_vec(), vec![42], None)?;
-            tx.commit(WriteOptions::sync())
+            tx.commit(WriteOptions::strict())
         });
     release.send(()).unwrap();
     assert!(matches!(
@@ -1087,5 +1087,5 @@ fn should_activate_the_assigned_writer_when_a_third_deployment_replaces_its_mail
         .unwrap();
     tx.put(b"after".to_vec(), b"cutover".to_vec(), None)
         .unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
 }

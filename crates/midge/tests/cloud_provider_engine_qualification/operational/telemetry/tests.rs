@@ -34,7 +34,7 @@ fn acknowledge_rows(engine: &Engine, rows: &[(Vec<u8>, Vec<u8>)]) {
             .expect("write acknowledged row");
     }
     transaction
-        .commit(WriteOptions::cloud_strict())
+        .commit(WriteOptions::strict())
         .expect("actual strict cloud acknowledgment");
     engine.flush_cf(&cf).expect("actual publication");
 }
@@ -86,7 +86,7 @@ fn should_count_one_completed_replay_when_timed_engine_reopens_acknowledged_rows
     let directory = tempfile::tempdir().expect("actual recovery directory");
     let options = OpenOptions::cloud_simulated(directory.path(), "telemetry", "replay")
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .open_timeout(TIMEOUT)
         .build()
         .expect("actual timed cloud options");
@@ -122,7 +122,7 @@ fn should_count_failed_lease_acquisition_when_actual_owner_rejects_another_timed
     let directory = tempfile::tempdir().expect("actual held lease directory");
     let options = OpenOptions::cloud_simulated(directory.path(), "telemetry", "held")
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .open_timeout(TIMEOUT)
         .build()
         .expect("actual timed cloud options");

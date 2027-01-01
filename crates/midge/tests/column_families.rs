@@ -3,7 +3,7 @@
 //! Tests for column family lifecycle, isolation, and persistence.
 
 use bytes::Bytes;
-use cntryl_midge::MidgeError;
+use cntryl_midge::{MidgeError, WriteOptions};
 mod common;
 use common::*;
 use std::collections::BTreeMap;
@@ -238,7 +238,7 @@ fn should_drop_column_family_given_flushed_data_when_requested() {
             .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-        tx.commit(buffered_write_options(mode)).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
         engine.flush_cf(&cf).expect("flush column family");
         let cf_id = cf.id();
 
@@ -272,7 +272,7 @@ fn should_fail_drop_column_family_given_unflushed_data_when_memtable_not_empty()
             .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-        tx.commit(buffered_write_options(mode)).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
         let cf_id = cf.id();
 
         // Act
@@ -307,8 +307,7 @@ fn should_discard_unflushed_data_given_explicit_destructive_drop() {
             .expect("begin write");
         tx.put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put value");
-        tx.commit(buffered_write_options(mode))
-            .expect("commit value");
+        tx.commit(WriteOptions::buffered()).expect("commit value");
 
         // Act
         engine
@@ -344,7 +343,8 @@ fn should_return_clean_error_given_write_racing_concurrent_drop_when_same_cf() {
         let result = (|| -> cntryl_midge::MidgeResult<()> {
             let mut tx = write_engine.begin_tx(cf_id, cntryl_midge::TransactionMode::ReadWrite)?;
             tx.put(b"racing-key".to_vec(), b"racing-value".to_vec(), None)?;
-            tx.commit(cntryl_midge::WriteOptions::sync())
+            tx.commit(cntryl_midge::WriteOptions::strict())?;
+            Ok(())
         })();
         write_results
             .send(("write", result))
@@ -513,7 +513,7 @@ fn should_delete_cf_data_given_cf_dropped_when_persisted() {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine
                 .drop_column_family_discarding_unflushed(cf.id())
                 .expect("explicitly discard unflushed column family");
@@ -547,7 +547,7 @@ fn should_allocate_monotonic_column_family_ids_given_deleted_column_family_when_
             .begin_tx(cf1.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-        tx.commit(buffered_write_options(mode)).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
         engine
             .drop_column_family_discarding_unflushed(cf1.id())
             .expect("explicitly discard first generation");
@@ -558,7 +558,7 @@ fn should_allocate_monotonic_column_family_ids_given_deleted_column_family_when_
             .begin_tx(cf2.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx2.put(b"key2".to_vec(), b"value2".to_vec(), None).unwrap();
-        tx2.commit(buffered_write_options(mode)).unwrap();
+        tx2.commit(WriteOptions::buffered()).unwrap();
 
         // Assert - should not see old data
         assert!(cf2.id() > cf1.id(), "dropped family IDs must not be reused");
@@ -657,7 +657,7 @@ fn should_isolate_keys_given_same_key_in_different_cfs_when_reading() {
         tx_default
             .put(b"key1".to_vec(), b"value_default".to_vec(), None)
             .unwrap();
-        tx_default.commit(buffered_write_options(mode)).unwrap();
+        tx_default.commit(WriteOptions::buffered()).unwrap();
 
         let mut tx_cf1 = engine
             .begin_tx(cf1.id(), cntryl_midge::TransactionMode::ReadWrite)
@@ -665,7 +665,7 @@ fn should_isolate_keys_given_same_key_in_different_cfs_when_reading() {
         tx_cf1
             .put(b"key1".to_vec(), b"value_cf1".to_vec(), None)
             .unwrap();
-        tx_cf1.commit(buffered_write_options(mode)).unwrap();
+        tx_cf1.commit(WriteOptions::buffered()).unwrap();
 
         // Assert
         let tx_read_default = engine
@@ -692,20 +692,20 @@ fn should_isolate_deletes_given_delete_in_one_cf_when_other_cf_has_same_key() {
             .begin_tx(cf1.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx1.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-        tx1.commit(buffered_write_options(mode)).unwrap();
+        tx1.commit(WriteOptions::buffered()).unwrap();
 
         let mut tx2 = engine
             .begin_tx(cf2.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx2.put(b"key1".to_vec(), b"value2".to_vec(), None).unwrap();
-        tx2.commit(buffered_write_options(mode)).unwrap();
+        tx2.commit(WriteOptions::buffered()).unwrap();
 
         // Act
         let mut tx_del = engine
             .begin_tx(cf1.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx_del.delete(b"key1".to_vec()).unwrap();
-        tx_del.commit(buffered_write_options(mode)).unwrap();
+        tx_del.commit(WriteOptions::buffered()).unwrap();
 
         // Assert
         let tx_read1 = engine
@@ -737,7 +737,7 @@ fn should_isolate_data_given_different_data_volumes_when_reading() {
                 .unwrap();
             tx.put(key.as_bytes().to_vec(), b"value1".to_vec(), None)
                 .unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
         }
         let mut tx_cf2 = engine
             .begin_tx(cf2.id(), cntryl_midge::TransactionMode::ReadWrite)
@@ -745,7 +745,7 @@ fn should_isolate_data_given_different_data_volumes_when_reading() {
         tx_cf2
             .put(b"single_key".to_vec(), b"value2".to_vec(), None)
             .unwrap();
-        tx_cf2.commit(buffered_write_options(mode)).unwrap();
+        tx_cf2.commit(WriteOptions::buffered()).unwrap();
 
         // Assert
         let tx_read_cf1 = engine
@@ -785,7 +785,7 @@ fn should_isolate_compaction_given_per_cf_data_when_compacting() {
                     None,
                 )
                 .expect("put compaction seed");
-                tx.commit(buffered_write_options(mode))
+                tx.commit(WriteOptions::buffered())
                     .expect("commit compaction seed");
                 engine.flush_cf(cf).expect("flush compaction generation");
             }
@@ -901,7 +901,7 @@ fn should_persist_cf_data_given_restart_when_data_flushed() {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf).expect("flush persisted value");
             engine
                 .shutdown(std::time::Duration::from_secs(5))
@@ -938,13 +938,13 @@ fn should_persist_multiple_cfs_given_restart_when_all_flushed() {
                 .begin_tx(cf1.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx1.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-            tx1.commit(buffered_write_options(mode)).unwrap();
+            tx1.commit(WriteOptions::buffered()).unwrap();
 
             let mut tx2 = engine
                 .begin_tx(cf2.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx2.put(b"key2".to_vec(), b"value2".to_vec(), None).unwrap();
-            tx2.commit(buffered_write_options(mode)).unwrap();
+            tx2.commit(WriteOptions::buffered()).unwrap();
             engine.flush_cf(&cf1).expect("flush first family");
             engine.flush_cf(&cf2).expect("flush second family");
             engine
@@ -1056,7 +1056,7 @@ fn apply_hot_cold_chunk(
             tx.put(key, format!("value-{sequence:04}").into_bytes(), None)
                 .expect("stage workload put");
         }
-        tx.commit(cntryl_midge::WriteOptions::sync())
+        tx.commit(cntryl_midge::WriteOptions::strict())
             .expect("commit workload mutation");
     }
 }
@@ -1073,7 +1073,7 @@ fn should_persist_cf_drop_given_restart_when_cf_was_dropped() {
                 .begin_tx(cf.id(), cntryl_midge::TransactionMode::ReadWrite)
                 .unwrap();
             tx.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
             engine
                 .flush_cf(&cf)
                 .expect("flush committed data before safe drop");
@@ -1164,13 +1164,13 @@ fn should_isolate_cf_after_flush_given_same_key_when_reading() {
             .begin_tx(cf1.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx1.put(b"key1".to_vec(), b"value1".to_vec(), None).unwrap();
-        tx1.commit(buffered_write_options(mode)).unwrap();
+        tx1.commit(WriteOptions::buffered()).unwrap();
 
         let mut tx2 = engine
             .begin_tx(cf2.id(), cntryl_midge::TransactionMode::ReadWrite)
             .unwrap();
         tx2.put(b"key1".to_vec(), b"value2".to_vec(), None).unwrap();
-        tx2.commit(buffered_write_options(mode)).unwrap();
+        tx2.commit(WriteOptions::buffered()).unwrap();
         engine.flush_cf(&cf1).expect("flush first column family");
         engine.flush_cf(&cf2).expect("flush second column family");
 
@@ -1207,7 +1207,7 @@ fn should_handle_operations_on_default_cf_given_custom_cfs_exist_when_operating(
             .unwrap();
         tx.put(b"key1".to_vec(), b"default_value".to_vec(), None)
             .unwrap();
-        tx.commit(buffered_write_options(mode)).unwrap();
+        tx.commit(WriteOptions::buffered()).unwrap();
 
         // Assert
         let tx_read = engine
@@ -1239,7 +1239,7 @@ fn should_maintain_cf_isolation_given_many_cfs_when_operating() {
                 .unwrap();
             tx.put(b"shared_key".to_vec(), value.as_bytes().to_vec(), None)
                 .unwrap();
-            tx.commit(buffered_write_options(mode)).unwrap();
+            tx.commit(WriteOptions::buffered()).unwrap();
         }
 
         // Assert - each CF has its own value

@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cf = engine.get_column_family("default").expect("default column family");
     let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     tx.put(b"hello".to_vec(), b"world".to_vec(), None)?;
-    tx.commit(WriteOptions::sync())?;
+    tx.commit(WriteOptions::strict())?;
     engine.shutdown(Duration::from_secs(5))?;
     Ok(())
 }

@@ -31,9 +31,28 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - `Engine::settle_commits(cf_id, timeout)` waits until every commit of a column
   family that the engine accepted before the call was applied or refused. It
   writes nothing and also works while writes are stalled (#1584).
+- The API guide says which calls block, and shows how to stream a scan and commit
+  from async code, with a tested example (#1593).
 
 ### Changed
 
+- Breaking: `WriteOptions` has three levels that mean the same on every storage
+  and say when a write becomes safe: `strict()`, `buffered()` and
+  `best_effort()`. `sync()` and `cloud_strict()` are now `strict()`,
+  `cloud_buffered()` is now `buffered()`, and `cloud_async()` has no exact
+  successor. `DurabilityPolicy` and the `is_*` methods are gone, and metric
+  labels follow the new names (#1591). See the
+  [migration guide](docs/operations/migration-guide.md).
+- Breaking: `Transaction::commit` returns the commit's sequence, and
+  `commit_with_sequence` is gone (#1594).
+- Breaking: fewer settings. `operation_timeout` replaces
+  `runtime_response_timeout` and `storage_io_timeout`, a memtable is flushed
+  when it reaches its size limit, and Midge derives its compaction, flush,
+  backpressure, seal and clock settings itself. `workload` and
+  `WorkloadProfile` are gone; `Goal` covers them. The traits `EngineApi`,
+  `EngineAdministration`, `TransactionConditions`, `DynEngine`,
+  `DynTransaction` and the type `ErasedEngine` are gone (#1594). See the
+  [migration guide](docs/operations/migration-guide.md).
 - Breaking: `MidgeError::WriteStall` and `MidgeError::ResourceLimit` carry a
   value with a reason instead of a `String` (#1581). `Display` text is
   unchanged. See the [migration guide](docs/operations/migration-guide.md).
@@ -41,14 +60,14 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   that can apply later.
 - Buffered local commits continue while a batched WAL sync runs (#1554). Until
   that sync completes, a crash can also lose up to 4 MiB of later buffered
-  writes, plus the transaction that crosses the limit. `sync()` is unchanged.
+  writes, plus the transaction that crosses the limit. `strict()` is not affected.
 - A backup on a replaced cloud writer can fail with `Fenced`, because the new
   writer may delete WAL that the backup still needs (#1548).
 - A backup on a replaced local writer can fail, because the new writer may
   delete SSTs, WAL and metadata that the backup still needs. Nothing can be
   restored from the failed copy (#1564).
-- Shutdown can wait for a running cloud flush for about twice
-  `storage_io_timeout`, within the caller's own budget (#1561).
+- Shutdown can wait for a running cloud flush for about the
+  operation timeout, within the caller's own budget (#1561).
 - Update `lz4_flex` to 1.0 and refresh the locked dependencies, including Tokio,
   `reqwest` and `thiserror`. The on-disk format is unchanged: both `lz4_flex`
   versions read each other's blocks.

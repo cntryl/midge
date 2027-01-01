@@ -42,10 +42,9 @@ mod verification;
 pub(crate) use verification::{CapturedSelection, VerificationBarrierGuard};
 
 pub use api::{
-    CloudWritePolicy, CommitHandle, ConflictPolicy, Direction, DurabilityPolicy, Goal,
-    IteratorState, Key, MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, ScanIterator,
-    SharedMemoryBudget, Storage, Transaction, TransactionMode, Value, WorkloadProfile,
-    WriteOptions,
+    CommitHandle, ConflictPolicy, Direction, Goal, IteratorState, Key, MemoryBudget, OpenOptions,
+    OpenOptionsBuilder, Query, ScanIterator, SharedMemoryBudget, Storage, Transaction,
+    TransactionMode, Value, WriteOptions,
 };
 pub use backup::{BackupManifest, BackupObject, BackupStorageKind};
 pub use cntryl_midge_core::types::ColumnFamilyId;
@@ -496,11 +495,11 @@ impl Engine {
     /// Wait until the cloud holds the commit at `sequence`, and every commit
     /// before it that has a WAL record.
     ///
-    /// Pair this with [`Transaction::commit_with_sequence`](api::Transaction::commit_with_sequence):
-    /// commit at local latency with `WriteOptions::cloud_async()`, then wait
+    /// Pair this with [`Transaction::commit`](api::Transaction::commit):
+    /// commit at local latency with `WriteOptions::buffered()`, then wait
     /// here only where the stronger guarantee is needed. Waiting may seal the
     /// open WAL segment early so the covering upload starts, as
-    /// `cloud_strict()` does.
+    /// `WriteOptions::strict()` does.
     ///
     /// Returns `Ok(true)` once the cloud holds the commit, and `Ok(false)`
     /// when it does not yet: the caller's deadline passed, the runtime
@@ -537,7 +536,7 @@ impl Engine {
         let msg = RuntimeMsg::WaitCloudDurable {
             request_id,
             sequence,
-            asserted_family: None,
+            scope: crate::runtime::CloudWaitScope::Every,
         };
         match self.runtime_handle.send_and_wait_timeout(msg, timeout)? {
             Some(RuntimeResponse::Ok { .. }) => Ok(true),

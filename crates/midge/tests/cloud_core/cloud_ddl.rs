@@ -7,7 +7,7 @@ use std::time::Duration;
 fn open_cloud(path: &Path) -> Engine {
     Engine::open(
         OpenOptions::cloud_simulated(path, "ddl-test-bucket", "ddl/")
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build cloud options"),
     )

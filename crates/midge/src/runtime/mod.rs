@@ -65,7 +65,9 @@ pub(crate) use protocol::{
     CloudHandoff, LocalCapture, SpilledTransactionSubmission, TransactionSubmission,
     VerificationBarrierAction,
 };
-pub use protocol::{KeyAssertion, RuntimeMsg, RuntimeResponse, TestRuntimeMsg, TransactionOp};
+pub use protocol::{
+    CloudWaitScope, KeyAssertion, RuntimeMsg, RuntimeResponse, TestRuntimeMsg, TransactionOp,
+};
 pub(crate) use router::ResponseRouter;
 pub use runtime_worker::Runtime;
 #[cfg(test)]

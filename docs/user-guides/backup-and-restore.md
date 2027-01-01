@@ -117,9 +117,9 @@ rewrites and small metadata objects. See [AWS Backup pricing][aws-backup-pricing
 
 ### Restore and verify
 
-For a point-in-time drill, wait for a `cloud_strict` commit to succeed and
+For a point-in-time drill, wait for a `strict` commit to succeed and
 record a UTC cutoff after that acknowledgement. Submit a second
-`cloud_strict` commit for a different key after the cutoff. Wait for the
+`strict` commit for a different key after the cutoff. Wait for the
 cutoff to enter the available recovery window.
 
 1. Choose a completed snapshot or a timestamp within the continuous recovery

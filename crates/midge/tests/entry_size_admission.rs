@@ -47,7 +47,7 @@ fn should_reject_oversized_value_before_transaction_stages_it() {
         // Assert
         assert!(matches!(result, Err(MidgeError::ResourceLimit(_))));
         tx.put(b"valid".to_vec(), b"value".to_vec(), None).unwrap();
-        tx.commit(WriteOptions::sync()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         assert!(engine
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
             .unwrap()
@@ -82,7 +82,7 @@ fn should_preserve_transaction_when_oversized_range_delete_is_rejected() {
         tx.get(b"middle").unwrap().as_deref(),
         Some(b"value".as_slice())
     );
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     assert_eq!(
         engine

@@ -44,10 +44,10 @@ fn open(root: &Path, dialect: &str) -> cntryl_midge::MidgeResult<Engine> {
             CloudStorageLocation::new(provider(dialect), prefix),
         )
         .memory_budget(MemoryBudget::Bytes(256 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .target_sst_size_for_testing(64 * 1024 * 1024)
         .lease_ttl(Duration::from_secs(18))
-        .lease_clock_skew_tolerance(Duration::ZERO)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
         .build()?,
     )
 }
@@ -87,7 +87,7 @@ fn seed(engine: &Engine) {
                     .put(row.to_be_bytes().to_vec(), value(row, batch), None)
                     .unwrap();
             }
-            write.commit(WriteOptions::cloud_strict()).unwrap();
+            write.commit(WriteOptions::strict()).unwrap();
         }
         engine.flush_cf(&cf).unwrap();
     }

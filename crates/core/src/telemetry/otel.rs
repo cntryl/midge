@@ -47,7 +47,7 @@ fn latency(meter: &Meter, name: &'static str, description: &'static str) -> Hist
 #[derive(Debug)]
 pub(crate) struct Instruments {
     commit_duration: Histogram<f64>,
-    commit_attributes: [[KeyValue; 1]; 5],
+    commit_attributes: [[KeyValue; 1]; 3],
     read_duration: Histogram<f64>,
     point_attributes: [KeyValue; 1],
     scan_attributes: [KeyValue; 1],
@@ -68,11 +68,9 @@ impl Instruments {
         Self {
             commit_duration: latency(meter, metric::COMMIT_DURATION, "Commit latency"),
             commit_attributes: [
-                CommitDurabilityKind::Sync,
+                CommitDurabilityKind::Strict,
                 CommitDurabilityKind::Buffered,
                 CommitDurabilityKind::BestEffort,
-                CommitDurabilityKind::CloudAsync,
-                CommitDurabilityKind::CloudStrict,
             ]
             .map(|kind| durability(kind.as_str())),
             read_duration: latency(meter, metric::READ_DURATION, "Sampled read latency"),
@@ -117,11 +115,9 @@ impl Instruments {
 
     pub(crate) fn commit(&self, kind: CommitDurabilityKind, elapsed: Duration) {
         let index = match kind {
-            CommitDurabilityKind::Sync => 0,
+            CommitDurabilityKind::Strict => 0,
             CommitDurabilityKind::Buffered => 1,
             CommitDurabilityKind::BestEffort => 2,
-            CommitDurabilityKind::CloudAsync => 3,
-            CommitDurabilityKind::CloudStrict => 4,
         };
         self.commit_duration
             .record(elapsed.as_secs_f64(), &self.commit_attributes[index]);

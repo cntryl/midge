@@ -30,7 +30,7 @@ processes on three fresh hosted Ubuntu runners: nine preregistered attempts.
 | B | 512 | 256 KiB | 16 | 52 | 460 |
 | C | 1,024 | 64 KiB | 1 | 103 | 921 |
 
-Each cycle commits one transaction with `WriteOptions::sync()` and explicitly
+Each cycle commits one transaction with `WriteOptions::strict()` and explicitly
 flushes its selected family. Values are deterministic 1 KiB pseudorandom
 payloads. Families rotate in cell B. In the FORMAT 12 comparison, each
 family's keys sort by row first and cycle second. Consecutive flushes within

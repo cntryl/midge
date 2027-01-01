@@ -13,7 +13,7 @@ let cf = engine.get_column_family("default").unwrap();
 let mut write = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
 write.put(b"user:1".to_vec(), b"alice".to_vec(), None)?;
 write.put(b"user:2".to_vec(), b"bob".to_vec(), None)?;
-write.commit(WriteOptions::sync())?;
+write.commit(WriteOptions::strict())?;
 
 let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
 assert_eq!(read.get(b"user:1")?, Some(Bytes::from_static(b"alice")));
@@ -43,11 +43,11 @@ separate IAM, ownership, or lifecycle boundaries are valuable; see the
 
 Every write transaction must pass `WriteOptions` to `commit`:
 
-- `sync()` waits for local synchronous WAL durability.
-- `buffered()` uses the local batched WAL policy; it has a bounded crash window.
-- `best_effort()` provides no crash durability before data is flushed.
-- `cloud_async()` and `cloud_strict()` select asynchronous or waited-for cloud
-  upload behavior when using cloud-backed storage.
+- `strict()`: the write is safe when the commit returns. It is synced to the
+  local disk, or uploaded when using cloud-backed storage.
+- `buffered()`: the write is logged and becomes safe soon after. A crash before
+  that can lose the latest writes.
+- `best_effort()`: the write becomes safe only when its data is flushed.
 
 ## Finish cleanly
 

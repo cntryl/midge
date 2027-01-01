@@ -66,7 +66,7 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
     let directory = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let cf_id = engine.create_column_family("ordered")?.id();
@@ -78,10 +78,10 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
 
     // Act: the runtime has applied A, but B returns first.
     let first = while_paused(
-        || earlier.commit_with_sequence(WriteOptions::buffered()),
+        || earlier.commit(WriteOptions::buffered()),
         || {
             latest = later
-                .commit_with_sequence(WriteOptions::buffered())
+                .commit(WriteOptions::buffered())
                 .expect("later commit");
         },
     )?;
@@ -100,10 +100,7 @@ fn should_hold_the_latest_applied_floor_when_commit_callers_return_in_reverse_or
     assert_eq!(reader.get(b"a")?.as_deref(), Some(b"first".as_slice()));
     assert_eq!(reader.get(b"b")?.as_deref(), Some(b"second".as_slice()));
     assert_eq!(pins.oldest_sequence(), Some(latest));
-    assert_eq!(
-        reader.commit_with_sequence(WriteOptions::buffered())?,
-        latest
-    );
+    assert_eq!(reader.commit(WriteOptions::buffered())?, latest);
     assert_eq!(pins.oldest_sequence(), None);
     assert_eq!(
         pins.try_reclamation_cut(latest, || 0)
@@ -118,13 +115,13 @@ fn should_preserve_the_recovered_floor_when_a_live_family_misses_the_cache() -> 
     // Arrange
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut writer = Engine::open(options.clone())?;
     let cf_id = writer.create_column_family("recovered")?.id();
     let mut tx = writer.begin_tx(cf_id, TransactionMode::ReadWrite)?;
     tx.put(b"key".to_vec(), b"recovered".to_vec(), None)?;
-    let sequence = tx.commit_with_sequence(WriteOptions::sync())?;
+    let sequence = tx.commit(WriteOptions::strict())?;
     writer.shutdown(Duration::from_secs(10))?;
     let engine = Engine::open(options)?;
     let handle = &engine.runtime_handle;
@@ -149,10 +146,7 @@ fn should_preserve_the_recovered_floor_when_a_live_family_misses_the_cache() -> 
         reader.get(b"key")?.as_deref(),
         Some(b"recovered".as_slice())
     );
-    assert_eq!(
-        reader.commit_with_sequence(WriteOptions::buffered())?,
-        sequence
-    );
+    assert_eq!(reader.commit(WriteOptions::buffered())?, sequence);
     assert_eq!(handle.snapshot_pins.oldest_sequence(), None);
     Ok(())
 }
@@ -297,7 +291,7 @@ fn should_allocate_one_read_snapshot_when_committing_one_of_one_hundred_families
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let mut families = vec![engine
@@ -365,7 +359,7 @@ fn should_capture_only_the_live_generation_during_family_recreation() -> MidgeRe
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let old_family = engine.create_column_family("racing-generation")?;
@@ -442,7 +436,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
     let directory = tempfile::tempdir()?;
     let mut engine = Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )?;
     let old_family = engine.create_column_family("recreated")?;
@@ -490,7 +484,7 @@ fn should_keep_retired_family_snapshot_pinned_after_recreation() -> MidgeResult<
 fn local_engine(directory: &tempfile::TempDir) -> MidgeResult<Engine> {
     Engine::open(
         OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?,
     )
 }
@@ -498,7 +492,8 @@ fn local_engine(directory: &tempfile::TempDir) -> MidgeResult<Engine> {
 fn put(engine: &Engine, key: &[u8], value: &[u8]) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(key.to_vec(), value.to_vec(), None)?;
-    tx.commit(WriteOptions::buffered())
+    tx.commit(WriteOptions::buffered())?;
+    Ok(())
 }
 
 fn tables(directory: &tempfile::TempDir) -> std::collections::BTreeSet<std::path::PathBuf> {

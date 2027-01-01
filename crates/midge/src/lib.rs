@@ -266,10 +266,7 @@ pub use engine::{
     PreparedReplacement, StorageVerifier, Transaction, TransactionMode, WriterHandoffConfig,
     WriterState, WriterStateChange,
 };
-pub use interfaces::{
-    DynEngine, DynTransaction, EngineAdministration, EngineApi, ErasedEngine, TransactionApi,
-    TransactionConditions,
-};
+pub use interfaces::TransactionApi;
 
 // Scan API
 pub use cntryl_midge_table::sst::cache::CacheFill;
@@ -293,13 +290,16 @@ pub use cntryl_midge_storage::config::{
     CloudValidationReport, GcsApiStyle, GcsConfig, GcsCredentialSource, OciCredentialSource,
     OciObjectStorageConfig, S3CompatibleConfig, S3CredentialSource,
 };
-pub use config::CompactionLevelConfig;
-pub use config::WriteBackpressureConfig;
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use config::{CompactionLevelConfig, WriteBackpressureConfig};
 
 // Configuration
+#[cfg(feature = "internal-testing")]
+#[doc(hidden)]
+pub use engine::api::CloudWritePolicy;
 pub use engine::{
-    CloudWritePolicy, DurabilityPolicy, Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder,
-    SharedMemoryBudget, Storage, WorkloadProfile, WriteOptions,
+    Goal, MemoryBudget, OpenOptions, OpenOptionsBuilder, SharedMemoryBudget, Storage, WriteOptions,
 };
 
 // Key/value types
@@ -362,7 +362,7 @@ mod internal_path_guards {
 /// // Write: explicit transaction, explicit commit, explicit durability
 /// let mut tx = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
 /// tx.put(b"key".to_vec(), b"value".to_vec(), None)?;
-/// tx.commit(WriteOptions::sync())?;
+/// tx.commit(WriteOptions::strict())?;
 ///
 /// // Read: explicit transaction
 /// let tx = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;

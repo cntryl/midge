@@ -5,8 +5,7 @@ mod cloud_flush_fixture;
 
 use cloud_flush_fixture::{selected_sst_names, value, MIB, PREFIX};
 use cntryl_midge::{
-    Engine, Goal, MemoryBudget, MidgeResult, OpenOptions, Query, TransactionMode, WorkloadProfile,
-    WriteOptions,
+    Engine, Goal, MemoryBudget, MidgeResult, OpenOptions, Query, TransactionMode, WriteOptions,
 };
 use std::time::Duration;
 
@@ -24,8 +23,7 @@ fn should_publish_bounded_ssts_when_default_cloud_memtables_outgrow_whole_body_u
         OpenOptions::cloud_simulated(cache.path(), "bucket", PREFIX)
             .memory_budget(MemoryBudget::Bytes(MEMORY))
             .goal(Goal::Throughput)
-            .workload(WorkloadProfile::WriteHeavy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
     };
     let opts = options()?;
@@ -40,7 +38,7 @@ fn should_publish_bounded_ssts_when_default_cloud_memtables_outgrow_whole_body_u
         for index in first..(first + BATCH).min(rows) {
             tx.put(index.to_be_bytes().to_vec(), value(index, ROW), None)?;
         }
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
     }
     engine.flush_cf(&family)?;
 
@@ -80,8 +78,7 @@ fn should_keep_every_row_for_an_open_reader_when_a_cloud_flush_writes_several_ta
     let options = OpenOptions::cloud_simulated(cache.path(), "bucket", PREFIX)
         .memory_budget(MemoryBudget::Bytes(256 * MIB))
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let rows = u32::try_from((options.memtable_size_limit() * 2).div_ceil(ROW)).unwrap();
     let engine = Engine::open(options)?;
@@ -91,7 +88,7 @@ fn should_keep_every_row_for_an_open_reader_when_a_cloud_flush_writes_several_ta
         for index in first..(first + 16).min(rows) {
             tx.put(index.to_be_bytes().to_vec(), value(index, ROW), None)?;
         }
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
     }
     let before = selected_sst_names(&engine).len();
     let reader = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;

@@ -2652,7 +2652,7 @@ fn row_after_shutdown_and_lost_disk(
     let options = || {
         crate::OpenOptions::cloud_simulated(directory.path(), "shutdown-panic", "db")
             .lease_clock_for_testing(clock.clone())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("cloud options")
     };
@@ -2664,7 +2664,7 @@ fn row_after_shutdown_and_lost_disk(
         .put(b"acknowledged".to_vec(), b"value".to_vec(), None)
         .expect("put");
     write
-        .commit(crate::WriteOptions::cloud_async())
+        .commit(crate::WriteOptions::buffered())
         .expect("commit");
     if panic {
         fail::cfg_callback(

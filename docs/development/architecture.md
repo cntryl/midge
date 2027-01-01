@@ -35,10 +35,10 @@ compaction
 
 ### Commit flow
 
-1. `Transaction::commit` validates the options and selects the action for the transaction shape. A read-only transaction releases its snapshot. An empty read-write transaction takes an explicit local barrier only for `sync()`.
+1. `Transaction::commit` validates the options and selects the action for the transaction shape. A read-only transaction releases its snapshot. An empty read-write transaction takes an explicit local barrier only for a local `strict()`.
 2. Resident and spilled submissions share the same preflight and response handling. Caller-side slowdown is advisory. The event loop checks writer authority and admission before work enters the WAL. A drained request rechecks authority before it joins a batch.
 3. The WAL actor allocates sequences and appends records for writes, except for `best_effort()`. The event loop applies the writes, publishes the affected family snapshots and releases the applied sequence before replying.
-4. A local `sync()` write has its fsync by application. A `cloud_strict()` write then requests a seal and waits for acknowledgement. An assertion-only transaction performs runtime validation and takes the requested covering barrier without a new WAL record.
+4. A local `strict()` write has its fsync by application. A cloud `strict()` write then requests a seal and waits for acknowledgement. An assertion-only transaction performs runtime validation and takes the requested covering barrier without a new WAL record.
 
 The event loop visits family and cloud pressure sources once per probe. A
 write hint can stop at the first blocker. A diagnostic probe collects all

@@ -12,8 +12,8 @@ fn options(path: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(path, "staging-tests", "transactions")
         .local_storage_budget(16 * 1024 * 1024)
         .with_memtable_size_limit(4 * 1024 * 1024)
-        .with_memtable_flush_threshold(4 * 1024 * 1024)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(4 * 1024 * 1024)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap()
 }
@@ -38,7 +38,8 @@ fn write_rows(
     for index in range {
         transaction.put(key(index), value(index), None)?;
     }
-    transaction.commit(write)
+    transaction.commit(write)?;
+    Ok(())
 }
 
 fn assert_rows(engine: &Engine, family: &ColumnFamilyHandle, count: usize) {
@@ -119,7 +120,7 @@ fn should_reject_oversized_value_without_publishing_any_part_of_transaction() {
         .unwrap();
 
     // Act
-    let result = transaction.commit(WriteOptions::cloud_strict());
+    let result = transaction.commit(WriteOptions::strict());
     let after = engine.metrics().get_runtime_metrics().unwrap();
 
     // Assert

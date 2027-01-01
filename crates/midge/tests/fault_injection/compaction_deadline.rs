@@ -92,9 +92,9 @@ fn install_publication_hold(
 
 fn options(path: &Path) -> OpenOptions {
     OpenOptions::cloud_simulated(path, "compaction-deadline", "owned-publication")
-        .background_compaction(false)
-        .storage_io_timeout(Duration::from_secs(4))
-        .runtime_response_timeout(CALLER_BUDGET)
+        .background_compaction_for_testing(false)
+        .storage_io_timeout_for_testing(Duration::from_secs(4))
+        .runtime_response_timeout_for_testing(CALLER_BUDGET)
         .build()
         .expect("build strict filesystem-backed cloud options")
 }
@@ -115,7 +115,7 @@ fn acknowledge_flushed_batches(engine: &Engine) -> MidgeResult<Vec<Row>> {
         }
         // The shared key requires a physical merge instead of a legal move.
         write.put(OVERLAP_ANCHOR.to_vec(), batch.to_be_bytes().to_vec(), None)?;
-        write.commit(WriteOptions::cloud_strict())?;
+        write.commit(WriteOptions::strict())?;
         acknowledged.extend(rows);
         engine.flush_cf(&cf)?;
     }
@@ -319,11 +319,11 @@ fn crash_overlap_options(path: &Path, restart: bool) -> OpenOptions {
     }
     OpenOptions::cloud_simulated(path, "compaction-deadline", "overlap-crash")
         .lease_clock_for_testing(Arc::new(clock))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .lease_ttl(Duration::from_secs(18))
-        .lease_clock_skew_tolerance(Duration::ZERO)
-        .storage_io_timeout(Duration::from_secs(4))
-        .runtime_response_timeout(Duration::from_secs(30))
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
+        .storage_io_timeout_for_testing(Duration::from_secs(4))
+        .runtime_response_timeout_for_testing(Duration::from_secs(30))
         .build()
         .expect("build overlap crash options")
 }
@@ -369,7 +369,7 @@ fn should_hold_overlapping_publications_for_crash_parent() {
             None,
         )
         .unwrap();
-    write.commit(WriteOptions::cloud_strict()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
     let marker = root.with_extension("overlap");
     let outputs: Vec<String> = std::fs::read_dir(root.join("cache"))
         .unwrap()

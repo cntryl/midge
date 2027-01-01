@@ -28,9 +28,18 @@ fn open(cache: &std::path::Path) -> MidgeResult<Engine> {
 }
 
 fn commit_row(engine: &Engine, family: u32, key: u32) -> MidgeResult<()> {
+    commit_row_with(engine, family, key, WriteOptions::buffered())
+}
+
+fn commit_row_with(
+    engine: &Engine,
+    family: u32,
+    key: u32,
+    options: WriteOptions,
+) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(key.to_be_bytes().to_vec(), vec![7; ROW], None)?;
-    tx.commit(WriteOptions::cloud_async())
+    tx.commit(options).map(drop)
 }
 
 /// Commit as a client does: a refusal for room waits for room.
@@ -104,7 +113,7 @@ impl Cloud {
                 .object_store_for_testing(Arc::new(process.clone()))
                 .lease_clock_for_testing(Arc::new(self.clock.clone()))
                 .lease_ttl(Duration::from_mins(10))
-                .storage_io_timeout(storage_io_timeout)
+                .storage_io_timeout_for_testing(storage_io_timeout)
                 .shutdown_cloud_drain_timeout_for_testing(WAIT)
                 .memory_budget(MemoryBudget::Bytes(32 * 1024 * 1024))
                 .build()?,
@@ -126,8 +135,14 @@ impl Cloud {
         let family = engine.get_column_family("default").unwrap().id();
         commit_row(engine, family, 0)?;
         upload.recv_timeout(WAIT).expect("the first upload starts");
+        // The last segment stays open, and only a synced one survives a crash.
         for row in 1..WAITING_ROWS {
-            commit_row(engine, family, row)?;
+            commit_row_with(
+                engine,
+                family,
+                row,
+                WriteOptions::cache_synced_for_testing(),
+            )?;
         }
         Ok(release)
     }
@@ -185,7 +200,7 @@ fn should_confirm_each_commit_when_its_waiting_segment_is_published() -> MidgeRe
     let family = engine.get_column_family("default").unwrap().id();
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(b"last".to_vec(), b"row".to_vec(), None)?;
-    let last = tx.commit_with_sequence(WriteOptions::cloud_async())?;
+    let last = tx.commit(WriteOptions::buffered())?;
 
     // Act
     let early = engine.wait_cloud_durable(last, Duration::from_millis(200))?;
@@ -261,7 +276,7 @@ fn should_pause_writes_when_a_transaction_outgrows_the_memory_kept_for_uploads()
         let key = [b"large".as_slice(), &value.to_be_bytes()].concat();
         large.put(key, vec![7; VALUE], None)?;
     }
-    large.commit(WriteOptions::cloud_async())?;
+    large.commit(WriteOptions::buffered())?;
 
     // Act
     let give_up = Instant::now() + WAIT;
@@ -517,7 +532,7 @@ fn should_publish_every_waiting_segment_when_together_they_outlast_one_storage_t
     }
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(b"last".to_vec(), b"row".to_vec(), None)?;
-    let last = tx.commit_with_sequence(WriteOptions::cloud_async())?;
+    let last = tx.commit(WriteOptions::buffered())?;
     let before = cloud.wal_uploads();
 
     // Act
@@ -551,7 +566,7 @@ fn hold_upload_before_compaction(
     for version in 0..5_u8 {
         let mut tx = engine.begin_tx(compacted.id(), TransactionMode::ReadWrite)?;
         tx.put(b"key".to_vec(), vec![version], None)?;
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&compacted)?;
     }
     let family = engine.get_column_family("default").unwrap().id();
@@ -575,7 +590,7 @@ fn assert_still_writable(engine: &Engine, compacted: &MidgeResult<()>) -> MidgeR
     let family = engine.get_column_family("default").unwrap().id();
     let mut tx = engine.begin_tx(family, TransactionMode::ReadWrite)?;
     tx.put(b"after".to_vec(), b"row".to_vec(), None)?;
-    let sequence = tx.commit_with_sequence(WriteOptions::cloud_async())?;
+    let sequence = tx.commit(WriteOptions::buffered())?;
     assert!(engine.wait_cloud_durable(sequence, WAIT * 3)?);
     Ok(())
 }

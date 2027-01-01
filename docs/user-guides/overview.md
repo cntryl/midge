@@ -21,8 +21,7 @@ policy and publishes the transaction's writes together. Dropping an uncommitted
 transaction abandons its buffered writes; orderly engine termination requires
 `shutdown(timeout)`.
 
-Durability is selected per commit: `sync`, `buffered`, `best_effort`,
-`cloud_async`, or `cloud_strict`. The exact crash boundaries are defined in the
+Durability is selected per commit: `strict`, `buffered` or `best_effort`. The exact crash boundaries are defined in the
 [transaction durability contract](transaction-durability-contract.md).
 
 ## Boundaries

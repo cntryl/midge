@@ -37,7 +37,7 @@ fn should_release_actual_engine_lease_when_retained_checkpoint_metrics_outlive_s
     // Arrange: one real persistent engine and its counter-only handle.
     let directory = tempfile::tempdir().unwrap();
     let options = OpenOptions::local(directory.path())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .with_memtable_size_limit(8 * 1024 * 1024)
         .build()
         .unwrap();
@@ -59,7 +59,7 @@ fn should_release_actual_engine_lease_when_retained_checkpoint_metrics_outlive_s
     }
 
     // Act: strict acknowledgement, actual worker publication, shutdown and same-path reacquisition.
-    transaction.commit(WriteOptions::sync()).unwrap();
+    transaction.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&family).unwrap();
     verify(&engine);
     engine.shutdown(Duration::from_secs(30)).unwrap();

@@ -182,9 +182,9 @@ impl RetryFixture {
                 inner: objects.process(),
                 gate: Arc::clone(&gate),
             }))
-            .background_compaction(false)
-            .storage_io_timeout(storage_io)
-            .runtime_response_timeout(runtime_response);
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(storage_io)
+            .runtime_response_timeout_for_testing(runtime_response);
         if let Some(cache) = &cache {
             builder = builder.filesystem_for_testing(Arc::new(cache.fs()));
         }
@@ -238,7 +238,7 @@ fn acknowledge_rows(engine: &Engine, cf: &ColumnFamilyHandle) -> MidgeResult<()>
             None,
         )?;
     }
-    write.commit(WriteOptions::cloud_async())?;
+    write.commit(WriteOptions::buffered())?;
     Ok(())
 }
 
@@ -479,7 +479,7 @@ fn should_fence_empty_flush_when_the_selected_grant_expires() -> MidgeResult<()>
 fn write_row(engine: &Engine, cf: &ColumnFamilyHandle, key: &[u8]) -> MidgeResult<()> {
     let mut write = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     write.put(key.to_vec(), b"value".to_vec(), None)?;
-    write.commit(WriteOptions::cloud_async())?;
+    write.commit(WriteOptions::buffered())?;
     Ok(())
 }
 

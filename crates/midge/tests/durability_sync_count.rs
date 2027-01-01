@@ -85,7 +85,7 @@ mod durability_sync_count {
             .expect("stage value");
 
         // Act
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit synchronously");
         let after = wal_fsync_count(&engine);
 
@@ -108,7 +108,7 @@ mod durability_sync_count {
         let temp_dir = tempfile::tempdir().expect("create database directory");
         let mut engine = Engine::open(
             OpenOptions::local(temp_dir.path())
-                .transaction_memory_pool_size(8 * 1024)
+                .transaction_memory_pool_size_for_testing(8 * 1024)
                 .build()
                 .expect("build options"),
         )
@@ -130,7 +130,7 @@ mod durability_sync_count {
         }
 
         // Act
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit spilled transaction synchronously");
         let after = wal_fsync_count(&engine);
 
@@ -156,7 +156,7 @@ mod durability_sync_count {
             .expect("begin empty write transaction");
 
         // Act
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit empty transaction synchronously");
         let after = wal_fsync_count(&engine);
 
@@ -186,7 +186,7 @@ mod durability_sync_count {
 
         // Act
         empty
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit empty transaction synchronously");
         let mut buffered = engine
             .begin_tx(cf.id(), TransactionMode::ReadWrite)
@@ -253,7 +253,7 @@ mod durability_sync_count {
             .expect("register guard assertion");
 
         // Act
-        tx.commit(WriteOptions::sync())
+        tx.commit(WriteOptions::strict())
             .expect("commit assertion-only transaction synchronously");
         let after = wal_fsync_count(&engine);
 
@@ -287,7 +287,7 @@ mod durability_sync_count {
             .assert_value(b"assertion-guard".to_vec(), Some(b"value".to_vec()))
             .expect("register guard assertion");
         assertion
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("establish assertion-only synchronous barrier");
         let before = engine
             .metrics()
@@ -400,7 +400,7 @@ mod durability_sync_count {
                 )
                 .expect("stage concurrent strict value");
                 barrier.wait();
-                tx.commit(WriteOptions::sync())
+                tx.commit(WriteOptions::strict())
                     .expect("commit concurrent strict transaction");
             }));
         }

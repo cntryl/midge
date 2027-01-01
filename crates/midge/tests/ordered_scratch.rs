@@ -91,14 +91,11 @@ fn should_isolate_the_owner_when_scratch_disk_quota_is_refused() -> MidgeResult<
     Ok(())
 }
 
-fn seed(engine: &Engine, cloud: bool) -> MidgeResult<()> {
+fn seed(engine: &Engine) -> MidgeResult<()> {
     let mut tx = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     tx.put(b"durable".to_vec(), b"survives scratch".to_vec(), None)?;
-    tx.commit(if cloud {
-        WriteOptions::cloud_strict()
-    } else {
-        WriteOptions::sync()
-    })
+    tx.commit(WriteOptions::strict())?;
+    Ok(())
 }
 
 fn assert_readback(engine: &Engine) -> MidgeResult<()> {
@@ -174,7 +171,7 @@ fn should_sort_locally_without_changing_durable_wal_manifest_or_cloud_objects() 
         } else {
             OpenOptions::local(root.path())
         };
-        let engine = Engine::open(builder.background_compaction(false).build()?)?;
+        let engine = Engine::open(builder.background_compaction_for_testing(false).build()?)?;
         let deadline = std::time::Instant::now() + TIMEOUT;
 
         let local = if cloud {
@@ -219,7 +216,7 @@ fn should_recover_existing_cloud_data_after_using_ordered_scratch() -> MidgeResu
     let root = tempfile::tempdir()?;
     let options = OpenOptions::cloud_simulated(root.path(), "scratch", "durable").build()?;
     let mut engine = Engine::open(options.clone())?;
-    seed(&engine, true)?;
+    seed(&engine)?;
 
     // Act
     assert_scratch_output(write_scratch(&engine)?)?;
@@ -235,7 +232,7 @@ fn should_recover_existing_cloud_data_after_using_ordered_scratch() -> MidgeResu
 fn crash_options(path: &Path) -> MidgeResult<OpenOptions> {
     OpenOptions::local(path)
         .lease_ttl(Duration::from_secs(1))
-        .lease_clock_skew_tolerance(Duration::ZERO)
+        .lease_clock_skew_tolerance_for_testing(Duration::ZERO)
         .build()
 }
 
@@ -256,7 +253,7 @@ fn should_remove_interrupted_scratch_when_fenced_reopen_recovers_data() -> Midge
     const CHILD_ROOT: &str = "MIDGE_ORDERED_SCRATCH_INTERRUPTED_ROOT";
     if let Some(path) = std::env::var_os(CHILD_ROOT) {
         let engine = Engine::open(crash_options(Path::new(&path))?)?;
-        seed(&engine, false)?;
+        seed(&engine)?;
         let _writer = write_scratch(&engine)?;
         std::process::exit(0);
     }
@@ -291,7 +288,7 @@ fn should_reclaim_the_shared_local_spill_budget_when_scratch_is_cancelled() -> M
     let root = tempfile::tempdir()?;
     let engine = Engine::open(
         OpenOptions::local(root.path())
-            .transaction_memory_pool_size(1024)
+            .transaction_memory_pool_size_for_testing(1024)
             .local_storage_budget(64 * 1024)
             .build()?,
     )?;
@@ -305,7 +302,7 @@ fn should_reclaim_the_shared_local_spill_budget_when_scratch_is_cancelled() -> M
     scratch.cancellation_handle().cancel();
     let mut retry = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     retry.put(b"shared budget".to_vec(), payload.clone(), None)?;
-    retry.commit(WriteOptions::sync())?;
+    retry.commit(WriteOptions::strict())?;
 
     // Assert
     assert!(

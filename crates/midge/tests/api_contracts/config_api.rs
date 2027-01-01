@@ -2,7 +2,6 @@
 
 use cntryl_midge::{
     Goal, MemoryBudget, MidgeError, MidgeResult, OpenOptions, OpenOptionsBuilder, Storage,
-    WorkloadProfile,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,13 +33,11 @@ fn should_derive_same_pools_when_builder_calls_are_reordered() {
     // Act
     let first = OpenOptions::in_memory()
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
         .memory_budget(budget)
         .build()
         .expect("build first order");
     let second = OpenOptions::in_memory()
         .memory_budget(budget)
-        .workload(WorkloadProfile::WriteHeavy)
         .goal(Goal::Throughput)
         .build()
         .expect("build second order");
@@ -122,7 +119,7 @@ fn should_reject_transaction_pool_given_override_exceeds_total_budget() {
     // Act
     let error = OpenOptions::in_memory()
         .memory_budget(MemoryBudget::Bytes(1024))
-        .transaction_memory_pool_size(1025)
+        .transaction_memory_pool_size_for_testing(1025)
         .build()
         .expect_err("oversized pool must fail");
 
@@ -131,18 +128,44 @@ fn should_reject_transaction_pool_given_override_exceeds_total_budget() {
 }
 
 #[test]
-fn should_preserve_storage_io_timeout_given_valid_override() {
+fn should_accept_an_operation_timeout_when_half_of_it_can_bound_a_request() {
     // Arrange
-    let timeout = Duration::from_millis(17);
+    let longest = Duration::from_millis(u64::MAX);
+    let cases = [
+        (Duration::ZERO, false),
+        (Duration::from_millis(1), false),
+        (Duration::from_millis(2), true),
+        (Duration::from_secs(60), true),
+        (longest, true),
+        (Duration::MAX, false),
+    ];
+
+    for (timeout, accepted) in cases {
+        // Act
+        let built = OpenOptions::in_memory().operation_timeout(timeout).build();
+
+        // Assert
+        match built {
+            Ok(options) => {
+                assert!(accepted, "{timeout:?}");
+                assert_eq!(options.operation_timeout(), timeout);
+            }
+            Err(MidgeError::InvalidArgument(_)) => assert!(!accepted, "{timeout:?}"),
+            Err(error) => panic!("{timeout:?}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn should_allow_an_operation_60_seconds_when_no_timeout_is_set() {
+    // Arrange
+    let builder = OpenOptions::in_memory();
 
     // Act
-    let opts = OpenOptions::in_memory()
-        .storage_io_timeout(timeout)
-        .build()
-        .expect("build options");
+    let options = builder.build().expect("build options");
 
     // Assert
-    assert_eq!(opts.storage_io_timeout(), timeout);
+    assert_eq!(options.operation_timeout(), Duration::from_mins(1));
 }
 
 #[test]
@@ -152,12 +175,12 @@ fn should_preserve_runtime_response_timeout_given_valid_override() {
 
     // Act
     let opts = OpenOptions::in_memory()
-        .runtime_response_timeout(timeout)
+        .runtime_response_timeout_for_testing(timeout)
         .build()
         .expect("build options");
 
     // Assert
-    assert_eq!(opts.runtime_response_timeout(), timeout);
+    assert_eq!(opts.operation_timeout(), timeout);
 }
 
 #[test]
@@ -167,32 +190,32 @@ fn should_derive_runtime_response_timeout_above_storage_timeout_when_not_overrid
 
     // Act
     let opts = OpenOptions::in_memory()
-        .storage_io_timeout(storage_timeout)
+        .storage_io_timeout_for_testing(storage_timeout)
         .build()
         .expect("derive coherent runtime deadline");
 
     // Assert
-    assert!(opts.runtime_response_timeout() > storage_timeout);
+    assert!(opts.operation_timeout() > storage_timeout);
 }
 
 #[test]
-fn should_reject_runtime_response_timeout_when_not_above_storage_timeout() {
+fn should_reject_operation_timeout_when_not_above_storage_timeout() {
     // Arrange
     let timeout = Duration::from_secs(30);
 
     // Act
     let error = OpenOptions::in_memory()
-        .storage_io_timeout(timeout)
-        .runtime_response_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
+        .runtime_response_timeout_for_testing(timeout)
         .build()
-        .expect_err("runtime response timeout must enclose storage I/O");
+        .expect_err("the operation timeout must enclose one storage request");
 
     // Assert
     assert!(matches!(
         error,
         MidgeError::InvalidArgument(message)
-            if message.contains("runtime response timeout")
-                && message.contains("greater than storage I/O timeout")
+            if message.contains("operation_timeout must be greater than")
+                && message.contains("one storage request")
     ));
 }
 
@@ -202,7 +225,7 @@ fn should_reject_zero_storage_io_timeout_when_building() {
 
     // Act
     let error = OpenOptions::in_memory()
-        .storage_io_timeout(Duration::ZERO)
+        .storage_io_timeout_for_testing(Duration::ZERO)
         .build()
         .expect_err("zero timeout must fail");
 
@@ -217,7 +240,7 @@ fn should_reject_sub_millisecond_storage_io_timeout_when_building() {
 
     // Act
     let error = OpenOptions::in_memory()
-        .storage_io_timeout(timeout)
+        .storage_io_timeout_for_testing(timeout)
         .build()
         .expect_err("sub-millisecond timeout cannot be represented by cloud providers");
 
@@ -239,7 +262,6 @@ fn should_build_config_given_minimal_defaults_when_only_path_provided() {
     assert_eq!(opts.storage(), &Storage::InMemory);
     assert_eq!(opts.goal(), Goal::Latency);
     assert_eq!(opts.memory_budget(), MemoryBudget::Auto);
-    assert_eq!(opts.workload(), WorkloadProfile::Mixed);
 }
 
 // ============================================================================
@@ -258,11 +280,6 @@ fn should_set_goal_given_latency_when_optimizing_for_p99() {
 
     // Assert
     assert_eq!(opts.goal(), Goal::Latency);
-    assert_eq!(
-        opts.block_size(),
-        64 * 1024,
-        "every goal writes 64 KiB blocks"
-    );
 }
 
 #[test]
@@ -277,11 +294,6 @@ fn should_set_goal_given_throughput_when_optimizing_for_bulk_writes() {
 
     // Assert
     assert_eq!(opts.goal(), Goal::Throughput);
-    assert_eq!(
-        opts.block_size(),
-        64 * 1024,
-        "every goal writes 64 KiB blocks"
-    );
 }
 
 #[test]
@@ -369,76 +381,6 @@ fn should_override_memtable_size_given_explicit_builder_when_building() {
 }
 
 // ============================================================================
-// WORKLOAD PROFILE OPTIMIZATION TESTS
-// ============================================================================
-
-#[test]
-fn should_optimize_params_given_write_heavy_profile_when_configured() {
-    // Arrange
-    let normal = OpenOptions::in_memory()
-        .workload(WorkloadProfile::Mixed)
-        .build()
-        .expect("build normal options");
-
-    // Act
-    let write_heavy = OpenOptions::in_memory()
-        .workload(WorkloadProfile::WriteHeavy)
-        .build()
-        .expect("build write-heavy options");
-
-    // Assert
-    assert_eq!(write_heavy.workload(), WorkloadProfile::WriteHeavy);
-    assert!(
-        write_heavy.memtable_size_limit() >= normal.memtable_size_limit(),
-        "Write-heavy should have larger memtables"
-    );
-}
-
-#[test]
-fn should_optimize_params_given_read_mostly_profile_when_configured() {
-    // Arrange
-    let normal = OpenOptions::in_memory()
-        .workload(WorkloadProfile::Mixed)
-        .build()
-        .expect("build normal options");
-
-    // Act
-    let read_mostly = OpenOptions::in_memory()
-        .workload(WorkloadProfile::ReadMostly)
-        .build()
-        .expect("build read-mostly options");
-
-    // Assert
-    assert_eq!(read_mostly.workload(), WorkloadProfile::ReadMostly);
-    assert!(
-        read_mostly.block_cache_size() >= normal.block_cache_size(),
-        "Read-mostly should prioritize cache"
-    );
-}
-
-#[test]
-fn should_optimize_params_given_range_scan_profile_when_configured() {
-    // Arrange
-    let normal = OpenOptions::in_memory()
-        .build()
-        .expect("build normal options");
-
-    // Act
-    let range_scan = OpenOptions::in_memory()
-        .workload(WorkloadProfile::RangeScan)
-        .build()
-        .expect("build range-scan options");
-
-    // Assert
-    assert_eq!(range_scan.workload(), WorkloadProfile::RangeScan);
-    assert_eq!(
-        range_scan.block_size(),
-        normal.block_size(),
-        "the block size does not depend on the workload"
-    );
-}
-
-// ============================================================================
 // INTERACTION TESTS (Multiple Knobs)
 // ============================================================================
 
@@ -450,7 +392,6 @@ fn should_derive_consistent_params_given_all_knobs_set_when_building() {
     let opts = OpenOptions::in_memory()
         .goal(Goal::Throughput)
         .memory_budget(MemoryBudget::Bytes(1024 * 1024 * 1024)) // 1GB
-        .workload(WorkloadProfile::WriteHeavy)
         .build()
         .expect("build options");
 
@@ -458,7 +399,7 @@ fn should_derive_consistent_params_given_all_knobs_set_when_building() {
     assert_eq!(opts.goal(), Goal::Throughput);
     assert!(
         opts.memtable_size_limit() > 64 * 1024 * 1024,
-        "Write-heavy + throughput should have large memtables"
+        "Throughput should have large memtables"
     );
 }
 
@@ -477,20 +418,10 @@ fn should_derive_different_params_given_latency_vs_throughput_when_comparing() {
         .expect("build throughput options");
 
     // Assert
-    assert_eq!(
-        latency_opts.block_size(),
-        throughput_opts.block_size(),
-        "the block size does not depend on the goal"
-    );
     assert_ne!(
         latency_opts.memtable_size_limit(),
         throughput_opts.memtable_size_limit(),
         "Latency and throughput should use different memtable sizes"
-    );
-    assert_ne!(
-        latency_opts.target_sst_size(),
-        throughput_opts.target_sst_size(),
-        "Latency and throughput should use different target SST sizes"
     );
 }
 
@@ -525,15 +456,6 @@ fn should_provide_getter_access_given_derived_params_when_querying() {
         large.memtable_size_limit() >= small.memtable_size_limit(),
         "a larger memory budget must derive at least as large a memtable limit"
     );
-    for opts in [&small, &large] {
-        assert!(
-            opts.memtable_flush_threshold() <= opts.memtable_size_limit(),
-            "flush threshold must never exceed the memtable size limit"
-        );
-        assert!(opts.target_sst_size() > 0);
-        assert!(opts.wal_buffer_size() > 0);
-        assert!(opts.l0_compaction_trigger() > 0);
-    }
 }
 
 // ============================================================================
@@ -567,8 +489,7 @@ fn should_clone_options_preserving_all_settings_given_configured_opts_when_cloni
     // Arrange
     let original = OpenOptions::in_memory()
         .goal(Goal::Throughput)
-        .workload(WorkloadProfile::WriteHeavy)
-        .runtime_response_timeout(Duration::from_secs(45))
+        .runtime_response_timeout_for_testing(Duration::from_secs(45))
         .build()
         .expect("build options");
 
@@ -578,11 +499,6 @@ fn should_clone_options_preserving_all_settings_given_configured_opts_when_cloni
     // Assert
     assert_eq!(cloned.storage(), original.storage());
     assert_eq!(cloned.goal(), original.goal());
-    assert_eq!(cloned.workload(), original.workload());
-    assert_eq!(cloned.block_size(), original.block_size());
     assert_eq!(cloned.memtable_size_limit(), original.memtable_size_limit());
-    assert_eq!(
-        cloned.runtime_response_timeout(),
-        original.runtime_response_timeout()
-    );
+    assert_eq!(cloned.operation_timeout(), original.operation_timeout());
 }

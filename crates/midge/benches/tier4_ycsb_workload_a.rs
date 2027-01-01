@@ -82,7 +82,8 @@ fn run_workload_a_warmup(
                             .begin_tx(cf_id, cntryl_midge::TransactionMode::ReadWrite)
                             .expect("begin");
                         tx.put(k.to_vec(), v.clone(), None).expect("warmup put");
-                        tx.commit(write_opts)
+                        tx.commit(write_opts)?;
+                        Ok(())
                     })
                     .expect("warmup commit");
                 }

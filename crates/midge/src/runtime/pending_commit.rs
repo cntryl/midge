@@ -3,9 +3,9 @@
 //! The runtime, not the caller, runs the durability step that follows
 //! application, so a caller that never asks still gets the step done.
 
+use super::CloudWaitScope;
 use super::{RuntimeMsg, RuntimeResponse};
 use cntryl_midge_core::common::MidgeError;
-use cntryl_midge_core::types::ColumnFamilyId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -17,7 +17,7 @@ pub(crate) const MAX_SUBMITTED_COMMITS: usize = 1024;
 pub(crate) enum Confirmation {
     AtApplication,
     SyncAssertions,
-    CoverAssertions(ColumnFamilyId),
+    CoverEarlier(CloudWaitScope),
     CoverWrite,
 }
 
@@ -165,10 +165,10 @@ impl PendingCommit {
         let message = match self.confirmation {
             Confirmation::AtApplication => return None,
             Confirmation::SyncAssertions => RuntimeMsg::WalSync { request_id },
-            Confirmation::CoverAssertions(family) => RuntimeMsg::WaitCloudDurable {
+            Confirmation::CoverEarlier(scope) => RuntimeMsg::WaitCloudDurable {
                 request_id,
                 sequence: last_sequence,
-                asserted_family: Some(family),
+                scope,
             },
             Confirmation::CoverWrite => RuntimeMsg::SealWalForCloud {
                 request_id,

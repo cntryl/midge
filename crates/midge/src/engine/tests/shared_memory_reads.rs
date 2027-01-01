@@ -11,7 +11,7 @@ fn should_finish_cold_read_when_shared_memory_is_released() {
     let options = OpenOptions::local(directory.path())
         .memory_budget(crate::MemoryBudget::Bytes(32 * 1024 * 1024))
         .shared_memory_budget(shared.clone())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();
@@ -20,7 +20,7 @@ fn should_finish_cold_read_when_shared_memory_is_released() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
@@ -63,7 +63,7 @@ fn should_finish_cold_read_when_second_engine_fills_then_leaves_shared_memory() 
     let options = OpenOptions::local(directory.path())
         .memory_budget(crate::MemoryBudget::Bytes(32 * 1024 * 1024))
         .shared_memory_budget(shared.clone())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();
@@ -72,7 +72,7 @@ fn should_finish_cold_read_when_second_engine_fills_then_leaves_shared_memory() 
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);
@@ -88,7 +88,7 @@ fn should_finish_cold_read_when_second_engine_fills_then_leaves_shared_memory() 
                 .memory_budget(crate::MemoryBudget::Bytes(48 * 1024 * 1024))
                 .shared_memory_budget(shared.clone())
                 .with_memtable_size_limit(16 * 1024 * 1024)
-                .with_memtable_flush_threshold(16 * 1024 * 1024)
+                .memtable_flush_threshold_for_testing(16 * 1024 * 1024)
                 .build()
                 .unwrap(),
         )
@@ -159,7 +159,7 @@ fn should_report_read_memory_when_other_work_holds_the_ceiling() {
     let options = OpenOptions::local(directory.path())
         .memory_budget(crate::MemoryBudget::Bytes(32 * 1024 * 1024))
         .shared_memory_budget(shared.clone())
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();
@@ -168,7 +168,7 @@ fn should_report_read_memory_when_other_work_holds_the_ceiling() {
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .unwrap();
     tx.put(b"key".to_vec(), b"value".to_vec(), None).unwrap();
-    tx.commit(WriteOptions::sync()).unwrap();
+    tx.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     engine.shutdown(Duration::from_secs(30)).unwrap();
     drop(engine);

@@ -25,14 +25,6 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn write_options(self) -> WriteOptions {
-        if matches!(self, Self::Local) {
-            WriteOptions::sync()
-        } else {
-            WriteOptions::cloud_strict()
-        }
-    }
-
     fn durability(self) -> &'static str {
         if matches!(self, Self::Local) {
             "sync"
@@ -126,13 +118,13 @@ pub(super) fn builder(root: &Path, fixture: Fixture) -> cntryl_midge::OpenOption
     };
     builder
         .memory_budget(MemoryBudget::Bytes(64 * 1024 * 1024))
-        .transaction_memory_pool_size(match fixture.read_path {
+        .transaction_memory_pool_size_for_testing(match fixture.read_path {
             ReadPath::Resident => 2 * 1024 * 1024,
             ReadPath::Spilled => 8 * 1024,
         })
         .with_memtable_size_limit(64 * 1024)
-        .with_memtable_flush_threshold(64 * 1024)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(64 * 1024)
+        .background_compaction_for_testing(false)
 }
 
 impl Driver {
@@ -206,7 +198,7 @@ impl Driver {
         Ok(())
     }
 
-    fn apply(&mut self, action: &Action, fixture: Fixture) -> MidgeResult<Observation> {
+    fn apply(&mut self, action: &Action) -> MidgeResult<Observation> {
         match action {
             Action::Begin(id) => {
                 self.transactions[usize::from(*id)] = Some(
@@ -239,7 +231,7 @@ impl Driver {
                 let tx = self.transactions[usize::from(*id)]
                     .take()
                     .expect("legal active slot");
-                tx.commit(fixture.backend.write_options())?;
+                tx.commit(WriteOptions::strict())?;
             }
             Action::Rollback(id) => self.transactions[usize::from(*id)]
                 .take()
@@ -355,7 +347,7 @@ pub fn execute(
             _ => {}
         }
         let actual = driver
-            .apply(action, fixture)
+            .apply(action)
             .map_err(|error| api_fail(step, action_name(action), &error, &counters))?;
         // Only successful accepted operations advance the oracle. An unexpected
         // API error fails the probe; it is not assumed to imply nonapplication.

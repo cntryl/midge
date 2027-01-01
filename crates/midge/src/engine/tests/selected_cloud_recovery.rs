@@ -16,14 +16,14 @@ use std::{fs, path::Path, sync::Arc};
 fn options(directory: &Path, objects: &SimulatedObjectStore) -> MidgeResult<OpenOptions> {
     OpenOptions::cloud_simulated(directory, "recovery", "selected")
         .object_store_for_testing(Arc::new(objects.process()))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
 }
 
 fn write(engine: &Engine, key: &[u8]) -> MidgeResult<u64> {
     let mut txn = engine.begin_tx(0, TransactionMode::ReadWrite)?;
     txn.put(key.to_vec(), key.to_vec(), None)?;
-    txn.commit_with_sequence(WriteOptions::cloud_strict())
+    txn.commit(WriteOptions::strict())
 }
 
 fn assert_values(engine: &Engine, keys: &[&[u8]]) -> MidgeResult<()> {
@@ -268,7 +268,7 @@ fn should_reject_a_hole_in_selected_wal_before_replaying_a_later_valid_segment()
         let options = OpenOptions::cloud_simulated(cold.path(), "recovery", "selected")
             .object_store_for_testing(Arc::new(objects.process()))
             .lease_clock_for_testing(Arc::new(clock.clone()))
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()?;
         Engine::open(options)
     };

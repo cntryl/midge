@@ -187,8 +187,8 @@ impl ConcurrentFixture {
         let mut reopened = crate::Engine::open(
             crate::OpenOptions::local(directory.path())
                 .lease_clock_for_testing(Arc::new(clock))
-                .background_compaction(false)
-                .compaction_concurrency(2)
+                .background_compaction_for_testing(false)
+                .compaction_concurrency_for_testing(2)
                 .build()?,
         )?;
         let cf = reopened.get_column_family("default").unwrap();

@@ -11,13 +11,13 @@ fn should_read_durability_frontiers_while_full_metrics_response_is_held() -> Mid
     let scenario = fail::FailScenario::setup();
     let directory = tempfile::tempdir()?;
     let options = OpenOptions::cloud_simulated(directory.path(), "frontier-snapshot", "db")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()?;
     let mut engine = Engine::open(options)?;
     let column_family = engine.get_column_family("default").expect("default family");
     let mut transaction = engine.begin_tx(column_family.id(), TransactionMode::ReadWrite)?;
     transaction.put(b"key".to_vec(), b"value".to_vec(), None)?;
-    let sequence = transaction.commit_with_sequence(WriteOptions::cloud_strict())?;
+    let sequence = transaction.commit(WriteOptions::strict())?;
 
     let (entered_tx, entered_rx) = channel::bounded(1);
     let (release_tx, release_rx) = channel::bounded(1);

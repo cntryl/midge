@@ -213,7 +213,7 @@ mod sst_visibility {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(
             OpenOptions::local(dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -229,7 +229,7 @@ mod sst_visibility {
             key.push(b'b');
             tx.put(key, value.clone(), None).unwrap();
         }
-        tx.commit(WriteOptions::sync()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         assert!(engine
             .begin_tx(cf.id(), TransactionMode::ReadOnly)
             .unwrap()
@@ -251,7 +251,7 @@ mod sst_visibility {
         engine.shutdown(std::time::Duration::from_secs(30)).unwrap();
         let reopened = Engine::open(
             OpenOptions::local(dir.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()
                 .unwrap(),
         )
@@ -450,7 +450,7 @@ mod streaming_scan_hardening {
         ] {
             write.put(key, b"value".to_vec(), None)?;
         }
-        write.commit(WriteOptions::sync())?;
+        write.commit(WriteOptions::strict())?;
         let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
 
         // Act
@@ -719,7 +719,7 @@ mod streaming_scan_hardening {
         )?;
         let mut delete = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         delete.delete_range(b"range:b".to_vec(), b"range:d".to_vec())?;
-        delete.commit(WriteOptions::sync())?;
+        delete.commit(WriteOptions::strict())?;
         let read = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
 
         // Act
@@ -740,7 +740,7 @@ mod streaming_scan_hardening {
         Engine::open(
             OpenOptions::local(path)
                 .goal(Goal::Latency)
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     }
@@ -756,7 +756,8 @@ mod streaming_scan_hardening {
         for (key, value) in rows {
             write.put(key.to_vec(), value.to_vec(), None)?;
         }
-        write.commit(WriteOptions::sync())
+        write.commit(WriteOptions::strict())?;
+        Ok(())
     }
 
     fn seed_flushed_blocks(engine: &Engine, cf_id: u32, count: usize) -> MidgeResult<()> {
@@ -768,7 +769,7 @@ mod streaming_scan_hardening {
                 None,
             )?;
         }
-        write.commit(WriteOptions::sync())?;
+        write.commit(WriteOptions::strict())?;
         let cf = engine
             .get_column_family("default")
             .expect("default column family");
@@ -783,8 +784,7 @@ mod streaming_scan_hardening {
 mod compression_compatibility {
     use crate::selected_sst::{seeded_bytes, single, tables};
     use cntryl_midge::{
-        Engine, EngineHealth, Goal, OpenOptions, Query, TransactionMode, WorkloadProfile,
-        WriteOptions,
+        Engine, EngineHealth, Goal, OpenOptions, Query, TransactionMode, WriteOptions,
     };
     use cntryl_midge_core::codec::CompressionAlgo;
     use cntryl_midge_table::sst::v12::{Footer, FOOTER_SIZE};
@@ -835,8 +835,7 @@ mod compression_compatibility {
     fn local_options(path: &Path, goal: Goal) -> cntryl_midge::OpenOptions {
         OpenOptions::local(path)
             .goal(goal)
-            .workload(WorkloadProfile::WriteHeavy)
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build local throughput options")
     }
@@ -855,7 +854,7 @@ mod compression_compatibility {
                 .expect("write compression test record");
         }
         transaction
-            .commit(WriteOptions::sync())
+            .commit(WriteOptions::strict())
             .expect("commit compression test records");
         engine
             .flush_cf(column_family)
@@ -893,7 +892,7 @@ mod compression_compatibility {
         write
             .put(b"random".to_vec(), incompressible.clone(), None)
             .expect("put incompressible value");
-        write.commit(WriteOptions::sync()).expect("commit values");
+        write.commit(WriteOptions::strict()).expect("commit values");
         engine.flush_cf(&cf).expect("flush values");
         engine
             .shutdown(Duration::from_secs(10))
@@ -1546,7 +1545,7 @@ mod compatibility_fixtures {
         let family = seeded.create_column_family("selected")?;
         let mut write = seeded.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         write.put(b"key".to_vec(), b"value".to_vec(), None)?;
-        write.commit(cntryl_midge::WriteOptions::sync())?;
+        write.commit(cntryl_midge::WriteOptions::strict())?;
         seeded.shutdown(timeout)?;
         let before = cntryl_midge::StorageVerifier::verify_path(source.path())?;
         let retired = source.path().join("manifest.snapshot.json");
@@ -1597,7 +1596,7 @@ mod compatibility_fixtures {
         write
             .put(b"before".to_vec(), b"selected".to_vec(), None)
             .unwrap();
-        write.commit(cntryl_midge::WriteOptions::sync()).unwrap();
+        write.commit(cntryl_midge::WriteOptions::strict()).unwrap();
 
         engine
             .flush_cf(&family)
@@ -1611,7 +1610,7 @@ mod compatibility_fixtures {
         write
             .put(b"after".to_vec(), b"later".to_vec(), None)
             .unwrap();
-        write.commit(cntryl_midge::WriteOptions::sync()).unwrap();
+        write.commit(cntryl_midge::WriteOptions::strict()).unwrap();
         engine
             .shutdown(timeout)
             .expect("shut down source after post-backup writes");
@@ -1762,7 +1761,7 @@ mod compatibility_fixtures {
             .put(b"key".to_vec(), b"value".to_vec(), None)
             .expect("put");
         write
-            .commit(cntryl_midge::WriteOptions::sync())
+            .commit(cntryl_midge::WriteOptions::strict())
             .expect("commit");
         engine.shutdown(Duration::from_secs(5)).expect("shutdown");
 

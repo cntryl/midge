@@ -203,8 +203,8 @@ fn run_sst_cold_admission_churn(ctx: &mut StressContext) {
     let options = OpenOptions::local(directory.path())
         .memory_budget(MemoryBudget::Bytes(CHURN_MEMORY_BUDGET_BYTES))
         .with_memtable_size_limit(CHURN_MEMTABLE_BYTES)
-        .with_memtable_flush_threshold(CHURN_MEMTABLE_BYTES)
-        .background_compaction(false)
+        .memtable_flush_threshold_for_testing(CHURN_MEMTABLE_BYTES)
+        .background_compaction_for_testing(false)
         .build()
         .expect("build bounded SST churn options");
     let logical_data_bytes = (CHURN_KEYS_PER_SST * 2) * (KEY_SIZE + CHURN_VALUE_BYTES);

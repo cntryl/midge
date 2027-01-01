@@ -23,7 +23,7 @@ fn credit_once(engine: &Engine, expected: &[u8], spill: bool) -> MidgeResult<()>
             fill_transaction(&mut tx, "payload", 4, 8 * 1024);
         }
     }
-    match tx.commit(WriteOptions::sync()) {
+    match tx.commit(WriteOptions::strict()) {
         Err(error @ (MidgeError::InvalidArgument(_) | MidgeError::WriteConflict(_))) => {
             // A competing insert can win after our absence check. Never infer
             // success from an error class or a substring of its message.
@@ -32,9 +32,9 @@ fn credit_once(engine: &Engine, expected: &[u8], spill: bool) -> MidgeResult<()>
                 return Err(error);
             }
             check.assert_value(RECEIPT.to_vec(), Some(expected.to_vec()))?;
-            check.commit(WriteOptions::sync())
+            check.commit(WriteOptions::strict()).map(drop)
         }
-        result => result,
+        result => result.map(drop),
     }
 }
 
@@ -44,10 +44,10 @@ fn exercise_lost_reply(point: &str, spill: bool) -> MidgeResult<()> {
     let directory = tempfile::tempdir()?;
     let options = || {
         OpenOptions::local(directory.path())
-            .transaction_memory_pool_size(8 * 1024)
-            .background_compaction(false)
-            .storage_io_timeout(Duration::from_millis(900))
-            .runtime_response_timeout(Duration::from_secs(1))
+            .transaction_memory_pool_size_for_testing(8 * 1024)
+            .background_compaction_for_testing(false)
+            .storage_io_timeout_for_testing(Duration::from_millis(900))
+            .runtime_response_timeout_for_testing(Duration::from_secs(1))
             .build()
     };
     let mut engine = Engine::open(options()?)?;

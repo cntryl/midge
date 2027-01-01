@@ -66,7 +66,7 @@ fn open_compaction_engine(
     opts.enable_compaction = true;
     opts.memtable_size = COMPACTION_MEMTABLE_SIZE_BYTES;
     let options = opts.to_open_options_with_compaction_concurrency(compaction_concurrency);
-    let trigger = options.l0_compaction_trigger();
+    let trigger = options.derived_for_testing().l0_compaction_trigger;
     (
         Engine::open(options).expect("open compaction backpressure engine"),
         trigger,
@@ -160,7 +160,7 @@ fn run_write_phase(
                     }
 
                     match tx.commit(write_options()) {
-                        Ok(()) => {
+                        Ok(_) => {
                             if count {
                                 local_writes = local_writes.wrapping_add(WRITE_BATCH_SIZE as u64);
                                 local_transactions = local_transactions.wrapping_add(1);
@@ -559,7 +559,7 @@ fn write_time_ordered_ingest(engine: &Engine, cf_id: u32) {
                     .expect("stage time-ordered ingest value");
             }
             match transaction.commit(WriteOptions::buffered()) {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(MidgeError::WriteStall(_)) => {
                     engine
                         .wait_for_write_stall_clear(cf_id, Duration::from_secs(30))
@@ -728,7 +728,7 @@ fn tier4_compaction_write_backpressure_cloud_simulated(ctx: &mut StressContext) 
         ctx,
         "tier4_compaction_write_backpressure_cloud_simulated",
         "cloud",
-        WriteOptions::cloud_async,
+        WriteOptions::buffered,
     );
 }
 

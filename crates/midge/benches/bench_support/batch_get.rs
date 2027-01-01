@@ -18,11 +18,16 @@ pub fn run(ctx: &mut StressContext, profile: &str, builder: OpenOptionsBuilder, 
     let persistent = profile != "memory_warm";
     let options = builder
         .memory_budget(MemoryBudget::Bytes(256 * 1024 * 1024))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .unwrap();
     let mut engine = Engine::open(options.clone()).unwrap();
-    seed(&engine, options.block_size(), persistent, cold);
+    seed(
+        &engine,
+        options.derived_for_testing().block,
+        persistent,
+        cold,
+    );
     if cold {
         engine.shutdown(Duration::from_secs(30)).unwrap();
         drop(engine);
@@ -34,7 +39,7 @@ pub fn run(ctx: &mut StressContext, profile: &str, builder: OpenOptionsBuilder, 
 
 fn seed(engine: &Engine, page_bytes: usize, persistent: bool, cloud: bool) {
     let commit = if cloud {
-        WriteOptions::cloud_strict()
+        WriteOptions::strict()
     } else {
         WriteOptions::buffered()
     };

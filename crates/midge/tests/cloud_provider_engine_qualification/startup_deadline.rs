@@ -211,9 +211,9 @@ impl Fixture {
             self.directory.path(),
             CloudStorageLocation::new(self.provider.clone(), &self.prefix),
         )
-        .background_compaction(false)
-        .storage_io_timeout(IO_BUDGET)
-        .runtime_response_timeout(Duration::from_secs(30))
+        .background_compaction_for_testing(false)
+        .storage_io_timeout_for_testing(IO_BUDGET)
+        .runtime_response_timeout_for_testing(Duration::from_secs(30))
         .startup_observer_for_testing(trace);
         if let Some(budget) = budget {
             builder = builder.open_timeout(budget);
@@ -250,7 +250,7 @@ fn record_rows_and_verify(engine: &Engine) {
             )
             .unwrap();
     }
-    write.commit(WriteOptions::cloud_strict()).unwrap();
+    write.commit(WriteOptions::strict()).unwrap();
     engine.flush_cf(&cf).unwrap();
     verify_rows(engine);
 }

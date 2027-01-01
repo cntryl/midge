@@ -13,7 +13,8 @@ fn put(engine: &Engine, key: u32, options: WriteOptions) -> MidgeResult<()> {
     let family = engine.get_column_family("default").expect("default family");
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
     tx.put(key.to_be_bytes().to_vec(), b"value".to_vec(), None)?;
-    tx.commit(options)
+    tx.commit(options)?;
+    Ok(())
 }
 
 fn assert_rows(engine: &Engine, count: u32) -> MidgeResult<()> {
@@ -55,7 +56,7 @@ fn should_remove_superseded_local_metadata_when_flushes_repeat() -> MidgeResult<
 
     // Act
     for key in 0..40 {
-        put(&engine, key, WriteOptions::sync())?;
+        put(&engine, key, WriteOptions::strict())?;
         engine.flush_cf(&family)?;
     }
     let settled = settles(|| {
@@ -79,7 +80,7 @@ fn should_bound_local_files_when_a_database_restarts_between_compactions() -> Mi
     let open = || {
         Engine::open(
             OpenOptions::local(directory.path())
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     };
@@ -95,10 +96,10 @@ fn should_bound_local_files_when_a_database_restarts_between_compactions() -> Mi
     for _ in 0..4 {
         let family = engine.get_column_family("default").expect("default family");
         for key in 0..3 {
-            put(&engine, key, WriteOptions::sync())?;
+            put(&engine, key, WriteOptions::strict())?;
             engine.flush_cf(&family)?;
         }
-        put(&engine, 3, WriteOptions::sync())?;
+        put(&engine, 3, WriteOptions::strict())?;
         engine.shutdown(TIMEOUT)?;
         engine = open()?;
         let family = engine.get_column_family("default").expect("default family");
@@ -141,7 +142,7 @@ fn check_cloud(objects: &SimulatedObjectStore, delay: Duration, commits: u32) ->
 
     // Act
     for key in 0..commits {
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
         if key % 10 == 9 {
             engine.flush_cf(&family)?;
         }
@@ -242,7 +243,7 @@ fn should_read_a_complete_selection_when_the_live_writer_deletes_replaced_object
             MidgeResult::Ok(generations)
         });
         let written = (0..150).try_for_each(|key| {
-            put(&engine, key, WriteOptions::cloud_strict())?;
+            put(&engine, key, WriteOptions::strict())?;
             if key % 5 == 4 {
                 engine.flush_cf(&family)?;
             }
@@ -281,7 +282,7 @@ fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> Midge
             OpenOptions::cloud_simulated(cache, "bucket", "db")
                 .object_store_for_testing(Arc::new(objects.process()))
                 .memory_budget(MemoryBudget::Bytes(24 * 1024 * 1024))
-                .background_compaction(false)
+                .background_compaction_for_testing(false)
                 .build()?,
         )
     };
@@ -293,7 +294,7 @@ fn should_compact_cloud_tables_when_outputs_reach_the_partition_limit() -> Midge
         for key in (batch..ROWS).step_by(10) {
             tx.put(key.to_be_bytes().to_vec(), value(key), None)?;
         }
-        tx.commit(WriteOptions::cloud_strict())?;
+        tx.commit(WriteOptions::strict())?;
         engine.flush_cf(&family)?;
     }
 
@@ -319,7 +320,7 @@ fn cloud_options(
 ) -> MidgeResult<OpenOptions> {
     OpenOptions::cloud_simulated(cache, "bucket", "db")
         .object_store_for_testing(std::sync::Arc::new(objects.process()))
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
 }
 
@@ -333,7 +334,7 @@ fn should_remove_superseded_cloud_metadata_when_strict_commits_run_without_a_flu
 
     // Act: nothing flushes, so the view installed at open stays pinned.
     for key in 0..120 {
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
     }
     let settled = settles(|| {
         let names = objects.keys();
@@ -387,7 +388,7 @@ fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> Mid
     };
     let mut engine = open(source.join("cache"))?;
     for key in 0..10 {
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
     }
     let (paused, pause) = mpsc::channel();
     let (resume, resumed) = mpsc::channel::<()>();
@@ -407,7 +408,7 @@ fn should_complete_a_cloud_backup_when_later_commits_retire_its_history() -> Mid
         pause.recv_timeout(TIMEOUT).expect("copy started");
         let captured = objects_under(&source, "HISTORY-");
         for key in 10..50 {
-            put(&engine, key, WriteOptions::cloud_strict())?;
+            put(&engine, key, WriteOptions::strict())?;
         }
         let swept = settles(|| !captured.is_subset(&objects_under(&source, "HISTORY-")));
         assert!(swept, "no sweep while the copy was paused");
@@ -436,8 +437,8 @@ fn leased(cache: &std::path::Path, clock: &SimulatedClock) -> cntryl_midge::Open
     OpenOptions::cloud_simulated(cache, "bucket", "db")
         .lease_clock_for_testing(std::sync::Arc::new(clock.clone()))
         .lease_ttl(LEASE)
-        .lease_clock_skew_tolerance(Duration::from_millis(100))
-        .background_compaction(false)
+        .lease_clock_skew_tolerance_for_testing(Duration::from_millis(100))
+        .background_compaction_for_testing(false)
 }
 
 fn open_writer(
@@ -475,7 +476,7 @@ fn crash_after(
     let process = objects.process();
     let mut engine = open_writer(cache, &process, clock)?;
     for key in 0..commits {
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
     }
     process.process_crash();
     let _ = engine.shutdown(Duration::from_millis(200));
@@ -497,7 +498,7 @@ fn should_delete_a_crashed_writers_wal_segments_when_the_successor_flushes_them(
     // Act
     let mut engine = open_writer(&directory.path().join("second"), &objects.process(), &clock)?;
     for key in 5..8 {
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
         flush_default(&engine)?;
     }
     let deleted = settles(|| {
@@ -522,14 +523,14 @@ fn should_fence_a_replaced_writers_reads_when_the_successor_deletes_its_wal() ->
     let clock = SimulatedClock::new();
     let mut first = open_writer(&directory.path().join("first"), &objects.process(), &clock)?;
     for key in 0..5 {
-        put(&first, key, WriteOptions::cloud_strict())?;
+        put(&first, key, WriteOptions::strict())?;
     }
     let inherited = keys_under(&objects, "wal/0");
     clock.advance(LEASE * 2);
 
     // Act
     let mut second = open_writer(&directory.path().join("second"), &objects.process(), &clock)?;
-    put(&second, 5, WriteOptions::cloud_strict())?;
+    put(&second, 5, WriteOptions::strict())?;
     flush_default(&second)?;
     let deleted = settles(|| {
         let live = objects.keys();
@@ -548,7 +549,7 @@ fn should_fence_a_replaced_writers_reads_when_the_successor_deletes_its_wal() ->
 }
 
 fn put_and_flush(engine: &Engine, key: u32) -> MidgeResult<()> {
-    put(engine, key, WriteOptions::cloud_strict())?;
+    put(engine, key, WriteOptions::strict())?;
     flush_default(engine)
 }
 
@@ -606,7 +607,7 @@ fn should_delete_inherited_selection_metadata_when_each_successor_replaces_it() 
     let open = |cache: &str| open_writer(&directory.path().join(cache), &objects.process(), &clock);
     let mut engine = open("first")?;
     put_and_flush(&engine, 0)?;
-    put(&engine, 1, WriteOptions::cloud_strict())?;
+    put(&engine, 1, WriteOptions::strict())?;
     engine.shutdown(TIMEOUT)?;
 
     // Act: one successor reuses the cache and one starts fresh.
@@ -626,7 +627,7 @@ fn should_delete_inherited_selection_metadata_when_each_successor_replaces_it() 
             .filter(|name| objects.keys().contains(name))
             .collect();
         assert!(deleted, "cache {cache} left {left:#?}");
-        put(&engine, key + 1, WriteOptions::cloud_strict())?;
+        put(&engine, key + 1, WriteOptions::strict())?;
         engine.shutdown(TIMEOUT)?;
     }
 
@@ -649,7 +650,7 @@ fn should_report_a_fenced_writer_when_its_backup_loses_files_after_its_lease_lap
     let clock = SimulatedClock::new();
     let mut engine = Engine::open(leased(&source, &clock).build()?)?;
     for key in 0..5 {
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
     }
     let captured = objects_under(&source, "cloud_store/wal/0");
     assert!(!captured.is_empty(), "no WAL objects to capture");
@@ -685,11 +686,11 @@ fn reads_per_strict_commit(prefix: &str) -> MidgeResult<Vec<usize>> {
     let directory = tempfile::tempdir()?;
     let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let mut engine = Engine::open(cloud_options(directory.path(), &objects)?)?;
-    put(&engine, 0, WriteOptions::cloud_strict())?;
+    put(&engine, 0, WriteOptions::strict())?;
     let mut counts = Vec::new();
     for key in 1..6 {
         let before = objects.trace().len();
-        put(&engine, key, WriteOptions::cloud_strict())?;
+        put(&engine, key, WriteOptions::strict())?;
         counts.push(
             objects.trace()[before..]
                 .iter()

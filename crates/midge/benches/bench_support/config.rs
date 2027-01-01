@@ -89,7 +89,7 @@ impl MidgeOptions {
     }
 
     #[must_use]
-    pub fn with_simulated_cloud_local_storage_budget(mut self, bytes: u64) -> Self {
+    pub fn local_storage_budget(mut self, bytes: u64) -> Self {
         let overrides = self
             .simulated_cloud_overrides
             .get_or_insert_with(SimulatedCloudOverrides::default);
@@ -159,32 +159,30 @@ impl MidgeOptions {
         // Apply user-specified high-level knobs
         open_opts = open_opts
             .memory_budget(cntryl_midge::MemoryBudget::Auto)
-            .workload(cntryl_midge::WorkloadProfile::default())
             .goal(cntryl_midge::Goal::default())
-            .background_compaction(self.enable_compaction)
-            .compaction_concurrency(workers)
+            .background_compaction_for_testing(self.enable_compaction)
+            .compaction_concurrency_for_testing(workers)
             .with_memtable_size_limit(self.memtable_size)
-            .with_memtable_flush_threshold(self.memtable_size);
+            .memtable_flush_threshold_for_testing(self.memtable_size);
 
         if let Some(bytes) = self.memory_budget {
-            open_opts = open_opts.transaction_memory_pool_size(bytes);
+            open_opts = open_opts.transaction_memory_pool_size_for_testing(bytes);
         }
 
         if let Some(policy) = self.cloud_write_policy.clone() {
-            open_opts = open_opts.cloud_write_policy(policy);
+            open_opts = open_opts.cloud_write_policy_for_testing(policy);
         }
         if let Some(local_storage_budget_bytes) = self
             .simulated_cloud_overrides
             .as_ref()
             .and_then(|overrides| overrides.local_storage_budget_bytes)
         {
-            open_opts =
-                open_opts.with_simulated_cloud_local_storage_budget(local_storage_budget_bytes);
+            open_opts = open_opts.local_storage_budget(local_storage_budget_bytes);
         }
 
         #[cfg(feature = "candidate-write-backpressure-bench")]
         if let Some(config) = self.write_backpressure.clone() {
-            open_opts = open_opts.write_backpressure(config);
+            open_opts = open_opts.write_backpressure_for_testing(config);
         }
 
         open_opts
@@ -244,7 +242,7 @@ pub fn memory_opts() -> MidgeOptions {
 #[must_use]
 pub fn measured_write_options(opts: &MidgeOptions) -> cntryl_midge::WriteOptions {
     match &opts.storage_mode {
-        StorageMode::CloudBacked { .. } => cntryl_midge::WriteOptions::cloud_async(),
+        StorageMode::CloudBacked { .. } => cntryl_midge::WriteOptions::buffered(),
         StorageMode::Memory | StorageMode::LocalDisk { .. } => {
             cntryl_midge::WriteOptions::buffered()
         }

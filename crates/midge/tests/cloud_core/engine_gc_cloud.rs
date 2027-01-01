@@ -13,7 +13,7 @@ fn should_reopen_compacted_cloud_data_when_retired_inputs_are_missing() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let db_path = temp_dir.path();
     let options = OpenOptions::cloud_simulated(db_path, "test-bucket", "gc-orphan-objects")
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("build simulated cloud options");
     let mut engine = Engine::open(options.clone()).expect("open simulated cloud engine");
@@ -35,7 +35,7 @@ fn should_reopen_compacted_cloud_data_when_retired_inputs_are_missing() {
             )
             .expect("put");
         }
-        tx.commit(WriteOptions::cloud_async()).expect("commit");
+        tx.commit(WriteOptions::buffered()).expect("commit");
         engine.flush_cf(&cf).expect("flush batch");
     }
 
@@ -113,7 +113,7 @@ fn should_not_collect_cloud_objects_referenced_by_manifest() {
             tx.put(key.as_bytes().to_vec(), b"value".to_vec(), None)
                 .expect("stage referenced value");
         }
-        tx.commit(WriteOptions::cloud_strict()).expect("commit");
+        tx.commit(WriteOptions::strict()).expect("commit");
         engine.flush_cf(&cf).expect("flush");
 
         // Act: exercise genuine cloud compaction/GC on another family.
@@ -125,7 +125,7 @@ fn should_not_collect_cloud_objects_referenced_by_manifest() {
             write
                 .put(b"churn".to_vec(), vec![generation], None)
                 .unwrap();
-            write.commit(WriteOptions::cloud_strict()).unwrap();
+            write.commit(WriteOptions::strict()).unwrap();
             engine.flush_cf(&churn).unwrap();
         }
         engine.compact_all().expect("run cloud compaction and GC");

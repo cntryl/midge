@@ -22,7 +22,7 @@ impl ReadAmpFixture {
     pub fn new() -> Self {
         let directory = TempDir::new().expect("create read amplification database directory");
         let options = OpenOptions::local(directory.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .expect("build read amplification options");
         let engine = Engine::open(options).expect("open read amplification database");

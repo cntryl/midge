@@ -103,7 +103,7 @@ fn should_measure_allocations_per_public_strict_commit_for_raw_four_kib_values()
         .put(warmup_key, warmup_value, None)
         .expect("stage warmup value");
     warmup
-        .commit(WriteOptions::sync())
+        .commit(WriteOptions::strict())
         .expect("commit warmup value");
 
     let entries: Vec<_> = (0..MEASURED_COMMITS)
@@ -125,7 +125,7 @@ fn should_measure_allocations_per_public_strict_commit_for_raw_four_kib_values()
                 .put(key.clone(), value.clone(), None)
                 .expect("stage measured value");
             transaction
-                .commit(WriteOptions::sync())
+                .commit(WriteOptions::strict())
                 .expect("commit measured value");
         }
     });

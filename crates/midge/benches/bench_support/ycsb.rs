@@ -894,7 +894,8 @@ fn load_initial_range(
                     let id = usize_to_u64(index);
                     tx.put(make_key(id).to_vec(), vec![fill_byte(id); value_size], None)?;
                 }
-                tx.commit(WriteOptions::best_effort())
+                tx.commit(WriteOptions::best_effort())?;
+                Ok(())
             },
             |timeout| engine.wait_for_write_stall_clear(cf_id, timeout),
             Duration::from_secs(30),
@@ -1020,14 +1021,14 @@ pub fn deterministic_u64(seed: u64, client_id: usize, op_index: u64, draw_index:
 /// # Errors
 /// Returns any non-`WriteStall` engine error from `op`, or any error returned
 /// while waiting for backpressure to clear.
-pub fn retry_write_stall<F>(
+pub fn retry_write_stall<T, F>(
     engine: &Engine,
     cf_id: cntryl_midge::ColumnFamilyId,
     stop: &AtomicBool,
     mut op: F,
 ) -> MidgeResult<()>
 where
-    F: FnMut() -> MidgeResult<()>,
+    F: FnMut() -> MidgeResult<T>,
 {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -1036,7 +1037,7 @@ where
         }
 
         match op() {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(MidgeError::WriteStall(_)) => {
                 // Block waiting for stall to clear, but use a timeout so we can
                 // observe stop and avoid hanging on pathological stalls.
@@ -1066,14 +1067,14 @@ thread_local! {
 /// # Errors
 /// Returns any non-`WriteStall` engine error from `op`, or any error returned
 /// while waiting for backpressure to clear.
-pub fn retry_write_stall_observed<F>(
+pub fn retry_write_stall_observed<T, F>(
     engine: &Engine,
     cf_id: cntryl_midge::ColumnFamilyId,
     stop: &AtomicBool,
     mut op: F,
 ) -> MidgeResult<bool>
 where
-    F: FnMut() -> MidgeResult<()>,
+    F: FnMut() -> MidgeResult<T>,
 {
     let mut retrying = false;
     loop {
@@ -1085,7 +1086,7 @@ where
             WRITE_RETRIES.set(WRITE_RETRIES.get().saturating_add(1));
         }
         match op() {
-            Ok(()) => return Ok(true),
+            Ok(_) => return Ok(true),
             Err(MidgeError::WriteStall(_)) => {
                 retrying = true;
                 while !stop.load(Ordering::Acquire) {

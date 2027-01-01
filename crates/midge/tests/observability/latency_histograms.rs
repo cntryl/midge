@@ -59,14 +59,14 @@ fn should_populate_every_exercised_histogram_given_local_workload_when_metrics_r
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
     .unwrap();
     let cf = engine.create_column_family("latency").unwrap();
     let fresh = engine.metrics().get_runtime_metrics().unwrap().latency;
-    assert_eq!(fresh.commit_sync.count, 0);
+    assert_eq!(fresh.commit_strict.count, 0);
     assert_eq!(fresh.point_read.count, 0);
     assert_eq!(fresh.flush.count, 0);
 
@@ -78,7 +78,7 @@ fn should_populate_every_exercised_histogram_given_local_workload_when_metrics_r
             .unwrap();
         tx.put(i.to_be_bytes().to_vec(), b"sync".to_vec(), None)
             .unwrap();
-        tx.commit(WriteOptions::sync()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
     }
     for i in 20_u32..40 {
         let mut tx = engine
@@ -101,11 +101,9 @@ fn should_populate_every_exercised_histogram_given_local_workload_when_metrics_r
     // Assert: exact histograms count exactly what ran, the sampled point-read
     // histogram saw a bounded sample of the 40 reads, the histograms not
     // exercised stay empty, and percentiles are ordered.
-    assert_populated("commit_sync", &after.commit_sync, 20);
+    assert_populated("commit_strict", &after.commit_strict, 20);
     assert_populated("commit_buffered", &after.commit_buffered, 20);
     assert_eq!(after.commit_best_effort.count, 0);
-    assert_eq!(after.commit_cloud_async.count, 0);
-    assert_eq!(after.commit_cloud_strict.count, 0);
     assert!(
         (1..=40).contains(&after.point_read.count),
         "40 reads sampled one in sixteen: {:?}",
@@ -131,7 +129,7 @@ fn should_record_one_compaction_duration_per_compaction_given_overlapping_ssts_w
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(
         OpenOptions::local(dir.path())
-            .background_compaction(false)
+            .background_compaction_for_testing(false)
             .build()
             .unwrap(),
     )
@@ -149,7 +147,7 @@ fn should_record_one_compaction_duration_per_compaction_given_overlapping_ssts_w
             )
             .unwrap();
         }
-        tx.commit(WriteOptions::sync()).unwrap();
+        tx.commit(WriteOptions::strict()).unwrap();
         engine.flush_cf(&cf).unwrap();
     }
     let before = engine.metrics().get_runtime_metrics().unwrap();

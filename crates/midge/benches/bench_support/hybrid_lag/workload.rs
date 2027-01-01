@@ -43,7 +43,7 @@ pub(super) fn commit_value(
             tx.put(key.clone(), value.clone(), None)
                 .expect("put hybrid lag value");
         }
-        match tx.commit_with_sequence(mode.write_options()) {
+        match tx.commit(mode.write_options()) {
             Ok(sequence) => return (sequence, stalls),
             Err(cntryl_midge::MidgeError::WriteStall(_)) => {
                 stalls += 1;

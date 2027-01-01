@@ -34,11 +34,7 @@ fn should_invalidate_cloud_reads_when_monotonic_lease_expires_before_notificatio
         let mut seed = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
         seed.put(b"a".to_vec(), b"one".to_vec(), None)?;
         seed.put(b"b".to_vec(), b"two".to_vec(), None)?;
-        seed.commit(if cloud {
-            WriteOptions::cloud_strict()
-        } else {
-            WriteOptions::sync()
-        })?;
+        seed.commit(WriteOptions::strict())?;
         let active = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
         engine.flush_cf(&cf)?;
         let frozen = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
@@ -123,7 +119,7 @@ fn should_fence_scan_instead_of_ending_range_when_authority_expires_after_last_r
     let mut seed = engine.begin_tx(cf.id(), TransactionMode::ReadWrite)?;
     seed.put(b"a".to_vec(), b"one".to_vec(), None)?;
     seed.put(b"b".to_vec(), b"two".to_vec(), None)?;
-    seed.commit(WriteOptions::cloud_strict())?;
+    seed.commit(WriteOptions::strict())?;
     let active = engine.begin_tx(cf.id(), TransactionMode::ReadOnly)?;
     let mut limited = active.scan(&Query::new().limit(1))?;
     assert_eq!(limited.next().unwrap()?.0.as_ref(), b"a");
@@ -177,11 +173,7 @@ fn should_preserve_read_authority_after_wal_io_fence_with_live_lease() -> MidgeR
         };
         let engine = Engine::open(options)?;
         let family = engine.get_column_family("default").unwrap();
-        let policy = if cloud {
-            WriteOptions::cloud_strict()
-        } else {
-            WriteOptions::sync()
-        };
+        let policy = WriteOptions::strict();
         let mut seed = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
         seed.put(b"retained".to_vec(), b"value".to_vec(), None)?;
         seed.commit(policy)?;

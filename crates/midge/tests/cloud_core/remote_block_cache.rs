@@ -47,7 +47,7 @@ fn provider_options(cache: &Path, store: &SimulatedObjectStore) -> OpenOptions {
     .object_store_for_testing(Arc::new(store.process()))
     // About 1 MiB of block cache under 4 MiB of published data.
     .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .expect("provider options")
 }
@@ -66,8 +66,7 @@ fn cold_engine(dir: &Path, store: &SimulatedObjectStore) -> Engine {
                 let global = sst * KEYS_PER_SST + chunk * KEYS_PER_COMMIT + index;
                 tx.put(key(global), value(global), None).expect("put");
             }
-            tx.commit(WriteOptions::cloud_strict())
-                .expect("cloud commit");
+            tx.commit(WriteOptions::strict()).expect("cloud commit");
         }
         engine.flush_cf(&cf).expect("flush");
     }
@@ -257,7 +256,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         .object_store_for_testing(Arc::new(store.process()))
         .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
         .local_storage_budget(LOCAL_BUDGET)
-        .background_compaction(false)
+        .background_compaction_for_testing(false)
         .build()
         .expect("provider options")
     };
@@ -273,8 +272,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
                 for index in first + offset..first + offset + KEYS_PER_COMMIT {
                     tx.put(key(index), value(index), None).expect("put");
                 }
-                tx.commit(WriteOptions::cloud_strict())
-                    .expect("cloud commit");
+                tx.commit(WriteOptions::strict()).expect("cloud commit");
             }
             engine.flush_cf(&cf).expect("flush");
         }
@@ -304,7 +302,7 @@ fn should_bound_cache_bytes_to_its_share_given_small_local_budget_when_working_s
         .begin_tx(cf.id(), TransactionMode::ReadWrite)
         .expect("write transaction");
     tx.put(key(usize::MAX / 2), value(7), None).expect("put");
-    tx.commit(WriteOptions::cloud_strict())
+    tx.commit(WriteOptions::strict())
         .expect("commit with a full cache");
     engine.flush_cf(&cf).expect("flush with a full cache");
 
@@ -358,7 +356,7 @@ fn should_preserve_the_local_copy_when_remote_sst_damage_is_detected() {
     )
     .object_store_for_testing(Arc::new(store.process()))
     .memory_budget(MemoryBudget::Bytes(8 * 1024 * 1024))
-    .background_compaction(false)
+    .background_compaction_for_testing(false)
     .build()
     .expect("strict options");
 
