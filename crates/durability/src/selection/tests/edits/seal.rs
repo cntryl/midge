@@ -223,3 +223,25 @@ fn should_not_sync_the_old_segment_when_root_already_covers_it() {
     assert_eq!(sealed.through, selected.through);
     assert_eq!(rows_after_power_loss(&device, None), [2]);
 }
+
+#[test]
+fn should_report_the_next_segment_once_a_seal_is_submitted() {
+    // Arrange: creating the next segment takes a while.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let device = CrashDevice::new();
+    let writer = writer(&device);
+    append_one(writer.as_ref(), 1);
+    let selected = writer.selected_prefix().unwrap();
+    let old_position = writer.current_pos();
+    fail::cfg("midge::wal::before_replacement_writer", "sleep(100)").unwrap();
+
+    // Act: the caller checks its next append against this position.
+    let sealing = writer.submit_overlapped_seal(selected, TIMEOUT).unwrap();
+    let (position, records) = (writer.current_pos(), writer.tail().record_count);
+    let sealed = sealing.recv_timeout(WATCHDOG).unwrap().unwrap();
+    fail::remove("midge::wal::before_replacement_writer");
+
+    // Assert
+    assert_ne!(position, old_position);
+    assert_eq!((position, records), (sealed.end_offset, 0));
+}

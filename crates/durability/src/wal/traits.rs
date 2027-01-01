@@ -311,13 +311,14 @@ pub trait WalWriter: Send + Sync {
 
     /// Like `rotate_selected`, but appends move to the next segment at once and
     /// proceed while the old one is sealed. The seal covers every append so
-    /// far, synced or not. The writer reports the old selection until
+    /// far, synced or not. On return, position and tail describe the next
+    /// segment, and the writer reports the old selection until
     /// `claim_overlapped_sync`.
     ///
     /// # Errors
     ///
-    /// Refuses a writer that cannot overlap. The receipt carries `Busy` when
-    /// the open segment stays writable; any other failure fences the writer.
+    /// Refuses a writer that cannot overlap. `Busy` leaves the open segment
+    /// writable; any other failure, here or in the receipt, fences the writer.
     fn submit_overlapped_seal(
         &self,
         _expected: SelectedWalPrefix,

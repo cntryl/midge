@@ -192,6 +192,7 @@ enum Request {
     OverlappedSeal {
         expected: SelectedWalPrefix,
         effect: PendingWriterEffect,
+        switched: Sender<MidgeResult<()>>,
         response: Sender<MidgeResult<SelectedWalPrefix>>,
     },
 }
@@ -517,8 +518,9 @@ impl Worker {
             Request::OverlappedSeal {
                 expected,
                 effect,
+                switched,
                 response,
-            } => self.seal_overlapped(effect, expected, response),
+            } => self.seal_overlapped(effect, expected, &switched, response),
         }
     }
 }

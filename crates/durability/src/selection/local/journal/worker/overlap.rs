@@ -164,6 +164,7 @@ impl Worker {
         &mut self,
         effect: PendingWriterEffect,
         expected: SelectedWalPrefix,
+        switched: &Sender<MidgeResult<()>>,
         response: Sender<MidgeResult<SelectedWalPrefix>>,
     ) -> bool {
         match self.submit_seal(effect, expected) {
@@ -171,16 +172,17 @@ impl Worker {
                 if let Some(overlap) = &mut self.overlap {
                     overlap.in_flight = Some(InFlight::Seal { previous, response });
                 }
+                let _ = switched.send(Ok(()));
                 false
             }
             // Nothing changed yet: the open segment stays writable.
             Err(error @ MidgeError::Busy(_)) => {
-                let _ = response.send(Err(error));
+                let _ = switched.send(Err(error));
                 false
             }
             Err(error) => {
                 self.progress.lock().stopped = true;
-                let _ = response.send(Err(error));
+                let _ = switched.send(Err(error));
                 true
             }
         }
@@ -336,8 +338,9 @@ impl JournalWriter {
         ))
     }
 
-    /// Seal the open segment beside later appends. The receipt arrives once
-    /// ROOT names the next segment.
+    /// Seal the open segment beside later appends. Returns once appends go to
+    /// the next segment, because the caller checks each append against this
+    /// writer's position. The receipt arrives once ROOT names that segment.
     pub(super) fn overlapped_seal(
         &self,
         expected: SelectedWalPrefix,
@@ -349,12 +352,17 @@ impl JournalWriter {
             root.is_none(),
             "an overlapped seal must not leave a caller root"
         );
+        let (switched, switch) = bounded(1);
         let (response, receiver) = bounded(1);
         self.enqueue(Request::OverlappedSeal {
             expected,
             effect,
+            switched,
             response,
         })?;
+        switch.recv_timeout(timeout).map_err(|_| {
+            MidgeError::OutcomeUnknown("WAL segment switch did not finish".into())
+        })??;
         Ok(receiver)
     }
 }

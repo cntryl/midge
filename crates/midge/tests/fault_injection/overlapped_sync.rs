@@ -575,3 +575,47 @@ fn should_shut_down_promptly_when_a_flush_loses_its_seal() {
         ["seed"]
     );
 }
+
+#[test]
+fn should_accept_every_commit_when_flushes_switch_segments_under_steady_writes() {
+    // Arrange: a slow switch leaves time for commits to arrive during it.
+    const SWITCH: &str = "midge::wal::before_replacement_writer";
+    let _failpoints = failpoints();
+    let database = Database::new();
+    let engine = database.open();
+    let family = engine.get_column_family("default").expect("default");
+    commit(&engine, "seed", 8, WriteOptions::sync()).expect("seed");
+    fail::cfg(SWITCH, "sleep(50)").expect("slow the switch");
+
+    // Act
+    let commits = std::thread::scope(|threads| {
+        let flushes = threads.spawn(|| {
+            (0..3).try_for_each(|round| {
+                commit(
+                    &engine,
+                    &format!("round-{round}"),
+                    8,
+                    WriteOptions::buffered(),
+                )?;
+                engine.flush_cf(&family)
+            })
+        });
+        let mut commits = Vec::new();
+        while !flushes.is_finished() {
+            let key = format!("steady-{}", commits.len());
+            commits.push((commit(&engine, &key, 8, WriteOptions::buffered()), key));
+        }
+        flushes.join().expect("flush thread").expect("flushes");
+        commits
+    });
+    fail::remove(SWITCH);
+    commit(&engine, "last", 8, WriteOptions::sync()).expect("strict commit");
+
+    // Assert
+    let keys: Vec<&str> = commits.iter().map(|(_, key)| key.as_str()).collect();
+    for (result, key) in &commits {
+        assert!(result.is_ok(), "{key}: {result:?}");
+    }
+    let image = database.power_loss(None);
+    assert_eq!(database.recovered_keys(&image, &keys), keys);
+}

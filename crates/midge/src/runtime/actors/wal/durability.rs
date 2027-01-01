@@ -388,6 +388,8 @@ impl WalActor {
                 receipt.end_offset = None;
                 Ok((pending, receipt))
             }
+            // Nothing changed: the open segment stays writable.
+            Err(error @ MidgeError::Busy(_)) => Err(error),
             Err(error) => {
                 self.fail_sync(state, &error);
                 Err(error)
