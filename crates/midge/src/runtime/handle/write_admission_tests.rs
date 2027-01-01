@@ -28,6 +28,7 @@ fn should_never_submit_after_deadline_expires_during_caller_slowdown() {
         durability_policy: None,
         start_sequence: None,
         conflict_policy: cntryl_midge_core::types::ConflictPolicy::LastWriteWins,
+        admission_timeout: None,
     };
 
     // Act

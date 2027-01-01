@@ -1,6 +1,7 @@
 //! Runtime request handle and synchronous request APIs.
 
 use super::lifecycle::{ShutdownState, ShutdownTerminal};
+use super::pending_commit::{PendingCommit, SubmittedSlot};
 use super::{
     next_request_id, snapshot_cache, snapshot_pins, ResponseRouter, RuntimeLifecycle,
     RuntimeLifecycleState, RuntimeMsg, RuntimeResponse, RuntimeTransactionGuard,
@@ -53,6 +54,15 @@ pub struct RuntimeHandle {
     pub(super) read_authority: Option<CloudReadLease>,
     pub(crate) lifecycle: Arc<RuntimeLifecycle>,
     pub(super) runtime_response_timeout: Duration,
+}
+
+/// A commit the runtime took, and where its response arrives.
+pub(crate) struct SentCommit {
+    pub(crate) response_rx: crossbeam::channel::Receiver<RuntimeResponse>,
+    request_id: u64,
+    kind: &'static str,
+    deadline: OperationDeadline,
+    pub(crate) has_writes: bool,
 }
 
 impl RuntimeHandle {
@@ -457,6 +467,10 @@ impl RuntimeHandle {
         self.lifecycle.begin_shutdown();
         let active_transactions = self.lifecycle.active_transaction_count();
         if active_transactions != 0 {
+            // Commits that wait for room are among them; answer those now.
+            let _ = self
+                .msg_tx
+                .send_timeout(RuntimeMsg::RefuseParkedCommits, deadline.remaining());
             return Err(MidgeError::Busy(format!(
                 "{active_transactions} transaction(s) are still active"
             )));
@@ -671,20 +685,37 @@ impl RuntimeHandle {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn send_apply_transaction_and_wait(
         &self,
         request_id: u64,
         submission: TransactionSubmission,
     ) -> MidgeResult<RuntimeResponse> {
+        self.wait_commit(&self.send_apply_transaction(request_id, submission, None)?)
+    }
+
+    pub(crate) fn submitted_slot(&self) -> Option<SubmittedSlot> {
+        self.router.submitted_slot()
+    }
+
+    pub(crate) fn send_apply_transaction(
+        &self,
+        request_id: u64,
+        submission: TransactionSubmission,
+        commit: Option<PendingCommit>,
+    ) -> MidgeResult<SentCommit> {
         let started = std::time::Instant::now();
-        let deadline = OperationDeadline::from_start(started, self.runtime_response_timeout);
-        self.slow_write_admission(
-            submission
-                .ops
-                .iter()
-                .map(super::transaction_spill::op_cf_id),
-            &deadline,
-        )?;
+        let (deadline, admission) = self.commit_deadlines(started, submission.admission_timeout);
+        // A submitted commit never makes its caller sleep.
+        if !commit.as_ref().is_some_and(PendingCommit::is_submitted) {
+            self.slow_write_admission(
+                submission
+                    .ops
+                    .iter()
+                    .map(super::transaction_spill::op_cf_id),
+                &deadline,
+            )?;
+        }
         let has_writes = !submission.ops.is_empty();
         #[cfg(feature = "otel")]
         let caller_span = submission.ops.first().map_or_else(
@@ -708,17 +739,19 @@ impl RuntimeHandle {
             response_tx: None,
             caller_span,
         };
-        self.submit_transaction(message, started, deadline, has_writes)
+        self.submit_transaction(message, started, deadline, admission, has_writes, commit)
     }
 
-    pub(crate) fn send_spilled_transaction_and_wait(
+    pub(crate) fn send_spilled_transaction(
         &self,
         request_id: u64,
         submission: SpilledTransactionSubmission,
-    ) -> MidgeResult<RuntimeResponse> {
+        commit: Option<PendingCommit>,
+    ) -> MidgeResult<SentCommit> {
         let started = std::time::Instant::now();
-        let deadline = OperationDeadline::from_start(started, self.runtime_response_timeout);
-        if self.write_admission.enabled() {
+        let (deadline, admission) = self.commit_deadlines(started, submission.admission_timeout);
+        let submitted = commit.as_ref().is_some_and(PendingCommit::is_submitted);
+        if self.write_admission.enabled() && !submitted {
             self.slow_write_admission(submission.source.touched_cf_ids()?, &deadline)?;
         }
         let has_writes = !submission.source.is_empty();
@@ -732,7 +765,115 @@ impl RuntimeHandle {
             response_tx: None,
             caller_span: submission.caller_span,
         };
-        self.submit_transaction(message, started, deadline, has_writes)
+        self.submit_transaction(message, started, deadline, admission, has_writes, commit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_spilled_transaction_and_wait(
+        &self,
+        request_id: u64,
+        submission: SpilledTransactionSubmission,
+    ) -> MidgeResult<RuntimeResponse> {
+        self.wait_commit(&self.send_spilled_transaction(request_id, submission, None)?)
+    }
+
+    /// Sync the local WAL for a commit without writes, answered later.
+    pub(crate) fn send_commit_sync(
+        &self,
+        request_id: u64,
+        commit: PendingCommit,
+    ) -> MidgeResult<SentCommit> {
+        let started = std::time::Instant::now();
+        let (deadline, _) = self.commit_deadlines(started, None);
+        let message = RuntimeMsg::WalSync { request_id };
+        self.submit_transaction(message, started, deadline, None, false, Some(commit))
+    }
+
+    /// Wait for a commit's response. A commit that times out stays in the
+    /// engine.
+    pub(crate) fn wait_commit(&self, sent: &SentCommit) -> MidgeResult<RuntimeResponse> {
+        use crossbeam::channel::RecvTimeoutError;
+        let closed = || MidgeError::Internal("Response channel closed".to_string());
+        let budget = sent.deadline.remaining();
+        let mut deadline = sent.deadline;
+        loop {
+            match sent.response_rx.recv_timeout(deadline.remaining()) {
+                Ok(response) => return Ok(response),
+                Err(RecvTimeoutError::Disconnected) => return Err(closed()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            // The confirmation that follows application has its own time.
+            match self.router.confirmation_deadline(sent.request_id) {
+                Some(later) if !later.is_expired() => deadline = later,
+                _ => break,
+            }
+        }
+        if self.router.abandon(sent.request_id, budget) {
+            return Err(cntryl_midge_core::common::error::classify_commit_error(
+                Self::response_timeout_error(sent.kind, sent.request_id, budget),
+                !sent.has_writes,
+            ));
+        }
+        // The response is already on its way.
+        sent.response_rx.recv().map_err(|_| closed())
+    }
+
+    /// When a commit's response is due, and until when it may wait for room.
+    /// A commit that may wait gets the response budget on top of the wait, so
+    /// that a refusal at its admission deadline still reaches it.
+    fn commit_deadlines(
+        &self,
+        started: std::time::Instant,
+        admission_timeout: Option<Duration>,
+    ) -> (OperationDeadline, Option<OperationDeadline>) {
+        let budget = admission_timeout.map_or(self.runtime_response_timeout, |timeout| {
+            timeout.saturating_add(self.runtime_response_timeout)
+        });
+        (
+            OperationDeadline::from_start(started, budget),
+            admission_timeout.map(|timeout| OperationDeadline::from_start(started, timeout)),
+        )
+    }
+
+    /// Queue a commit. A full queue refuses one that did not ask to wait, and
+    /// holds the others until their admission deadline.
+    fn queue_commit(
+        &self,
+        mut message: RuntimeMsg,
+        admission: Option<OperationDeadline>,
+    ) -> MidgeResult<()> {
+        const SEND_SLICE: Duration = Duration::from_millis(100);
+        loop {
+            // Shutdown waits for this guard, so hold it for one slice only.
+            let guard = self.lifecycle.begin_submission()?;
+            let wait = admission.map_or(Duration::ZERO, |deadline| {
+                deadline.remaining().min(SEND_SLICE)
+            });
+            let sent = if wait.is_zero() {
+                self.msg_tx.try_send(message)
+            } else {
+                self.msg_tx
+                    .send_timeout(message, wait)
+                    .map_err(|error| match error {
+                        crossbeam::channel::SendTimeoutError::Timeout(unsent) => {
+                            crossbeam::channel::TrySendError::Full(unsent)
+                        }
+                        crossbeam::channel::SendTimeoutError::Disconnected(unsent) => {
+                            crossbeam::channel::TrySendError::Disconnected(unsent)
+                        }
+                    })
+            };
+            drop(guard);
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(crossbeam::channel::TrySendError::Full(unsent))
+                    if admission.is_some_and(|deadline| !deadline.is_expired()) =>
+                {
+                    message = unsent;
+                }
+                Err(error) => return Err(self.map_submission_error(error)),
+            }
+        }
     }
 
     /// A refused submission has no effects. Once the queue accepts it, the
@@ -742,29 +883,39 @@ impl RuntimeHandle {
         message: RuntimeMsg,
         started: std::time::Instant,
         deadline: OperationDeadline,
+        admission: Option<OperationDeadline>,
         has_writes: bool,
-    ) -> MidgeResult<RuntimeResponse> {
+        commit: Option<PendingCommit>,
+    ) -> MidgeResult<SentCommit> {
         let request_id = message.request_id().ok_or_else(|| {
             MidgeError::Internal("transaction submission missing request ID".into())
         })?;
         let kind = message.kind_name();
-        let submission_guard = self.lifecycle.begin_submission()?;
         let response_rx = self
             .router
             .register_with_deadline(request_id, kind, started, deadline);
-        if let Err(error) = self.msg_tx.try_send(message) {
-            self.router.cancel(request_id);
-            return Err(self.map_submission_error(error));
+        if let Some(admission) = admission {
+            self.router.set_admission_deadline(request_id, admission);
         }
-        drop(submission_guard);
+        let mut wait_for_queue = admission;
+        if let Some(commit) = commit {
+            if commit.is_submitted() {
+                wait_for_queue = None;
+            }
+            self.router.set_commit(request_id, commit);
+        }
+        if let Err(error) = self.queue_commit(message, wait_for_queue) {
+            self.router.cancel(request_id);
+            return Err(error);
+        }
 
-        self.receive_routed_response(
-            &response_rx,
-            kind,
+        Ok(SentCommit {
+            response_rx,
             request_id,
-            deadline.remaining(),
+            kind,
+            deadline,
             has_writes,
-        )
+        })
     }
 
     fn slow_write_admission(
@@ -813,37 +964,6 @@ impl RuntimeHandle {
             midge.wait_ns = cntryl_midge_core::telemetry::spans::number(elapsed.as_nanos()),
         );
         result
-    }
-
-    fn receive_routed_response(
-        &self,
-        response_rx: &crossbeam::channel::Receiver<RuntimeResponse>,
-        request_kind: &'static str,
-        request_id: u64,
-        timeout: Duration,
-        has_writes: bool,
-    ) -> MidgeResult<RuntimeResponse> {
-        match response_rx.recv_timeout(timeout) {
-            Ok(response) => Ok(response),
-            Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
-                if self.router.abandon(request_id, timeout) {
-                    Err(cntryl_midge_core::common::error::classify_commit_error(
-                        Self::response_timeout_error(request_kind, request_id, timeout),
-                        !has_writes,
-                    ))
-                } else {
-                    response_rx.recv().map_err(|_| {
-                        MidgeError::Internal(
-                            "Response channel closed while transaction completion owned the request"
-                                .to_string(),
-                        )
-                    })
-                }
-            }
-            Err(crossbeam::channel::RecvTimeoutError::Disconnected) => {
-                Err(MidgeError::Internal("Response channel closed".to_string()))
-            }
-        }
     }
 
     /// Check if writes should be stalled for the given column family.
@@ -913,7 +1033,10 @@ impl RuntimeHandle {
     }
 }
 
-fn ingest_stall_error(cf_id: cntryl_midge_core::types::ColumnFamilyId, mask: u8) -> MidgeError {
+pub(crate) fn ingest_stall_error(
+    cf_id: cntryl_midge_core::types::ColumnFamilyId,
+    mask: u8,
+) -> MidgeError {
     use crate::runtime::write_admission::{
         PRESSURE_CLOUD_CAPACITY, PRESSURE_COMPACTION_DEBT, PRESSURE_L0, PRESSURE_MEMORY,
     };

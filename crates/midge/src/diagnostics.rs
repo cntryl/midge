@@ -1,7 +1,6 @@
 //! Internal diagnostics hooks used by tests and benchmarks.
 
 use crossbeam::queue::SegQueue;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -414,21 +413,6 @@ pub struct TransactionCommitTimingSample {
     pub succeeded: bool,
 }
 
-/// Internal per-thread submit timing accumulated while one transaction commits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TransactionSubmitTimingSample {
-    pub(crate) runtime_apply: u64,
-}
-
-impl TransactionSubmitTimingSample {
-    const ZERO: Self = Self { runtime_apply: 0 };
-}
-
-thread_local! {
-    static CURRENT_TRANSACTION_SUBMIT_TIMING: Cell<TransactionSubmitTimingSample> =
-        const { Cell::new(TransactionSubmitTimingSample::ZERO) };
-}
-
 #[must_use]
 pub(crate) fn transaction_commit_timing_enabled() -> bool {
     TRANSACTION_COMMIT_TIMING_ENABLED.load(Ordering::Acquire)
@@ -446,7 +430,6 @@ pub(crate) fn record_transaction_commit_timing(sample: TransactionCommitTimingSa
 #[doc(hidden)]
 pub fn enable_transaction_commit_timing_for_benchmarks() {
     let _ = drain_transaction_commit_timings_for_benchmarks();
-    clear_current_transaction_submit_timing();
     TRANSACTION_COMMIT_TIMING_ENABLED.store(true, Ordering::Release);
 }
 
@@ -455,7 +438,6 @@ pub fn enable_transaction_commit_timing_for_benchmarks() {
 #[doc(hidden)]
 pub fn disable_transaction_commit_timing_for_benchmarks() {
     TRANSACTION_COMMIT_TIMING_ENABLED.store(false, Ordering::Release);
-    clear_current_transaction_submit_timing();
 }
 
 /// Drain collected transaction commit timing samples for benchmark crates.
@@ -471,52 +453,6 @@ pub fn drain_transaction_commit_timings_for_benchmarks() -> Vec<TransactionCommi
     samples
 }
 
-pub(crate) fn clear_current_transaction_submit_timing() {
-    if transaction_commit_timing_enabled() {
-        CURRENT_TRANSACTION_SUBMIT_TIMING
-            .with(|timing| timing.set(TransactionSubmitTimingSample::ZERO));
-    }
-}
-
-#[must_use]
-pub(crate) fn take_current_transaction_submit_timing() -> TransactionSubmitTimingSample {
-    if !transaction_commit_timing_enabled() {
-        return TransactionSubmitTimingSample::ZERO;
-    }
-
-    CURRENT_TRANSACTION_SUBMIT_TIMING.with(|timing| {
-        let sample = timing.get();
-        timing.set(TransactionSubmitTimingSample::ZERO);
-        sample
-    })
-}
-
-pub(crate) fn record_transaction_submit_runtime_apply(duration: Duration) {
-    record_current_transaction_submit_timing(|sample| {
-        sample.runtime_apply = sample
-            .runtime_apply
-            .saturating_add(duration_as_nanos(duration));
-    });
-}
-
 fn transaction_commit_timing_queue() -> &'static SegQueue<TransactionCommitTimingSample> {
     TRANSACTION_COMMIT_TIMINGS.get_or_init(SegQueue::new)
-}
-
-fn record_current_transaction_submit_timing(
-    update: impl FnOnce(&mut TransactionSubmitTimingSample),
-) {
-    if !transaction_commit_timing_enabled() {
-        return;
-    }
-
-    CURRENT_TRANSACTION_SUBMIT_TIMING.with(|timing| {
-        let mut sample = timing.get();
-        update(&mut sample);
-        timing.set(sample);
-    });
-}
-
-fn duration_as_nanos(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }

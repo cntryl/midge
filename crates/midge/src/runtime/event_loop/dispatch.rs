@@ -45,7 +45,8 @@ impl RuntimeDispatcher {
             | RuntimeMsg::WaitForWriteStallClear { .. }
             | RuntimeMsg::CancelWaitForWriteStallClear { .. }
             | RuntimeMsg::SettleCommits { .. }
-            | RuntimeMsg::CancelSettleCommits { .. }) => Self::handle_wait(event_loop, &msg),
+            | RuntimeMsg::CancelSettleCommits { .. }
+            | RuntimeMsg::RefuseParkedCommits) => Self::handle_wait(event_loop, &msg),
             RuntimeMsg::GetReadAmpMetrics { request_id } => {
                 event_loop.handle_get_read_amp_metrics(request_id);
                 HandleOutcome::Continue
@@ -126,6 +127,9 @@ impl RuntimeDispatcher {
             }
             RuntimeMsg::SettleCommits { request_id, cf_id } => {
                 event_loop.handle_settle_commits(request_id, cf_id);
+            }
+            RuntimeMsg::RefuseParkedCommits => {
+                event_loop.refuse_parked_commits_for_shutdown();
             }
             RuntimeMsg::CancelSettleCommits { wait_request_id } => {
                 event_loop.handle_cancel_settle_commits(wait_request_id);

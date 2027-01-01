@@ -150,6 +150,7 @@ impl EventLoop {
         // Accepted maintenance must drain without inheriting a configured
         // low background rate once shutdown has closed foreground admission.
         self.state.write_pressure.admission.begin_drain();
+        self.refuse_parked_commits_for_shutdown();
         self.fail_validation_requests_on_shutdown();
 
         // Local mode does not checkpoint memtables on shutdown, so the WAL

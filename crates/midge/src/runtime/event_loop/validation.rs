@@ -10,6 +10,7 @@ use super::wal::{ApplyTransactionRequest, WalCoordinator};
 use super::EventLoop;
 use crate::runtime::actors::wal::{CommitValidationProof, ValidationCut};
 use crate::runtime::snapshot_pins::OwnedSnapshotPin;
+use crate::runtime::transaction_spill::op_cf_id;
 use crate::runtime::{ConflictPolicy, ReadSnapshot, RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
 use cntryl_midge_core::common::WriteStallReason;
@@ -210,6 +211,11 @@ impl ValidationCoordinator {
         }
     }
 
+    #[cfg(all(test, feature = "failpoints"))]
+    pub(super) fn completions_for_test(&self) -> Receiver<ValidationCompletion> {
+        self.completions.clone()
+    }
+
     pub(super) fn has_ready_result(&self) -> bool {
         !self.completions.is_empty()
     }
@@ -344,7 +350,31 @@ impl EventLoop {
             );
             return None;
         }
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        if self.waits_for_earlier_submission(
+            request.request_id,
+            request.ops.iter().map(op_cf_id).chain(asserted.clone()),
+        ) {
+            // Behind a parked commit it parks too, so its deadline is watched.
+            if let Some(error) = self.waits_behind_parked(
+                request.request_id,
+                request.ops.iter().map(op_cf_id).chain(asserted),
+            ) {
+                self.park_or_refuse(request.into_message(), error);
+            } else {
+                self.wait_for_submission_turn(request.into_message());
+            }
+            return None;
+        }
         let mut request = self.wait_for_family_hold(request)?;
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        if let Some(error) = self.waits_behind_parked(
+            request.request_id,
+            request.ops.iter().map(op_cf_id).chain(asserted),
+        ) {
+            self.park_or_refuse(request.into_message(), error);
+            return None;
+        }
         if request
             .validation
             .as_ref()
@@ -357,14 +387,30 @@ impl EventLoop {
             return Some(request);
         }
         let request_id = request.request_id;
-        if let Err(error) = self.enqueue_validation(request) {
+        let reservation = match self.reserve_validation(&request) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.park_or_refuse(request.into_message(), error);
+                return None;
+            }
+        };
+        if let Err(error) = self.enqueue_validation(request, reservation) {
             self.respond(request_id, RuntimeResponse::Error { request_id, error });
         }
         None
     }
 
     pub(super) fn validation_would_defer(&self, request: &ApplyTransactionRequest) -> bool {
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        let families = request.ops.iter().map(op_cf_id).chain(asserted.clone());
         self.write_waits_for_hold(request)
+            || self.waits_for_earlier_submission(request.request_id, families)
+            || self
+                .waits_behind_parked(
+                    request.request_id,
+                    request.ops.iter().map(op_cf_id).chain(asserted),
+                )
+                .is_some()
             || (self.needs_detached_validation(request)
                 && request
                     .validation
@@ -372,23 +418,39 @@ impl EventLoop {
                     .is_none_or(|proof| !proof.is_current(&self.state)))
     }
 
-    fn enqueue_validation(&mut self, request: ApplyTransactionRequest) -> MidgeResult<()> {
-        let request_id = request.request_id;
-        if self.pipeline.validation.pending >= MAX_VALIDATION_JOBS {
+    pub(super) fn validation_queue_is_full(&self) -> bool {
+        self.pipeline.validation.pending >= MAX_VALIDATION_JOBS
+    }
+
+    /// Room for one more check, taken before the request moves into it.
+    fn reserve_validation(
+        &self,
+        request: &ApplyTransactionRequest,
+    ) -> MidgeResult<ResourceReservation> {
+        if self.validation_queue_is_full() {
             return Err(MidgeError::write_stall(
                 WriteStallReason::QueueFull,
                 "detached transaction validation queue is full".into(),
             ));
         }
-        let reservation = self.pipeline.validation.memory.reserve(
-            resident_retained_bytes(&request),
+        self.pipeline.validation.memory.reserve(
+            resident_retained_bytes(request),
             "detached transaction validation",
-        )?;
+        )
+    }
+
+    fn enqueue_validation(
+        &mut self,
+        request: ApplyTransactionRequest,
+        reservation: ResourceReservation,
+    ) -> MidgeResult<()> {
+        let request_id = request.request_id;
         let job = self.capture_validation_job(request, reservation)?;
         let families = Arc::clone(&job.cut.revisions);
         self.pipeline
             .validation
             .submit(request_id, ValidationTask::Resident(job))?;
+        self.parked.checking(request_id);
         self.note_validation_pass(request_id, families.iter().map(|(family, _)| *family));
         Ok(())
     }

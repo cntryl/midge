@@ -32,7 +32,39 @@ pub(super) struct SpilledTransactionRequest {
     pub caller: cntryl_midge_core::telemetry::CallerSpan,
 }
 
+impl ApplyTransactionRequest {
+    /// The request as a message, to be dispatched again later. A proof does
+    /// not travel with it: the check runs again then.
+    pub(super) fn into_message(self) -> RuntimeMsg {
+        RuntimeMsg::ApplyTransaction {
+            request_id: self.request_id,
+            ops: self.ops,
+            charge: self.charge,
+            assertions: self.assertions,
+            durability_policy: self.durability_policy,
+            start_sequence: self.start_sequence,
+            conflict_policy: self.conflict_policy,
+            response_tx: None,
+            caller_span: self.caller,
+        }
+    }
+}
+
 impl SpilledTransactionRequest {
+    /// [`ApplyTransactionRequest::into_message`] for a spilled commit.
+    pub(super) fn into_message(self) -> RuntimeMsg {
+        RuntimeMsg::ApplySpilledTransaction {
+            request_id: self.request_id,
+            source: self.source,
+            assertions: self.assertions,
+            durability_policy: self.durability_policy,
+            start_sequence: self.start_sequence,
+            conflict_policy: self.conflict_policy,
+            response_tx: None,
+            caller_span: self.caller,
+        }
+    }
+
     /// Whether the outcome depends on what the family already holds. Plain
     /// writes under `LastWriteWins` without assertions have nothing to check.
     pub(super) fn needs_check(&self) -> bool {
@@ -97,26 +129,15 @@ impl WalCoordinator {
         response_tx: Option<Sender<RuntimeResponse>>,
     ) -> HandleOutcome {
         if event_loop.wal_group_in_flight() {
-            let SpilledTransactionRequest {
-                request_id,
-                source,
-                assertions,
-                durability_policy,
-                start_sequence,
-                conflict_policy,
-                validation: _,
-                caller,
-            } = request;
-            event_loop.gate_message_for_wal_pipeline(RuntimeMsg::ApplySpilledTransaction {
-                request_id,
-                source,
-                assertions,
-                durability_policy,
-                start_sequence,
-                conflict_policy,
-                response_tx,
-                caller_span: caller,
-            });
+            let mut message = request.into_message();
+            if let RuntimeMsg::ApplySpilledTransaction {
+                response_tx: inline,
+                ..
+            } = &mut message
+            {
+                *inline = response_tx;
+            }
+            event_loop.gate_message_for_wal_pipeline(message);
             return HandleOutcome::Continue;
         }
         let request_id = request.request_id;
@@ -127,14 +148,9 @@ impl WalCoordinator {
         if let Err(error) = event_loop.settle_buffered_sync() {
             tracing::warn!(%error, "failed to sync batched WAL");
         }
-        let prepared = Self::prepare_spilled_transaction(event_loop, request);
-        let (request, touched_cfs) = match prepared {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return HandleOutcome::Continue,
-            Err(error) => {
-                event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-                return HandleOutcome::Continue;
-            }
+        let Some((request, touched_cfs)) = Self::prepare_spilled_transaction(event_loop, request)
+        else {
+            return HandleOutcome::Continue;
         };
         let SpilledTransactionRequest {
             source,
@@ -211,25 +227,62 @@ impl WalCoordinator {
         event_loop.drain_auto_flush_memtables();
     }
 
+    /// The request and the families it writes, once it is admitted and checked.
+    /// None when it was answered, parked or sent to its check.
     fn prepare_spilled_transaction(
         event_loop: &mut EventLoop,
         request: SpilledTransactionRequest,
-    ) -> cntryl_midge_core::common::MidgeResult<
-        Option<(
-            SpilledTransactionRequest,
-            Vec<cntryl_midge_core::types::ColumnFamilyId>,
-        )>,
-    > {
-        event_loop.check_transaction_authority()?;
-        let touched_cfs = request.source.touched_cf_ids()?;
-        let Some(request) = event_loop.wait_for_spilled_family_hold(request, &touched_cfs) else {
-            return Ok(None);
+    ) -> Option<(
+        SpilledTransactionRequest,
+        Vec<cntryl_midge_core::types::ColumnFamilyId>,
+    )> {
+        let touched_cfs = match event_loop
+            .check_transaction_authority()
+            .and_then(|()| request.source.touched_cf_ids())
+        {
+            Ok(touched_cfs) => touched_cfs,
+            Err(error) => {
+                event_loop.park_or_refuse(request.into_message(), error);
+                return None;
+            }
         };
-        event_loop.ensure_l0_write_admission(&touched_cfs)?;
-        event_loop.prepare_cloud_spilled_transaction_memtables(&request.source)?;
-        Ok(event_loop
-            .prepare_detached_spilled_validation(request, &touched_cfs)
-            .map(|request| (request, touched_cfs)))
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        if event_loop.waits_for_earlier_submission(
+            request.request_id,
+            touched_cfs.iter().copied().chain(asserted.clone()),
+        ) {
+            // Behind a parked commit it parks too, so its deadline is watched.
+            if let Some(error) = event_loop.waits_behind_parked(
+                request.request_id,
+                touched_cfs.iter().copied().chain(asserted),
+            ) {
+                event_loop.park_or_refuse(request.into_message(), error);
+            } else {
+                event_loop.wait_for_submission_turn(request.into_message());
+            }
+            return None;
+        }
+        let request = event_loop.wait_for_spilled_family_hold(request, &touched_cfs)?;
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        if let Some(error) = event_loop.waits_behind_parked(
+            request.request_id,
+            touched_cfs.iter().copied().chain(asserted),
+        ) {
+            event_loop.park_or_refuse(request.into_message(), error);
+            return None;
+        }
+        if let Err(error) = event_loop
+            .ensure_l0_write_admission(&touched_cfs)
+            .and_then(|()| event_loop.admit_waiting_commit(request.request_id, &touched_cfs, &[]))
+            .and_then(|()| event_loop.prepare_cloud_spilled_transaction_memtables(&request.source))
+        {
+            event_loop.park_or_refuse(request.into_message(), error);
+            return None;
+        }
+        let request_id = request.request_id;
+        let request = event_loop.prepare_detached_spilled_validation(request, &touched_cfs)?;
+        event_loop.commit_admitted(request_id);
+        Some((request, touched_cfs))
     }
 
     pub(super) fn apply_transaction(
@@ -247,7 +300,6 @@ impl WalCoordinator {
         let Some(request) = event_loop.prepare_detached_validation(request) else {
             return HandleOutcome::Continue;
         };
-        let request_id = request.request_id;
         let touched_cfs = EventLoop::transaction_cf_ids(&request.ops);
 
         // Before either append path below: both can sync or pass the cap.
@@ -255,18 +307,21 @@ impl WalCoordinator {
 
         // Admission first: memtable preparation reserves flush headroom and
         // may freeze memtables, which a rejected write must not trigger.
-        if let Err(error) = event_loop.admit_transaction(&touched_cfs) {
-            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
-            return HandleOutcome::Continue;
-        }
-        if let Err(error) = event_loop.prepare_cloud_transaction_memtables(&request.ops) {
-            event_loop.respond(request_id, RuntimeResponse::Error { request_id, error });
+        if let Err(error) = event_loop
+            .admit_transaction(&touched_cfs)
+            .and_then(|()| {
+                event_loop.admit_waiting_commit(request.request_id, &touched_cfs, &request.ops)
+            })
+            .and_then(|()| event_loop.prepare_cloud_transaction_memtables(&request.ops))
+        {
+            event_loop.park_or_refuse(request.into_message(), error);
             return HandleOutcome::Continue;
         }
 
         let Some(request) = event_loop.prepare_detached_validation(request) else {
             return HandleOutcome::Continue;
         };
+        event_loop.commit_admitted(request.request_id);
         let ApplyTransactionRequest {
             request_id,
             ops,

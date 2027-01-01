@@ -2,6 +2,16 @@ use cntryl_midge::WriteBackpressureConfig;
 use cntryl_midge::{Engine, MidgeError, MidgeResult, OpenOptions, TransactionMode, WriteOptions};
 use std::time::{Duration, Instant};
 
+#[path = "common/spill_fixture.rs"]
+#[allow(dead_code)]
+mod spill_fixture;
+
+#[path = "common/memory_pressure.rs"]
+mod memory_pressure;
+
+#[path = "write_backpressure/admission_wait.rs"]
+mod admission_wait;
+
 fn write(engine: &Engine, ordinal: u32) -> MidgeResult<()> {
     let family = engine.get_column_family("default").unwrap();
     let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;

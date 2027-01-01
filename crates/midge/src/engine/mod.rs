@@ -42,9 +42,10 @@ mod verification;
 pub(crate) use verification::{CapturedSelection, VerificationBarrierGuard};
 
 pub use api::{
-    CloudWritePolicy, ConflictPolicy, Direction, DurabilityPolicy, Goal, IteratorState, Key,
-    MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, ScanIterator, SharedMemoryBudget,
-    Storage, Transaction, TransactionMode, Value, WorkloadProfile, WriteOptions,
+    CloudWritePolicy, CommitHandle, ConflictPolicy, Direction, DurabilityPolicy, Goal,
+    IteratorState, Key, MemoryBudget, OpenOptions, OpenOptionsBuilder, Query, ScanIterator,
+    SharedMemoryBudget, Storage, Transaction, TransactionMode, Value, WorkloadProfile,
+    WriteOptions,
 };
 pub use backup::{BackupManifest, BackupObject, BackupStorageKind};
 pub use cntryl_midge_core::types::ColumnFamilyId;

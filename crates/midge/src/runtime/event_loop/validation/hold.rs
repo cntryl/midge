@@ -13,7 +13,7 @@
 use crate::runtime::event_loop::wal::{ApplyTransactionRequest, SpilledTransactionRequest};
 use crate::runtime::event_loop::EventLoop;
 use crate::runtime::transaction_spill::op_cf_id;
-use crate::runtime::{RuntimeMsg, RuntimeResponse};
+use crate::runtime::RuntimeMsg;
 use cntryl_midge_core::common::MidgeError;
 use cntryl_midge_core::common::WriteStallReason;
 use std::collections::{HashMap, HashSet};
@@ -117,19 +117,9 @@ impl EventLoop {
         let write = HeldWrite {
             families,
             checked: self.needs_detached_validation(&request),
-            message: RuntimeMsg::ApplyTransaction {
-                request_id: request.request_id,
-                ops: request.ops,
-                charge: request.charge,
-                assertions: request.assertions,
-                durability_policy: request.durability_policy,
-                start_sequence: request.start_sequence,
-                conflict_policy: request.conflict_policy,
-                response_tx: None,
-                caller_span: request.caller,
-            },
+            message: request.into_message(),
         };
-        self.keep_held_write(request.request_id, write);
+        self.keep_held_write(write);
         None
     }
 
@@ -151,36 +141,24 @@ impl EventLoop {
         let write = HeldWrite {
             families: touched_cfs.to_vec(),
             checked: request.needs_check(),
-            message: RuntimeMsg::ApplySpilledTransaction {
-                request_id,
-                source: request.source,
-                assertions: request.assertions,
-                durability_policy: request.durability_policy,
-                start_sequence: request.start_sequence,
-                conflict_policy: request.conflict_policy,
-                response_tx: None,
-                caller_span: request.caller,
-            },
+            message: request.into_message(),
         };
-        self.keep_held_write(request_id, write);
+        self.keep_held_write(write);
         None
     }
 
-    fn keep_held_write(&mut self, request_id: u64, write: HeldWrite) {
+    fn keep_held_write(&mut self, write: HeldWrite) {
         let waiting = &mut self.pipeline.validation.holds.waiting;
         if waiting.len() < MAX_HELD_WRITES {
             waiting.push(write);
             return;
         }
-        self.respond(
-            request_id,
-            RuntimeResponse::Error {
-                request_id,
-                error: MidgeError::write_stall(
-                    WriteStallReason::QueueFull,
-                    "too many writes wait for a commit check of their column family".into(),
-                ),
-            },
+        self.park_or_refuse(
+            write.message,
+            MidgeError::write_stall(
+                WriteStallReason::QueueFull,
+                "too many writes wait for a commit check of their column family".into(),
+            ),
         );
     }
 
