@@ -405,14 +405,16 @@ impl CloudExecutor {
 
         rt.spawn(async move {
             // A timed-out pair receiver can release its charge before the
-            // mapper and terminal callback finish with the response bytes.
-            let _pair_reservation = request
+            // mapper finishes with the response bytes.
+            let pair_reservation = request
                 .range_pair_deadline
                 .and_then(|_| request.reservation.clone());
             let result =
                 Self::execute_request_with_signer_at(client, signer, request, deadline).await;
 
             let event = mapper(context, result);
+            // A caller that has its answer must not still find this charge.
+            drop(pair_reservation);
             let _ = callback.send(event);
         });
     }
