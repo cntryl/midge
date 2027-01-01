@@ -158,7 +158,7 @@ fn should_fence_the_writer_when_a_seal_fails_after_later_appends() {
         !later.is_ok_and(|reply| matches!(reply.recv_timeout(WATCHDOG), Ok(Ok(_)))),
         "a fenced writer sealed again"
     );
-    assert!(rows_after_power_loss(&device, None).is_empty());
+    assert_eq!(rows_after_power_loss(&device, None), [0; 0]);
 }
 
 #[test]

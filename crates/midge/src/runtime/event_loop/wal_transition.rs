@@ -8,9 +8,8 @@
 //! Every seal and sync path in the event loop routes its failures through
 //! these two helpers so the actor and protocol views cannot diverge.
 
-use crate::runtime::actors::wal::WalRotationReceipt;
 use crate::runtime::wal_transition::WalSealTicket;
-use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_core::common::MidgeError;
 
 impl super::EventLoop {
     /// Fence the WAL actor and the transition protocol as one unit.
@@ -64,45 +63,6 @@ impl super::EventLoop {
             self.pipeline.wal_transition.abandon_prepared_seal(ticket);
         }
     }
-
-    /// Rotate a local WAL only through the paired lifecycle protocol.
-    pub(super) fn rotate_local_wal_transition(&mut self) -> MidgeResult<WalRotationReceipt> {
-        if self.wal_group_in_flight() && !self.pipeline.wal_transition.is_fenced() {
-            return Err(MidgeError::WriteStall(
-                "local WAL rotation is deferred while WAL work is in flight".into(),
-            ));
-        }
-        self.settle_buffered_sync()?;
-        self.pipeline.wal_transition.ensure_ready()?;
-        let segment_id = self.state.wal.open_segment();
-        let next_segment_id = self.state.wal.next_segment_id();
-        let max_sequence = self.actors.wal_actor.open_segment_max_sequence();
-        let ticket =
-            self.pipeline
-                .wal_transition
-                .begin_seal(segment_id, next_segment_id, max_sequence)?;
-
-        let receipt = match self.actors.wal_actor.rotate(&mut self.state, &ticket) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                self.settle_failed_seal_step(ticket, &error);
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.pipeline.wal_transition.note_sealed(&ticket, receipt) {
-            self.fence_wal_transition(&error, Some(segment_id));
-            return Err(error);
-        }
-        if let Err(error) = self.pipeline.wal_transition.finish_seal(ticket, receipt) {
-            self.fence_wal_transition(&error, Some(segment_id));
-            return Err(error);
-        }
-        if let Err(error) = self.pipeline.wal_transition.retire_local_seal(segment_id) {
-            self.fence_wal_transition(&error, Some(segment_id));
-            return Err(error);
-        }
-        Ok(receipt)
-    }
 }
 
 #[cfg(test)]
@@ -128,7 +88,7 @@ mod tests {
         );
         assert!(event_loop.state.persistence_anomaly_detected());
         assert!(matches!(
-            event_loop.rotate_local_wal_transition(),
+            event_loop.start_buffered_seal(0),
             Err(MidgeError::RecoveryFailed(_))
         ));
     }
@@ -164,29 +124,32 @@ mod tests {
     }
 
     #[test]
-    fn should_commit_local_rotation_as_one_protocol_transition() {
+    fn should_switch_segments_and_stay_ready_when_a_local_seal_settles() {
         // Arrange
         let mut event_loop = create_test_local_event_loop().expect("create local event loop");
-        let segment_id = event_loop.state.wal.open_segment();
         let next_segment_id = event_loop.state.wal.next_segment_id();
 
         // Act
-        let receipt = event_loop
-            .rotate_local_wal_transition()
-            .expect("local rotation");
+        event_loop
+            .start_buffered_seal(0)
+            .and_then(|()| event_loop.settle_buffered_sync())
+            .expect("local seal");
 
         // Assert
-        assert_eq!(receipt.sealed_segment(), segment_id);
         assert_eq!(event_loop.state.wal.open_segment(), next_segment_id);
-        assert!(!event_loop
-            .pipeline
-            .wal_transition
-            .segment_is_tracked(segment_id));
+        assert_eq!(
+            event_loop
+                .state
+                .wal
+                .selected
+                .map(|prefix| prefix.segment_id),
+            Some(next_segment_id)
+        );
         event_loop
             .pipeline
             .wal_transition
             .ensure_ready()
-            .expect("committed rotation must leave the protocol ready");
+            .expect("a settled seal must leave the protocol ready");
         assert!(!event_loop.state.persistence_anomaly_detected());
     }
 }

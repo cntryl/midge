@@ -474,23 +474,6 @@ impl WalTransitionProtocol {
         }
     }
 
-    /// A local (non-cloud) seal has no upload obligation: once the paired
-    /// rotation committed, the fsynced sealed file needs no further owner.
-    pub(crate) fn retire_local_seal(&mut self, segment_id: u64) -> MidgeResult<()> {
-        match self.segments.get(&segment_id) {
-            Some(SegmentObligation {
-                state: SegmentObligationState::Sealed,
-                ..
-            }) => {
-                self.segments.remove(&segment_id);
-                Ok(())
-            }
-            state => Err(MidgeError::Internal(format!(
-                "local WAL segment {segment_id} cannot retire from {state:?}"
-            ))),
-        }
-    }
-
     fn is_sealing(&self, ticket: &WalSealTicket) -> bool {
         matches!(
             self.phase,

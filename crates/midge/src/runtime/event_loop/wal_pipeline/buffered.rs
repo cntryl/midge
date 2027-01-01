@@ -94,8 +94,16 @@ impl EventLoop {
 
     /// Submit the appended prefix for syncing without waiting for it. False
     /// when this writer cannot overlap, and the caller must sync inline.
+    ///
+    /// A built flush waits for a moment without WAL work in flight, so it goes
+    /// first. Under steady writes the next sync would otherwise always win.
     pub(in crate::runtime::event_loop) fn start_buffered_sync(&mut self) -> MidgeResult<bool> {
         self.settle_buffered_sync()?;
+        self.schedule_next_flush_worker();
+        if self.buffered_sync_in_flight() {
+            // The flush started its seal, which covers these appends too.
+            return Ok(true);
+        }
         let generation = self.pipeline.durability.current_key();
         let Some(next_generation) = self.next_wal_generation(generation)? else {
             return Ok(false);
@@ -209,8 +217,6 @@ impl EventLoop {
     }
 
     /// Commit the work in flight if it has finished, or fence when it is late.
-    /// A built flush waits for a moment without any, so it goes next. Under
-    /// steady writes the following sync would otherwise always start first.
     pub(in crate::runtime::event_loop) fn progress_buffered_sync(&mut self) {
         let Some(sync) = &self.pipeline.wal_commits.buffered_sync else {
             return;
@@ -225,7 +231,6 @@ impl EventLoop {
         if let Err(error) = self.finish_buffered_sync(completion) {
             tracing::warn!(%error, "failed to sync batched WAL");
         }
-        self.schedule_next_flush_worker();
     }
 
     /// Wait for the sync in flight and commit it.
@@ -277,7 +282,7 @@ impl EventLoop {
             return Ok(());
         };
         let flush = sync.flush;
-        self.commit_buffered_work(sync, completion)
+        self.commit_buffered_work(&sync, completion)
             .inspect_err(|error| {
                 // Give up the publication turn, or shutdown waits for it.
                 if let Some(flush_id) = flush {
@@ -288,7 +293,7 @@ impl EventLoop {
 
     fn commit_buffered_work(
         &mut self,
-        sync: BufferedSync,
+        sync: &BufferedSync,
         completion: MidgeResult<Outcome>,
     ) -> MidgeResult<()> {
         let sealed = match sync.pending {

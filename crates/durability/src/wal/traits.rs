@@ -230,11 +230,8 @@ pub trait WalWriter: Send + Sync {
         None
     }
 
-    /// Seal a fully selected segment and return the selected successor.
-    /// A timeout leaves the outcome unknown. The caller must fence the writer.
-    ///
-    /// # Errors
-    /// Refuses a stale prefix, unsynced appends or failed rotation.
+    /// Seal a fully selected segment and wait for its selected successor.
+    #[cfg(test)]
     fn rotate_selected(
         &self,
         _expected: SelectedWalPrefix,
@@ -309,8 +306,8 @@ pub trait WalWriter: Send + Sync {
         ))
     }
 
-    /// Like `rotate_selected`, but appends move to the next segment at once and
-    /// proceed while the old one is sealed. The seal covers every append so
+    /// Seal the open segment and select its successor. Appends move to the next
+    /// segment at once and proceed meanwhile. The seal covers every append so
     /// far, synced or not. On return, position and tail describe the next
     /// segment, and the writer reports the old selection until
     /// `claim_overlapped_sync`.

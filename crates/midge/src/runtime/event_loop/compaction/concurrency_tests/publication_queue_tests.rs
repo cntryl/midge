@@ -272,3 +272,65 @@ fn should_retain_ready_sibling_compute_while_first_publisher_has_released_local_
     scenario.teardown();
     Ok(())
 }
+
+#[test]
+fn should_seal_for_a_waiting_flush_when_another_batched_sync_is_due() -> MidgeResult<()> {
+    use crate::runtime::event_loop::coordination::ManifestPublicationOwner;
+    use crate::runtime::event_loop::wal_pipeline::tests::write;
+
+    // Arrange: a flush finishes its build while a batched sync is in flight.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (mut fixture, _, sequence) = fixture_with_dirty_family()?;
+    let runtime = &mut fixture.event_loop;
+    let flushed = request_flush(runtime);
+    let build = runtime
+        .pipeline
+        .flush_worker_result_rx
+        .recv_timeout(HANG_LIMIT)
+        .unwrap();
+    let owner = ManifestPublicationOwner::Flush {
+        flush_id: build.identity().flush_id,
+    };
+    let _later = runtime.routing.router.register(91_703, "ApplyTransaction");
+    let mut commit = write(91_703, &[b"y"], false);
+    if let RuntimeMsg::ApplyTransaction {
+        durability_policy, ..
+    } = &mut commit
+    {
+        *durability_policy = Some(cntryl_midge_durability::wal::DurabilityPolicy::Batched);
+    }
+    runtime.process_one(commit, &crossbeam::channel::never());
+    assert!(runtime.start_buffered_sync()?);
+    runtime.handle_flush_worker_result(build);
+    assert!(!runtime.publication.publication_gate.is_owned_by(&owner));
+
+    // Act: steady commits ask for the next sync as soon as this one ends.
+    let started = runtime.start_buffered_sync()?;
+
+    // Assert
+    assert!(started);
+    assert!(
+        runtime.publication.publication_gate.is_owned_by(&owner),
+        "the waiting flush goes before another sync"
+    );
+    let deadline = Instant::now() + HANG_LIMIT;
+    while flushed.is_empty() {
+        fixture.progress();
+        assert!(
+            Instant::now() < deadline,
+            "the flush did not resume after its seal"
+        );
+        std::thread::yield_now();
+    }
+    assert!(matches!(flushed.try_recv(), Ok(RuntimeResponse::Ok { .. })));
+    assert!(
+        fixture
+            .event_loop
+            .state
+            .local_selection()?
+            .catalog()
+            .family_frontier(0)?
+            >= sequence
+    );
+    Ok(())
+}

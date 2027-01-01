@@ -231,15 +231,14 @@ impl Worker {
         let Some(in_flight) = overlap.in_flight.take() else {
             return false;
         };
-        let result = match outcome {
-            Ok((work, outcome)) => match *work {
+        let result = if let Ok((work, outcome)) = outcome {
+            match *work {
                 Work::Sync(sync) => journal.finish_overlap(sync, outcome),
                 Work::Seal(seal) => journal.finish_seal(seal, outcome),
-            },
-            Err(RecvError) => {
-                journal.abandon_overlap();
-                Err(MidgeError::Fenced("WAL sync helper stopped".into()))
             }
+        } else {
+            journal.abandon_overlap();
+            Err(MidgeError::Fenced("WAL sync helper stopped".into()))
         };
         if let Err(error) = result {
             self.progress.lock().stopped = true;
