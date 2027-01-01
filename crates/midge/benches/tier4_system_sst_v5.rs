@@ -43,7 +43,7 @@ struct PreparedFixture {
 
 fn open_table<'a>(fs: &'a RealFs, name: &str, family: u32) -> v12::Reader<'a> {
     let file = fs
-        .open_read(&FsPath::new(format!("sst/{name}")))
+        .open_read(&FsPath::new(name))
         .expect("open published SST");
     // The footer records the identity the reader must be opened with.
     let length = file.len().expect("SST length");
