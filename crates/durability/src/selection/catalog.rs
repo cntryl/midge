@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod cloud;
 mod edit;
 mod publication;
+#[cfg(test)]
+mod tests;
 const MANIFEST: [u8; 8] = *b"MDGEMF12";
 const INTENTS: [u8; 8] = *b"MDGEIN12";
 use super::CONTROL_LIMIT as LIMIT;
@@ -201,6 +203,11 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
     reference: &Reference,
     magic: [u8; 8],
 ) -> MidgeResult<T> {
+    wire::decode_bounded(magic, &selected_bytes(fs, reference)?, LIMIT)
+}
+
+/// Read one metadata object and check its content against the selection.
+fn selected_bytes(fs: &dyn ReadFs, reference: &Reference) -> MidgeResult<bytes::Bytes> {
     let path = metadata_path(reference)?;
     let file = super::local::required_file(fs, &path)?;
     if reference.length > MAX_CONTROL_BYTES
@@ -212,7 +219,7 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
         .read_at(0, reference.length)
         .map_err(FsError::into_midge)?;
     reference.verify(&bytes, None)?;
-    wire::decode_bounded(magic, &bytes, LIMIT)
+    Ok(bytes)
 }
 
 impl crate::selection::local::LocalSelection {
@@ -305,18 +312,28 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// Read the selected metadata again without its tables. Each table was
-    /// verified at open or when its edit was staged, and is immutable. Hashing
-    /// them again would cost as much as the database, but a damaged
-    /// predecessor must still be refused before an edit replaces it.
+    /// Check the stored metadata of this writer's own catalog again. Each
+    /// table was verified at open or when its edit was staged, and is
+    /// immutable. Hashing them again would cost as much as the database, but
+    /// a damaged predecessor must still be refused before an edit replaces it.
+    ///
+    /// An edit has a unique identity and one encoding. If ROOT selects the
+    /// edit in memory and both objects match their digests, then decoding them
+    /// could only return this catalog.
     pub(super) fn reread(&self, fs: &dyn ReadFs, root: &Root) -> MidgeResult<Self> {
-        if root.remote_ancestor.is_some() {
+        if root.remote_ancestor.is_some() || root.active.is_none() {
             return Err(invalid("remote selection supplied for a local catalog"));
         }
-        let mut catalog = Self::read_metadata(fs, root)?;
-        if !catalog.selected_tables().eq(self.selected_tables()) {
-            return Err(invalid("selected tables differ from the writer's catalog"));
+        root.validate()?;
+        if self.live.database != root.database
+            || self.live.edit != root.manifest.id
+            || self.intents.edit != root.intents.id
+        {
+            return Err(invalid("ROOT selects another edit than the writer's"));
         }
+        selected_bytes(fs, &root.manifest)?;
+        selected_bytes(fs, &root.intents)?;
+        let mut catalog = self.clone();
         catalog.verified_local = Some(std::sync::Arc::new(root.clone()));
         Ok(catalog)
     }
