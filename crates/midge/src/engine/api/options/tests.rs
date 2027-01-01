@@ -1136,7 +1136,7 @@ fn should_accept_writes_when_storage_io_timeout_is_the_longest_allowed() -> Midg
 
     // Assert
     assert!(
-        matches!(&too_long, Err(MidgeError::InvalidArgument(message)) if message.contains("storage_io_timeout")),
+        matches!(&too_long, Err(MidgeError::InvalidArgument(message)) if message.contains("operation_timeout")),
         "{:?}",
         too_long.err()
     );

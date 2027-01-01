@@ -28,7 +28,7 @@ say when a write becomes safe:
 does exactly that now. **Changing it to `buffered()` gives up the local sync**,
 so a crash of the process or machine can lose the last commits. Use `strict()`
 where that is not acceptable; it also waits for the upload. To confirm a
-`buffered()` commit later, pass the sequence from `commit_with_sequence()` to
+`buffered()` commit later, pass the sequence from `commit()` to
 `Engine::wait_cloud_durable`.
 
 No option is refused for its storage any more, so code that expected
@@ -38,6 +38,44 @@ Dashboards change too. The `midge.durability` attribute is `strict`,
 `buffered` or `best_effort`: `sync` and `cloud_strict` became `strict`, and
 `cloud_async` is gone. In `RuntimeMetricsSnapshot::latency`, `commit_sync` and
 `commit_cloud_strict` became `commit_strict`, and `commit_cloud_async` is gone.
+
+### Commit
+
+`commit()` returns the sequence, and `commit_with_sequence()` is gone. Code that
+needs `MidgeResult<()>` can end with `tx.commit(options)?; Ok(())`.
+
+### Settings
+
+Midge derives most sizes, limits and schedules from the memory budget. The
+settings that only tuned Midge itself are gone:
+
+| 0.12.x | 0.13.0 |
+|--------|--------|
+| `runtime_response_timeout`, `storage_io_timeout` | `operation_timeout`; one storage request gets half of it |
+| `with_memtable_flush_threshold` | `with_memtable_size_limit`; a memtable is flushed when it reaches its size |
+| `lease_clock_skew_tolerance` | always half of `lease_ttl`, which was the default |
+| `cloud_write_policy` | removed; commit with `strict()`, or wait for a `buffered()` commit with `Engine::wait_cloud_durable` |
+| `background_compaction`, `compaction_concurrency`, `flush_concurrency`, `compaction_levels`, `write_backpressure` | removed |
+| `transaction_memory_pool_size`, `drop_transaction_wait_timeout` | removed |
+
+The defaults of 60 seconds for an operation and 30 seconds for a storage request
+are unchanged. A database whose `compaction_levels` were changed opens with the
+default levels.
+
+Removed from `OpenOptions`: `memtable_flush_threshold()`, which equals
+`memtable_size_limit()`, `runtime_response_timeout()`, now
+`operation_timeout()`, and `storage_io_timeout()`, `block_size()`,
+`wal_buffer_size()`, `target_sst_size()` and `cloud_write_policy_value()`.
+
+A test that needs a removed setting, for example to turn compaction off, can
+enable the `internal-testing` feature in its dev-dependencies and use the same
+name with the suffix `_for_testing`. Those names can change in any release.
+
+### Traits
+
+`EngineApi`, `EngineAdministration`, `TransactionConditions`, `DynEngine`,
+`DynTransaction` and `ErasedEngine` are gone. `TransactionApi` stays. Use
+`Engine` itself, or a small trait of your own with the calls that you need.
 
 ### Errors
 

@@ -28,11 +28,8 @@ There is no standalone `Engine::delete_range` operation.
 
 ## How do I tune Midge?
 
-Start with `Goal`, `MemoryBudget`, and `WorkloadProfile`. Add a documented
-builder override only when measurements and tests justify it. Background
-compaction can be enabled or disabled with `background_compaction`; disabling
-it transfers responsibility for eventual flush/compaction progress to the
-operator.
+Start with `Goal`, `MemoryBudget`, and `WorkloadProfile`. Midge
+derives the other sizes, limits and schedules from them.
 
 ## How do I report a problem?
 

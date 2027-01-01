@@ -947,7 +947,7 @@ impl OpenOptionsBuilder {
 
     /// Set the maximum wait for a synchronous runtime response.
     ///
-    /// This enclosing deadline must be greater than [`Self::storage_io_timeout`]
+    /// This enclosing deadline must be greater than the storage I/O timeout
     /// so a provider callback can exhaust its own budget before the runtime
     /// response wait expires.
     #[cfg(any(feature = "internal-testing", test))]
@@ -1370,7 +1370,7 @@ impl OpenOptionsBuilder {
         let storage = self.io_timeouts.storage;
         if !(Duration::from_millis(1)..=LONGEST).contains(&storage) {
             return Err(MidgeError::InvalidArgument(format!(
-                "storage I/O timeout (storage_io_timeout) must be at least 1 millisecond and at most {} milliseconds, got {storage:?}",
+                "one storage request gets half of operation_timeout, which must be at least 1 millisecond and at most {} milliseconds, got {storage:?}",
                 u64::MAX
             )));
         }
@@ -1387,7 +1387,8 @@ impl OpenOptionsBuilder {
         });
         if timeout <= self.io_timeouts.storage {
             return Err(MidgeError::InvalidArgument(
-                "runtime response timeout must be greater than storage I/O timeout".to_string(),
+                "operation_timeout must be greater than the time for one storage request"
+                    .to_string(),
             ));
         }
         Ok(timeout)

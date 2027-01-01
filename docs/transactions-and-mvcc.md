@@ -66,7 +66,7 @@ All ops in a commit become visible atomically. There is no partial visibility.
 
 ### Commit behavior
 
-A read-only commit releases the snapshot without waiting for storage. `commit_with_sequence` returns the snapshot's start sequence.
+A read-only commit releases the snapshot without waiting for storage. `commit` then returns the snapshot's start sequence.
 
 For read-write transactions, the caller blocks until the runtime completes the work required by the selected durability policy.
 

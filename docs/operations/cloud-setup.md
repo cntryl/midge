@@ -154,10 +154,7 @@ A writer stops when its lease window ends by its own clock. The conditional
 replacement of the control object rejects a writer that another one superseded.
 
 The default WAL seal delay remains 500 ms, with size and write-count limits
-also triggering seals. `OpenOptions::cloud_write_policy` can change that delay;
-a longer delay increases the time before asynchronous writes become cloud
-durable and can increase strict-commit latency. Request reduction does not
-require changing this durability timing.
+also triggering seals.
 
 ## Object versioning and lifecycle rules
 

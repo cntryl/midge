@@ -22,7 +22,7 @@ Midge uses explicit transactions. There is no auto-commit mode.
 
 - `TransactionMode::ReadOnly` provides snapshot-based reads
 - `TransactionMode::ReadWrite` provides snapshot-based reads plus buffered writes
-- `commit()` and `commit_with_sequence()` are the only operations that publish a read-write transaction; the latter also returns the published sequence
+- `commit()` and `submit()` are the only operations that publish a read-write transaction; both give the published sequence
 - dropping an uncommitted read-write transaction rolls its writes back
 
 Within a committed transaction:
@@ -51,8 +51,7 @@ retryable: open the database again instead. Calling `shutdown` again returns
 the result of the first shutdown.
 
 Dropping an Engine delegates cleanup to an owned reaper. Its transaction wait
-defaults to 30 seconds and is configured with
-`OpenOptionsBuilder::drop_transaction_wait_timeout`. When that window expires,
+is 30 seconds. When that window expires,
 outliving transactions return `Fenced` from reads, iterator rows and commits,
 including cached reads. This policy applies to memory, local and cloud modes.
 
@@ -72,8 +71,8 @@ does not promise a hard takeover deadline for unfenceable I/O.
 - uncommitted writes from other transactions are never visible
 - later commits from other transactions do not change the snapshot already held by the reader
 
-Both commit methods accept every write option and release the snapshot on
-success or error. `commit_with_sequence()` returns the sequence captured at
+A read-only commit accepts every write option and release the snapshot on
+success or error. It returns the sequence captured at
 `begin_tx()`. A read-only commit allocates no sequence, writes no WAL record
 and returns without a sync, seal or upload wait, `strict()` included. To confirm cloud coverage of the snapshot,
 pass the returned sequence to `Engine::wait_cloud_durable`.
@@ -213,8 +212,7 @@ each failure:
 | `strict()`, cloud | cloud durable | kept | kept | kept: the successor recovers it from the published WAL or SST state |
 
 To take local-latency commits and still get the cloud guarantee where it
-matters, commit with `buffered()` through
-`Transaction::commit_with_sequence`, which returns the commit's sequence, and
+matters, commit with `buffered()`, which returns the commit's sequence, and
 call `Engine::wait_cloud_durable(sequence, timeout)` only where the caller
 must know the write survives cache loss. The wait returns `Ok(true)` once the
 cloud frontier covers the sequence and `Ok(false)` when it does not yet: the
@@ -413,7 +411,7 @@ segment is complete after power loss.
 Use `buffered()` for writes that can be replayed, or when lower latency matters
 more than the last few writes before a crash. Keep the projection rows and the
 source checkpoint in the same transaction, and resume from the checkpoint
-Midge recovers. On cloud-backed storage, use `commit_with_sequence()` and
+Midge recovers. On cloud-backed storage, pass the sequence from `commit()` to
 `wait_cloud_durable()` when an external action needs confirmation that the
 write survives cache loss.
 

@@ -41,6 +41,15 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   successor. `DurabilityPolicy` and the `is_*` methods are gone, and metric
   labels follow the new names (#1591). See the
   [migration guide](docs/operations/migration-guide.md).
+- Breaking: `Transaction::commit` returns the commit's sequence, and
+  `commit_with_sequence` is gone (#1594).
+- Breaking: fewer settings. `operation_timeout` replaces
+  `runtime_response_timeout` and `storage_io_timeout`, a memtable is flushed
+  when it reaches its size limit, and Midge derives its compaction, flush,
+  backpressure, seal and clock settings itself. The traits `EngineApi`,
+  `EngineAdministration`, `TransactionConditions`, `DynEngine`,
+  `DynTransaction` and the type `ErasedEngine` are gone (#1594). See the
+  [migration guide](docs/operations/migration-guide.md).
 - Breaking: `MidgeError::WriteStall` and `MidgeError::ResourceLimit` carry a
   value with a reason instead of a `String` (#1581). `Display` text is
   unchanged. See the [migration guide](docs/operations/migration-guide.md).
@@ -54,8 +63,8 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - A backup on a replaced local writer can fail, because the new writer may
   delete SSTs, WAL and metadata that the backup still needs. Nothing can be
   restored from the failed copy (#1564).
-- Shutdown can wait for a running cloud flush for about twice
-  `storage_io_timeout`, within the caller's own budget (#1561).
+- Shutdown can wait for a running cloud flush for about the
+  operation timeout, within the caller's own budget (#1561).
 - Update `lz4_flex` to 1.0 and refresh the locked dependencies, including Tokio,
   `reqwest` and `thiserror`. The on-disk format is unchanged: both `lz4_flex`
   versions read each other's blocks.
