@@ -268,6 +268,17 @@ fn refuse_deletes(fixture: &Fixture, scope: Vec<String>) {
     });
 }
 
+/// The store's own prefix of the objects retired under `wal/locked/`.
+fn locked_prefix(fixture: &Fixture) -> String {
+    let trace = fixture.provider.trace();
+    let mut keys = trace.iter().map(|(id, _)| &id.key);
+    let key = keys
+        .find(|key| key.contains("locked/"))
+        .expect("locked key");
+    let (prefix, _) = key.split_once("locked/").expect("prefix");
+    format!("{prefix}locked/")
+}
+
 /// Delete requests for the objects of `retire_segment`, under `part`.
 fn deletes(fixture: &Fixture, part: &str) -> usize {
     let trace = fixture.provider.trace();
@@ -285,15 +296,7 @@ fn should_send_few_requests_when_the_provider_refuses_only_some_deletes() -> Mid
     for index in 0..REFUSED {
         retire_segment(&mut fixture, format!("wal/locked/{index}"))?;
     }
-    let trace = fixture.provider.trace();
-    let locked = trace.iter().find(|(id, _)| id.key.contains("wal/locked/"));
-    let (prefix, _) = locked
-        .expect("locked key")
-        .0
-        .key
-        .split_once("locked/")
-        .expect("prefix");
-    refuse_deletes(&fixture, vec![format!("{prefix}locked/")]);
+    refuse_deletes(&fixture, vec![locked_prefix(&fixture)]);
 
     // Act: each pass also has an object that can be deleted.
     let mut waits = Vec::new();
@@ -308,6 +311,36 @@ fn should_send_few_requests_when_the_provider_refuses_only_some_deletes() -> Mid
     assert_eq!(deletes(&fixture, "wal/open/"), PASSES);
     assert!(waits[PASSES - 1] > Duration::from_secs(50), "{waits:?}");
     assert_eq!(fixture.writer.retirement.pending.len(), REFUSED);
+    Ok(())
+}
+
+#[test]
+fn should_delete_every_allowed_object_when_others_stay_refused() -> MidgeResult<()> {
+    // Arrange: after an outage refused everything, one prefix stays locked.
+    const OPEN: usize = 50;
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/locked/first".into())?;
+    for index in 0..OPEN {
+        retire_segment(&mut fixture, format!("wal/open/{index}"))?;
+    }
+    for index in 0..20 {
+        retire_segment(&mut fixture, format!("wal/locked/{index}"))?;
+    }
+    for entry in &mut fixture.writer.retirement.pending {
+        entry.refused = true;
+    }
+    refuse_deletes(&fixture, vec![locked_prefix(&fixture)]);
+
+    // Act
+    for _ in 0..20 {
+        reclaim_now(&mut fixture.writer);
+    }
+
+    // Assert
+    let pending = &fixture.writer.retirement.pending;
+    let open = pending.iter().filter(|it| it.key.contains("open/"));
+    assert_eq!((open.count(), pending.len()), (0, 21));
     Ok(())
 }
 

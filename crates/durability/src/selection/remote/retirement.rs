@@ -369,17 +369,17 @@ impl Retirement {
             history: oldest.history.min(limit),
         };
         let mut probes = if self.may_retry() { PROBE_LIMIT } else { 0 };
-        let mut ready = Vec::new();
-        let mut index = 0;
-        while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
-            let entry = &self.pending[index];
-            if entry.ready(oldest) && (!entry.refused || probes > 0) {
-                probes -= usize::from(entry.refused);
-                ready.push(self.pending.swap_remove(index));
-            } else {
-                index += 1;
-            }
-        }
+        // This keeps the order of the rest, and refused objects return at the
+        // end, so every one of them gets its turn.
+        let ready = self
+            .pending
+            .extract_if(.., |entry| {
+                let take = entry.ready(oldest) && (!entry.refused || probes > 0);
+                probes -= usize::from(take && entry.refused);
+                take
+            })
+            .take(SWEEP_LIMIT)
+            .collect();
         if self.pending.len() < self.pending.capacity() / 4 {
             self.pending.shrink_to_fit();
         }
@@ -421,11 +421,14 @@ impl Retirement {
                 "replaced cloud objects cannot be deleted and stay in the bucket"
             );
         }
-        self.pending
-            .extend(outcome.retry.into_iter().map(|mut entry| {
-                entry.refused = true;
-                entry
-            }));
+        for mut entry in outcome.retry {
+            entry.refused = true;
+            self.pending.push(entry);
+        }
+        if !self.pending.iter().any(|entry| entry.refused) {
+            self.failed_passes = 0;
+            self.not_before = None;
+        }
     }
 }
 
