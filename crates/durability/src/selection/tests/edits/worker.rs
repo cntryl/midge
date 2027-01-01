@@ -654,8 +654,9 @@ fn should_recover_committed_worker_outputs_after_retiring_the_flushed_segment() 
     // Assert
     assert_eq!(writer.selected_prefix().unwrap().through, 6);
     assert_eq!(retired, CatalogOutcome::Retired(1));
-    assert!(!device.fs().exists(&retired_path).unwrap());
+    // A helper checks the old file, and a closing writer waits for it.
     drop(writer);
+    assert!(!device.fs().exists(&retired_path).unwrap());
     device.power_loss_with(|_| 0);
     assert_eq!(local::read(&device.fs(), DATABASE).unwrap().retired, 1);
     let (catalog, rows) = recovered(&device);
@@ -949,6 +950,12 @@ fn should_keep_publishing_when_cumulative_retired_tables_exceed_the_control_budg
     );
     drop(reader);
     replace_table(&handle, &memory, &mut live, 401).unwrap();
+    // A helper checks the file first. The limit only bounds a hang.
+    let give_up = std::time::Instant::now() + Duration::from_secs(60);
+    while device.files().contains_key(&pinned.name()) {
+        assert!(std::time::Instant::now() < give_up, "pinned table remains");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     replace_table(&handle, &memory, &mut live, 402).unwrap();
 
     // Assert

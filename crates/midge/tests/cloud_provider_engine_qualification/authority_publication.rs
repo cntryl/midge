@@ -21,7 +21,7 @@ const CHILD_ENV: &str = "MIDGE_AUTHORITY_RECOVERY_CONFIG";
 const CHILD_TEST: &str =
     "authority_publication::should_verify_acknowledged_state_in_fresh_recovery_process";
 const WAIT: Duration = Duration::from_secs(60);
-const INTENT_CLEAR_HOOK: &str = "midge::compaction::before_control_submission";
+const COMPACTION_HOOK: &str = "midge::compaction::before_control_submission";
 
 #[derive(Serialize, Deserialize)]
 struct RecoveryConfig {
@@ -86,10 +86,10 @@ fn should_preserve_authority_when_compaction_manifest_readback_is_interrupted() 
 fn run_compaction_manifest_schedule(boundary: Boundary) {
     let _scenario = fail::FailScenario::setup();
     let mut fixture = CompactionFixture::prepare(boundary);
-    fixture.arm_intent_clear_hook();
-    let (result, pointer_before_clear) = fixture.interrupt_intent_clear();
+    fixture.arm_manifest_gate();
+    let (result, before) = fixture.interrupt_manifest();
     let interrupted_manifest = interrupted_manifest(&fixture);
-    fixture.assert_result(result, &pointer_before_clear, &interrupted_manifest);
+    fixture.assert_result(result, &before, &interrupted_manifest);
     fixture.recover_fresh_cache(&interrupted_manifest);
 }
 
@@ -97,7 +97,6 @@ struct CompactionFixture {
     bucket: String,
     prefix: &'static str,
     directory: tempfile::TempDir,
-    initial_pointer: Root,
     boundary: Boundary,
     proxy: Proxy,
     recovered: Engine,
@@ -122,8 +121,7 @@ impl CompactionFixture {
         drop(engine);
         std::fs::remove_dir_all(&cache).unwrap();
 
-        let pointer_before = selected_root(&bucket, prefix);
-        let proxy = Proxy::start_intent_clear_manifest("127.0.0.1:9000".parse().unwrap(), boundary);
+        let proxy = Proxy::start_compaction_manifest("127.0.0.1:9000".parse().unwrap(), boundary);
         let recovered = Engine::open(
             options(&cache, &bucket, prefix, &proxy.endpoint)
                 .build()
@@ -135,24 +133,23 @@ impl CompactionFixture {
             bucket,
             prefix,
             directory,
-            initial_pointer: pointer_before,
             boundary,
             proxy,
             recovered,
         }
     }
 
-    fn arm_intent_clear_hook(&self) {
+    fn arm_manifest_gate(&self) {
         let control = Arc::clone(&self.proxy.control);
-        fail::cfg_callback(INTENT_CLEAR_HOOK, move || {
+        fail::cfg_callback(COMPACTION_HOOK, move || {
             control.arm();
         })
-        .expect("arm intent-clear publication boundary");
+        .expect("arm the compaction publication boundary");
     }
 
-    fn interrupt_intent_clear(&mut self) -> (Result<(), MidgeError>, Root) {
-        // Act: interrupt publication after the intent is selected, at the
-        // immutable PUT that would stage the settlement.
+    fn interrupt_manifest(&mut self) -> (Result<(), MidgeError>, Root) {
+        // Act: interrupt the immutable PUT that stages the compacted result.
+        let before = selected_root(&self.bucket, self.prefix);
         std::thread::scope(|scope| {
             let compaction = scope.spawn(|| self.recovered.compact_all());
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -165,59 +162,50 @@ impl CompactionFixture {
             if !self.proxy.control.has_reached_boundary() {
                 let outcome = compaction.join().expect("compaction worker");
                 panic!(
-                    "compaction ended without intent-clear boundary: {outcome:?}; requests={:?}",
+                    "compaction ended without staging a manifest: {outcome:?}; requests={:?}",
                     self.proxy.control.observations()
                 );
             }
             let manifest_put = self.proxy.control.reached();
             // Later compactions must not be interrupted too.
-            fail::remove(INTENT_CLEAR_HOOK);
-            let pointer_before_clear = selected_root(&self.bucket, self.prefix);
+            fail::remove(COMPACTION_HOOK);
+            let held = selected_root(&self.bucket, self.prefix);
             self.proxy.control.release();
             assert_eq!(manifest_put.method, "PUT");
             assert!(proxy::is_manifest_path(&manifest_put.path));
-            assert_ne!(
-                pointer_before_clear.intents, self.initial_pointer.intents,
-                "the held manifest follows the selected compaction intent"
+            assert_eq!(
+                (&held.manifest, &held.intents),
+                (&before.manifest, &before.intents),
+                "no part of the compaction may be selected before its manifest"
             );
             self.proxy.control.wait_finished();
-            (
-                compaction.join().expect("compaction request"),
-                pointer_before_clear,
-            )
+            (compaction.join().expect("compaction request"), before)
         })
     }
 
     fn assert_result(
         &self,
         result: Result<(), MidgeError>,
-        pointer_before_clear: &Root,
+        before: &Root,
         interrupted_manifest: &str,
     ) {
-        let pointer_after_clear = selected_root(&self.bucket, self.prefix);
-        assert_manifest_unselected(&pointer_after_clear, interrupted_manifest);
+        let after = selected_root(&self.bucket, self.prefix);
+        assert_manifest_unselected(&after, interrupted_manifest);
         match self.boundary {
             Boundary::DisconnectBeforePut | Boundary::LostResponse => {
-                result.expect("a fresh, verified manifest must settle the selected intent");
-                assert_ne!(pointer_after_clear.intents, pointer_before_clear.intents);
+                result.expect("a fresh, verified manifest must select the result");
+                assert_ne!(after.manifest, before.manifest);
                 assert_rows(&self.recovered);
             }
             Boundary::LostResponseAndReadback => {
-                assert!(
-                    matches!(
-                        result,
-                        Err(MidgeError::OutcomeUnknown(_) | MidgeError::Fenced(_))
-                    ),
-                    "unproven manifest outcome must fence the writer: {result:?}"
-                );
-                self.recovered
-                    .compact_all()
-                    .expect_err("no compaction may finish while the outcome is unproven");
+                result.expect_err("no compaction may finish with an unproven manifest");
+                let after = selected_root(&self.bucket, self.prefix);
                 assert_eq!(
-                    selected_root(&self.bucket, self.prefix),
-                    *pointer_before_clear,
-                    "the selected preparation must survive an unverified settlement"
+                    (&after.manifest, &after.intents),
+                    (&before.manifest, &before.intents),
+                    "an unproven manifest must leave the selection unchanged"
                 );
+                assert_rows(&self.recovered);
             }
             _ => unreachable!("only manifest interruption schedules are used"),
         }
@@ -225,10 +213,9 @@ impl CompactionFixture {
 
     fn recover_fresh_cache(&mut self, interrupted_manifest: &str) {
         self.proxy.allow_pointer_readbacks();
-        let shutdown = self.recovered.shutdown(Duration::from_secs(30));
-        if !matches!(self.boundary, Boundary::LostResponseAndReadback) {
-            shutdown.expect("settled writer must close cleanly");
-        }
+        self.recovered
+            .shutdown(Duration::from_secs(30))
+            .expect("nothing was left unresolved, so the writer must close cleanly");
         let cache = self.directory.path().join("fresh");
         assert!(!cache.exists());
         let before = selected_root(&self.bucket, self.prefix);
@@ -237,12 +224,6 @@ impl CompactionFixture {
         assert_rows(&reopened);
         let after_replay = selected_root(&self.bucket, self.prefix);
         assert_manifest_unselected(&after_replay, interrupted_manifest);
-        if matches!(self.boundary, Boundary::LostResponseAndReadback) {
-            assert_ne!(
-                after_replay.intents, before.intents,
-                "the successor must resolve the retained prepared intent before serving"
-            );
-        }
         reopened
             .compact_all()
             .expect("recovered owner can publish compaction");
