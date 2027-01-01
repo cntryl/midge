@@ -53,7 +53,7 @@ pub(super) fn unverified_for_test(table: super::Identity) -> VerifiedTable {
             table,
             family: 0,
         },
-        length: 1,
+        length: FOOTER_SIZE as u64,
         digest: [1; 32],
         max_sequence: 1,
         remote: None,
@@ -249,16 +249,10 @@ impl TableId {
     pub fn decode(self, bytes: &[u8]) -> MidgeResult<VerifiedTable> {
         self.validate()?;
         let selected: VerifiedTable = wire::decode(MAGIC, bytes)?;
-        if selected.id != self
-            || selected.length < FOOTER_SIZE as u64
-            || selected.digest == [0; 32]
-            || selected
-                .remote
-                .as_ref()
-                .is_some_and(|version| !version.valid())
-        {
+        if selected.id != self {
             return Err(invalid("selected V12 reference"));
         }
+        selected.validate()?;
         Ok(selected)
     }
 }
@@ -284,7 +278,18 @@ impl VerifiedTable {
         if self.id.database != root.database || self.remote.is_some() != root.active.is_none() {
             return Err(invalid("wrong table namespace"));
         }
-        self.id.decode(&self.encode()?).map(|_| ())
+        self.validate()
+    }
+
+    fn validate(&self) -> MidgeResult<()> {
+        self.id.validate()?;
+        if self.length < FOOTER_SIZE as u64
+            || self.digest == [0; 32]
+            || self.remote.as_ref().is_some_and(|version| !version.valid())
+        {
+            return Err(invalid("selected V12 reference"));
+        }
+        Ok(())
     }
 
     pub(super) fn check_contents(&self, fs: &dyn ReadFs) -> MidgeResult<()> {

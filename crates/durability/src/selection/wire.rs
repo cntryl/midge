@@ -30,7 +30,23 @@ pub(super) fn encode_bounded<T: Serialize>(
     let length = u32::try_from(frame.len() - HEADER).map_err(|_| invalid("length"))?;
     frame[8..HEADER].copy_from_slice(&length.to_le_bytes());
     frame.extend_from_slice(&crc32c::crc32c(&frame).to_le_bytes());
+    #[cfg(test)]
+    FRAME_BYTES.with(|bytes| bytes.set(bytes.get() + frame.len()));
     Ok(frame)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Frame bytes that `run` encodes on this thread. Decoding encodes a frame
+/// again to compare it, so it counts as well.
+#[cfg(test)]
+pub(super) fn count_bytes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = FRAME_BYTES.get();
+    let value = run();
+    (value, FRAME_BYTES.get() - before)
 }
 
 pub(super) fn decode<T: Serialize + DeserializeOwned>(
