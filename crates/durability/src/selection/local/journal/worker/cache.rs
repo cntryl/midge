@@ -2,8 +2,8 @@
 //! uploader can read the immutable history without blocking the next group.
 use super::{
     bounded, enqueue, invalid, with_effect, Arc, JournalWriter, Log, MidgeError, MidgeResult,
-    Mutex, PendingWriterEffect, Progress, Request, RwLock, SegmentTail, SelectedWalPrefix, Sender,
-    Worker, WriteAuthority,
+    Mutex, PendingWriterEffect, Progress, Receiver, Request, RwLock, SegmentTail,
+    SelectedWalPrefix, Sender, Worker, WriteAuthority,
 };
 use crate::selection::cache_authority::{CacheCut, CacheGrant};
 use cntryl_midge_core::common::OperationDeadline;
@@ -50,6 +50,20 @@ impl CacheHandle {
         self.submit(deadline, |effect, response| {
             Request::SealCache(SealRequest { effect, response })
         })
+    }
+
+    /// [`Self::seal`] without waiting for the receipt. An error means that
+    /// nothing was submitted.
+    pub(in crate::selection) fn submit_seal(
+        &self,
+        timeout: std::time::Duration,
+    ) -> MidgeResult<Receiver<MidgeResult<CacheCut>>> {
+        let (effect, _root) =
+            PendingWriterEffect::admit(self.authority.read().clone(), None, timeout)?;
+        let (response, receipt) = bounded(1);
+        let request = Request::SealCache(SealRequest { effect, response });
+        enqueue(&self.requests, &self.progress, request)?;
+        Ok(receipt)
     }
 
     pub(in crate::selection) fn extend(

@@ -54,6 +54,12 @@ const WHOLE_BODY_COPIES: usize = 3;
 /// Besides the one body of an upload that does not copy it.
 const REQUEST_WORKSPACE: usize = 1024 * 1024;
 
+/// The largest segment that `memory` can always upload.
+#[must_use]
+pub fn uploadable_segment_bytes(memory: usize) -> usize {
+    memory.saturating_sub(REQUEST_WORKSPACE)
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     New,
@@ -100,22 +106,29 @@ impl UploadPlan {
         mode: Stage,
     ) -> MidgeResult<(StagedWal, ResourceReservation)> {
         let bytes = usize::try_from(prefix.end).map_err(|_| invalid("cached WAL extent"))?;
-        // A segment that can never have its copies is sent without them, and
-        // read back from the provider in bounded ranges instead.
-        let copied = bytes.saturating_mul(WHOLE_BODY_COPIES);
-        let oversized = copied > memory.capacity();
-        let charge = if oversized {
-            bytes.saturating_add(REQUEST_WORKSPACE)
-        } else {
-            copied
+        // Without room for its copies, a segment is sent without them, and
+        // read back from the provider in bounded ranges instead. The memory
+        // can be held by rows that only this upload allows to be flushed.
+        let copies = bytes.saturating_mul(WHOLE_BODY_COPIES);
+        let alone = bytes.saturating_add(REQUEST_WORKSPACE);
+        let (charge, owned) = match memory.reserve(copies, "cached WAL upload") {
+            Ok(resident) => (Ok(resident), false),
+            Err(_) if alone < copies => (
+                memory.reserve_with_capacity_check(alone, "cached WAL upload"),
+                true,
+            ),
+            Err(_) => (
+                memory.reserve_with_capacity_check(copies, "cached WAL upload"),
+                false,
+            ),
         };
-        let resident = memory.reserve_with_capacity_check(charge, "cached WAL upload")?;
+        let resident = charge?;
         let path = local::segment_path(prefix.segment);
         let file = fs
             .open_read(&path)
             .map_err(|e| e.into_midge_for_existing_file(&path.0))?;
         let body = file.read_at(0, prefix.end).map_err(FsError::into_midge)?;
-        let staged = if oversized {
+        let staged = if owned {
             // The only handle, so this takes over the allocation.
             self.stage_owned_body(body.into(), prefix, previous, deadline, mode)?
         } else {

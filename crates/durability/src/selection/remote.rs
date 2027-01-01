@@ -45,7 +45,8 @@ pub use history::WalReadWindow;
 pub use inspect::CloudInspection;
 pub use owner::{
     CacheOwner, CloudCheckpoint, CloudCompaction, CloudCompactionHandle, CloudFlush,
-    CloudFlushHandle, CloudReadLease, CompactionPartitions, FamilyChange, FamilyEdit, PrivateSeal,
+    CloudFlushHandle, CloudReadLease, CompactionPartitions, FamilyChange, FamilyEdit, PrivateCut,
+    PrivateSeal,
 };
 pub use reads::CloudSelection;
 pub use stores::RemoteStores;

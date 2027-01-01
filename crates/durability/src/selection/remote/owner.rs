@@ -13,7 +13,7 @@ use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 use cntryl_midge_core::io::Fs;
 use cntryl_midge_core::telemetry::{CommitLinks, CounterSink};
-use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
+use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -39,7 +39,44 @@ pub struct PrivateSeal {
     pub publication: Receiver<MidgeResult<CacheBarrier>>,
 }
 
+/// Segments sealed in the private log while an earlier publication was still
+/// pending. The cut stays publishable after later appends and seals, and the
+/// newest one covers every older one.
+#[derive(Clone)]
+pub struct PrivateCut(super::CacheCut);
+
+impl PrivateCut {
+    #[must_use]
+    pub fn next(&self) -> SelectedWalPrefix {
+        self.0.next()
+    }
+}
+
+/// The receipt of [`CacheOwner::seal_private`].
+pub struct PrivateCutReceipt(Receiver<MidgeResult<super::CacheCut>>);
+
+impl PrivateCutReceipt {
+    /// # Errors
+    /// Reports a receipt that is not there yet or can never arrive.
+    pub fn try_recv(&self) -> Result<MidgeResult<PrivateCut>, TryRecvError> {
+        self.0.try_recv().map(|cut| cut.map(PrivateCut))
+    }
+
+    /// Wake `select` when the receipt arrives.
+    pub fn register<'a>(&'a self, select: &mut crossbeam::channel::Select<'a>) {
+        select.recv(&self.0);
+    }
+}
+
+/// The traced commits of each sealed segment.
+pub type SegmentCommits = Vec<(u64, Arc<CommitLinks>)>;
+
 enum Command {
+    Publish(
+        PrivateCut,
+        SegmentCommits,
+        Sender<MidgeResult<CacheBarrier>>,
+    ),
     Seal(Option<Arc<CommitLinks>>, Sender<MidgeResult<PrivateSeal>>),
     Inspect(
         Box<CloudCheckpoint>,
@@ -155,6 +192,35 @@ impl CacheOwner {
         commits: Option<Arc<CommitLinks>>,
     ) -> MidgeResult<Receiver<MidgeResult<PrivateSeal>>> {
         self.submit(|reply| Command::Seal(commits, reply))
+    }
+
+    /// Seal the open segment in the private log alone, so that it cannot grow
+    /// while an earlier publication is pending. [`Self::publish`] the newest
+    /// cut when that publication is complete.
+    ///
+    /// # Errors
+    /// Refuses a stopped owner or a busy journal before admission. The
+    /// receipt reports `Busy` if the segment stayed open and can be sealed
+    /// later.
+    pub fn seal_private(&self, timeout: Duration) -> MidgeResult<PrivateCutReceipt> {
+        let owner = self.mailbox.as_ref().ok_or_else(stopped)?;
+        let cache = owner.authority.upgrade().ok_or_else(stopped)?;
+        cache.check()?;
+        let worker = cache.worker.get().ok_or_else(stopped)?;
+        worker.submit_seal(timeout).map(PrivateCutReceipt)
+    }
+
+    /// Publish every segment through `cut` in order. Each upload links to its
+    /// own entry of `commits`.
+    ///
+    /// # Errors
+    /// Refuses a closed owner or a full control queue before admission.
+    pub fn publish(
+        &self,
+        cut: PrivateCut,
+        commits: SegmentCommits,
+    ) -> MidgeResult<Receiver<MidgeResult<CacheBarrier>>> {
+        self.submit(|reply| Command::Publish(cut, commits, reply))
     }
 
     /// Where uploads of the control, WAL and table stores are counted.
@@ -427,11 +493,28 @@ struct Body {
 struct PendingCut {
     cut: super::CacheCut,
     // Telemetry only. Kept with the cut so a retry links to the same commits.
-    commits: Option<Arc<CommitLinks>>,
+    commits: SegmentCommits,
     completed: Sender<MidgeResult<CacheBarrier>>,
     failures: u32,
     pressure_failures: u32,
     due: Instant,
+}
+
+impl PendingCut {
+    fn new(
+        cut: super::CacheCut,
+        commits: SegmentCommits,
+        completed: Sender<MidgeResult<CacheBarrier>>,
+    ) -> Self {
+        Self {
+            cut,
+            commits,
+            completed,
+            failures: 0,
+            pressure_failures: 0,
+            due: Instant::now(),
+        }
+    }
 }
 
 impl Command {
@@ -445,6 +528,9 @@ impl Command {
             | Self::Compact(..)
             | Self::Reserve { .. }) => return Some(work),
             Self::Seal(_, reply) => {
+                let _ = reply.send(Err(busy));
+            }
+            Self::Publish(_, _, reply) => {
                 let _ = reply.send(Err(busy));
             }
             Self::Inspect(_, _, reply) => {
@@ -505,6 +591,9 @@ impl Coordinator {
             match request {
                 Command::Seal(commits, reply) => {
                     pending = self.seal(commits, &reply, &deadline);
+                }
+                Command::Publish(cut, commits, completed) => {
+                    pending = self.attempt(PendingCut::new(cut.0, commits, completed), &deadline);
                 }
                 Command::Inspect(checkpoint, memory, reply) => {
                     let deadline = deadline.earlier(checkpoint.deadline);
@@ -594,18 +683,9 @@ impl Coordinator {
             next: cut.next(),
             publication,
         }));
+        let commits = cut.sealed_segment().zip(commits).into_iter().collect();
         // Even a departed waiter cannot cancel the already admitted cut.
-        self.attempt(
-            PendingCut {
-                cut,
-                commits,
-                completed,
-                failures: 0,
-                pressure_failures: 0,
-                due: Instant::now(),
-            },
-            deadline,
-        )
+        self.attempt(PendingCut::new(cut, commits, completed), deadline)
     }
 
     fn attempt(
@@ -622,8 +702,9 @@ impl Coordinator {
                 // previous process. No traced commit is in those.
                 let commits = pending
                     .commits
-                    .clone()
-                    .filter(|_| pending.cut.sealed_segment() == Some(upload.segment()));
+                    .iter()
+                    .find(|(segment, _)| *segment == upload.segment())
+                    .map(|(_, commits)| commits.clone());
                 let (reply, receipt) = bounded(1);
                 self.uploads
                     .send(Body {
