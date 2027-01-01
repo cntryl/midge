@@ -100,6 +100,7 @@ fn stalled() -> MidgeResult<EventLoop> {
 
 fn make_room(event_loop: &mut EventLoop) {
     event_loop.state.limits.l0_compaction_trigger = 16;
+    event_loop.state.limits.max_immutable_memtables = 4;
 }
 
 fn applied_at(response: &RuntimeResponse) -> u64 {

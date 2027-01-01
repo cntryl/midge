@@ -395,17 +395,21 @@ impl EventLoop {
     /// prompt an earlier seal; the segment's own triggers still seal it.
     fn deferred_callers_at_limit(&mut self) -> bool {
         let deferred = &mut self.pipeline.wal_commits.deferred;
+        let router = &self.routing.router;
+        // Submitted commits have their own limit.
         let at_limit = |deferred: &VecDeque<DeferredMutation>| {
             deferred
                 .iter()
-                .filter(|pending| pending.message.request_id().is_some())
+                .filter(|pending| {
+                    let request_id = pending.message.request_id();
+                    request_id.is_some_and(|id| !router.is_submitted(id))
+                })
                 .count()
                 >= MAX_DEFERRED_CALLERS
         };
         if !at_limit(deferred) {
             return false;
         }
-        let router = &self.routing.router;
         deferred.retain(|pending| match pending.message {
             RuntimeMsg::SealWalForCloud { request_id, .. }
             | RuntimeMsg::WaitCloudDurable { request_id, .. } => {

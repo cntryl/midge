@@ -163,8 +163,15 @@ impl EventLoop {
     }
 
     /// Call after a commit was answered by any route.
+    /// The commit passed admission, so later ones no longer wait behind it.
+    pub(super) fn commit_admitted(&self, request_id: u64) {
+        self.parked.admitted(request_id);
+        self.submission_order.end(request_id);
+    }
+
     pub(super) fn finish_commit(&self, request_id: u64) {
         self.parked.forget(request_id);
+        self.submission_order.end(request_id);
         for (waiter, cf_id) in self.settle.finish(request_id) {
             self.answer_settle(waiter, cf_id);
         }

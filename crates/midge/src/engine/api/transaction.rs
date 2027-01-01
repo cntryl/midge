@@ -9,16 +9,18 @@
 use super::iterator::ScanLatencyObserver;
 use super::{Query, ScanIterator};
 use crate::engine::api::write_options::effective_wal_durability_policy;
+use crate::engine::api::{CommitRelease, ExpectedCommit};
 use crate::engine::ingest::IngestCoordinator;
 use crate::engine::ColumnFamilyId;
 use crate::runtime::read_snapshot::{SnapshotCell, SnapshotScan, BATCH_GET_CHUNK};
 use crate::runtime::transaction_spill::{
     IntentEntry, IntentKeyScan, IntentLookup, TransactionMemoryPool, TransactionWriteSet,
 };
-use crate::runtime::{KeyAssertion, RuntimeHandle};
+use crate::runtime::{Confirmation, KeyAssertion, PendingCommit, RuntimeHandle, SentCommit};
 use bytes::Bytes;
 use cntryl_midge_core::common::ResourceLimitReason;
 use cntryl_midge_core::common::{MidgeError, MidgeResult};
+use cntryl_midge_core::telemetry::metrics::CommitDurabilityKind;
 use cntryl_midge_core::types::ConflictPolicy;
 use cntryl_midge_table::memtable::SingleSourceRows;
 use std::ops::ControlFlow;
@@ -79,7 +81,8 @@ pub struct Transaction {
     /// Owns the active snapshot registration for this transaction.
     snapshot_pin: SnapshotPinGuard,
     /// Keeps the runtime alive until this transaction is fully dropped.
-    runtime_transaction_guard: crate::runtime::RuntimeTransactionGuard,
+    /// Taken by a commit, which then keeps it until it is answered.
+    runtime_transaction_guard: Option<crate::runtime::RuntimeTransactionGuard>,
 }
 
 /// Borrows the transaction's runtime handle instead of cloning it: the
@@ -117,12 +120,9 @@ struct CommitTiming {
 
 impl CommitTiming {
     fn maybe_start() -> Option<Self> {
-        crate::diagnostics::transaction_commit_timing_enabled().then(|| {
-            crate::diagnostics::clear_current_transaction_submit_timing();
-            Self {
-                started_at: Instant::now(),
-                sample: crate::diagnostics::TransactionCommitTimingSample::default(),
-            }
+        crate::diagnostics::transaction_commit_timing_enabled().then(|| Self {
+            started_at: Instant::now(),
+            sample: crate::diagnostics::TransactionCommitTimingSample::default(),
         })
     }
 
@@ -130,17 +130,19 @@ impl CommitTiming {
         timing.map(|_| Instant::now())
     }
 
-    fn record_submit(timing: &mut Option<Self>, started_at: Option<Instant>) {
+    /// Split the time since `started_at` into the wait for application and
+    /// the wait for the durability step after it.
+    fn record_answer(
+        timing: &mut Option<Self>,
+        started_at: Option<Instant>,
+        applied_at: Option<Instant>,
+    ) {
         if let (Some(timing), Some(started_at)) = (timing.as_mut(), started_at) {
-            let submit_timing = crate::diagnostics::take_current_transaction_submit_timing();
-            timing.sample.submit_apply_transaction_ns = duration_as_nanos(started_at.elapsed());
-            timing.sample.runtime_apply_ns = submit_timing.runtime_apply;
-        }
-    }
-
-    fn record_durability(timing: &mut Option<Self>, started_at: Option<Instant>) {
-        if let (Some(timing), Some(started_at)) = (timing.as_mut(), started_at) {
-            timing.sample.durability_finalize_ns = duration_as_nanos(started_at.elapsed());
+            let applied_at = applied_at.unwrap_or_else(Instant::now);
+            let applying = duration_as_nanos(applied_at.saturating_duration_since(started_at));
+            timing.sample.submit_apply_transaction_ns = applying;
+            timing.sample.runtime_apply_ns = applying;
+            timing.sample.durability_finalize_ns = duration_as_nanos(applied_at.elapsed());
         }
     }
 
@@ -170,12 +172,19 @@ enum CommitAction {
     },
 }
 
-#[derive(Clone, Copy)]
-enum Confirmation {
-    AtApplication,
-    SyncAssertions,
-    CoverAssertions,
-    CoverWrite,
+/// Where a commit stands once this call is done with it.
+enum Started {
+    Done(MidgeResult<u64>),
+    Sent(SentCommit, ExpectedCommit),
+}
+
+/// What a commit call knows about itself while it starts.
+struct CommitRequest {
+    opts: crate::engine::api::WriteOptions,
+    /// The caller does not wait, so nothing here may make it wait either.
+    submitted: bool,
+    started: Instant,
+    applied_at: Option<Arc<std::sync::OnceLock<Instant>>>,
 }
 
 /// The durability a commit asked for, for latency attribution and spans.
@@ -437,7 +446,7 @@ impl std::iter::Iterator for TransactionScan<'_> {
 }
 
 /// Name the column family of a refusal that does not name one yet.
-fn name_family(error: MidgeError, family: u32) -> MidgeError {
+pub(super) fn name_family(error: MidgeError, family: u32) -> MidgeError {
     match error {
         MidgeError::ResourceLimit(limit) if limit.family().is_none() => {
             limit.with_family(family).into()
@@ -482,7 +491,7 @@ impl Transaction {
             memory_mode: init.memory_mode,
             cloud_mode: init.cloud_mode,
             snapshot_pin: SnapshotPinGuard::new(init.id),
-            runtime_transaction_guard: init.runtime_transaction_guard,
+            runtime_transaction_guard: Some(init.runtime_transaction_guard),
         }
     }
 
@@ -760,59 +769,177 @@ impl Transaction {
         self.commit_inner(opts)
     }
 
-    /// Hand the commit to the engine and return without waiting for it.
+    /// Hand the commit to the engine and return without waiting for it. The
+    /// returned handle gives the outcome later.
+    ///
+    /// One thread can have many commits in flight this way, and they can share
+    /// a sync or an upload. Commits of one column family submitted by one
+    /// thread are applied in the order they were submitted; a later
+    /// [`Self::commit`] may overtake them. The engine runs the durability step
+    /// itself, whether or not the handle is asked.
+    ///
+    /// This call does not wait for the engine: it does not sleep for
+    /// [`WriteBackpressureConfig`](crate::WriteBackpressureConfig) soft limits,
+    /// and a full request queue refuses the commit at once. With
+    /// [`WriteOptions::with_admission_timeout`](crate::WriteOptions::with_admission_timeout)
+    /// the engine, not the caller, waits for room.
     ///
     /// # Errors
     ///
-    /// Returns an error when the commit is refused before the engine takes it.
+    /// Returns an error when the commit is refused before the engine takes it;
+    /// such a commit never applies. `WriteStall` with reason `QueueFull` also
+    /// means that 1024 submitted commits are unanswered. Every later failure is
+    /// reported by the handle, as [`Self::commit`] would report it.
     pub fn submit(
-        self,
+        mut self,
         opts: crate::engine::api::WriteOptions,
     ) -> MidgeResult<crate::engine::api::CommitHandle> {
-        Ok(crate::engine::api::CommitHandle::ready(
-            self.commit_with_sequence(opts),
-        ))
+        use crate::engine::api::CommitHandle;
+        let request = CommitRequest {
+            opts,
+            submitted: true,
+            started: Instant::now(),
+            applied_at: None,
+        };
+        match self.start_commit(&request, &mut None)? {
+            Started::Done(result) => result.map(|sequence| CommitHandle::done(Ok(sequence))),
+            Started::Sent(sent, expected) => Ok(CommitHandle::open(sent, expected)),
+        }
     }
 
     fn commit_inner(mut self, opts: crate::engine::api::WriteOptions) -> MidgeResult<u64> {
-        self.runtime_transaction_guard.release_application_hold();
         let mut timing = CommitTiming::maybe_start();
-        let commit_started = Instant::now();
-
-        self.validate_assertions()?;
-        // Nothing past this point reads the snapshot, and it must not be what
-        // keeps a flushed memtable charged while this commit is admitted. The
-        // registration conflict detection relies on stays until the end.
-        self.read_snapshot = None;
-        let action = self.commit_action(opts);
-        let record_latency = !self.is_read_only()
-            && (action.is_ok() || (!self.has_writes() && self.assertions.is_empty()));
-        let result = match action {
-            Ok(CommitAction::ReleaseSnapshot) => Ok(self.start_sequence),
-            Ok(CommitAction::SyncEmpty) => {
-                let started = CommitTiming::phase_start(timing.as_ref());
-                let result = self.sync().map(|()| self.start_sequence);
-                CommitTiming::record_durability(&mut timing, started);
-                result
-            }
-            Ok(CommitAction::Submit {
-                policy,
-                confirmation,
-            }) => {
-                self.submit_and_confirm(policy, confirmation, opts.admission_timeout(), &mut timing)
+        let applied_at = timing.is_some().then(Arc::default);
+        let request = CommitRequest {
+            opts,
+            submitted: false,
+            started: Instant::now(),
+            applied_at: applied_at.clone(),
+        };
+        let phase = CommitTiming::phase_start(timing.as_ref());
+        let result = match self.start_commit(&request, &mut timing) {
+            Ok(Started::Done(result)) => result,
+            Ok(Started::Sent(sent, expected)) => {
+                let response = self.runtime_handle.wait_commit(&sent);
+                let applied_at = applied_at.and_then(|at| at.get().copied());
+                #[cfg(test)]
+                crate::engine::tests::snapshot_publication::pause_caller();
+                CommitTiming::record_answer(&mut timing, phase, applied_at);
+                expected.outcome(response)
             }
             Err(error) => Err(error),
         };
+        CommitTiming::finish(timing, result.is_ok());
+        result
+    }
 
+    /// Check a commit and hand it to the runtime. Both [`Self::commit`] and
+    /// [`Self::submit`] go through here.
+    fn start_commit(
+        &mut self,
+        request: &CommitRequest,
+        timing: &mut Option<CommitTiming>,
+    ) -> MidgeResult<Started> {
+        if let Some(guard) = self.runtime_transaction_guard.as_mut() {
+            guard.release_application_hold();
+        }
+        let family = self.cf_id;
+        self.validate_assertions()?;
+        // Conflicts and assertions are checked against the live state from
+        // here on, so stop holding the snapshot's sources: an open read view
+        // keeps a flushed memtable charged while this commit is admitted. The
+        // registration conflict detection relies on stays until the runtime
+        // answers.
+        self.read_snapshot = None;
+        let action = self.commit_action(request.opts);
+        let latency = (!self.is_read_only()
+            && (action.is_ok() || (!self.has_writes() && self.assertions.is_empty())))
+        .then(|| (durability_kind(request.opts), request.started));
+        let sent = match action {
+            Ok(CommitAction::ReleaseSnapshot) => {
+                let result = Ok(self.start_sequence);
+                return Ok(Started::Done(self.finish_here(result, latency, timing)));
+            }
+            Ok(CommitAction::SyncEmpty) => self.send_empty_sync(request, latency),
+            Ok(CommitAction::Submit {
+                policy,
+                confirmation,
+            }) => self.send_intents(request, latency, policy, confirmation),
+            Err(error) => {
+                let result = Err(error);
+                return Ok(Started::Done(self.finish_here(result, latency, timing)));
+            }
+        };
+        sent.map(|(sent, expected)| Started::Sent(sent, expected))
+            .map_err(|error| name_family(error, family))
+    }
+
+    /// Finish a commit that needs nothing from the runtime.
+    fn finish_here(
+        &mut self,
+        result: MidgeResult<u64>,
+        latency: Option<(CommitDurabilityKind, Instant)>,
+        timing: &mut Option<CommitTiming>,
+    ) -> MidgeResult<u64> {
         let unregister_started_at = CommitTiming::phase_start(timing.as_ref());
         self.unregister_snapshot();
-        CommitTiming::record_unregister(&mut timing, unregister_started_at);
-        CommitTiming::finish(timing, result.is_ok());
-        if record_latency {
-            self.record_commit_latency(opts, commit_started);
+        CommitTiming::record_unregister(timing, unregister_started_at);
+        if let Some((kind, started)) = latency {
+            let elapsed = started.elapsed();
+            self.runtime_handle
+                .diagnostics
+                .record(|m| m.record_commit_latency(kind, elapsed));
         }
         let family = self.cf_id;
         result.map_err(|error| name_family(error, family))
+    }
+
+    /// Move what the transaction holds into a commit that the runtime keeps
+    /// until it answers.
+    fn pending_commit(
+        &mut self,
+        request: &CommitRequest,
+        latency: Option<(CommitDurabilityKind, Instant)>,
+        confirmation: Confirmation,
+    ) -> MidgeResult<PendingCommit> {
+        let slot = if request.submitted {
+            let slot = self.runtime_handle.submitted_slot().ok_or_else(|| {
+                MidgeError::write_stall(
+                    cntryl_midge_core::common::WriteStallReason::QueueFull,
+                    "too many submitted commits are unanswered".to_string(),
+                )
+            })?;
+            Some(slot)
+        } else {
+            None
+        };
+        self.snapshot_pin.active = false;
+        let release = CommitRelease {
+            pins: Arc::clone(&self.runtime_handle.snapshot_pins),
+            snapshot_id: self.snapshot_pin.snapshot_id,
+            guard: self.runtime_transaction_guard.take(),
+            diagnostics: Arc::clone(&self.runtime_handle.diagnostics),
+            coordinator: Arc::clone(&self.coordinator),
+            latency,
+            applied_at: request.applied_at.clone(),
+        };
+        Ok(PendingCommit::new(confirmation, slot, Box::new(release)))
+    }
+
+    fn send_empty_sync(
+        &mut self,
+        request: &CommitRequest,
+        latency: Option<(CommitDurabilityKind, Instant)>,
+    ) -> MidgeResult<(SentCommit, ExpectedCommit)> {
+        let request_id = crate::runtime::next_request_id()?;
+        let pending = self.pending_commit(request, latency, Confirmation::AtApplication)?;
+        let expected = ExpectedCommit {
+            op_count: None,
+            start_sequence: self.start_sequence,
+            family: self.cf_id,
+        };
+        let sent = self.runtime_handle.send_commit_sync(request_id, pending)?;
+        Ok((sent, expected))
     }
 
     fn commit_action(&self, opts: crate::WriteOptions) -> MidgeResult<CommitAction> {
@@ -829,7 +956,9 @@ impl Transaction {
         }
         let confirmation = match (self.has_writes(), opts.policy()) {
             (true, crate::DurabilityPolicy::CloudStrict) => Confirmation::CoverWrite,
-            (false, crate::DurabilityPolicy::CloudStrict) => Confirmation::CoverAssertions,
+            (false, crate::DurabilityPolicy::CloudStrict) => {
+                Confirmation::CoverAssertions(self.cf_id)
+            }
             (false, crate::DurabilityPolicy::Sync) => Confirmation::SyncAssertions,
             _ => Confirmation::AtApplication,
         };
@@ -839,62 +968,64 @@ impl Transaction {
         })
     }
 
-    fn submit_and_confirm(
+    fn send_intents(
         &mut self,
+        request: &CommitRequest,
+        latency: Option<(CommitDurabilityKind, Instant)>,
         policy: cntryl_midge_durability::wal::DurabilityPolicy,
         confirmation: Confirmation,
-        admission_timeout: Option<std::time::Duration>,
-        timing: &mut Option<CommitTiming>,
-    ) -> MidgeResult<u64> {
+    ) -> MidgeResult<(SentCommit, ExpectedCommit)> {
         let conflict_policy = match self.conflict_policy() {
             ConflictPolicy::LastWriteWins => crate::runtime::ConflictPolicy::LastWriteWins,
             ConflictPolicy::AbortOnWriteConflict => {
                 crate::runtime::ConflictPolicy::AbortOnWriteConflict
             }
         };
-        let key_assertions = self.take_key_assertions();
+        let assertions = self.take_key_assertions();
         if self.has_writes() && policy == cntryl_midge_durability::wal::DurabilityPolicy::BestEffort
         {
             self.track_unlogged_submission();
         }
-        let started = CommitTiming::phase_start(timing.as_ref());
-        let submitted = self.submit_prepared_intents(
-            key_assertions,
-            Some(policy),
-            conflict_policy,
-            admission_timeout,
-            timing.is_some(),
-        );
-        CommitTiming::record_submit(timing, started);
-        if matches!(submitted, Err(MidgeError::WriteStall(_))) {
+        let sent = self
+            .pending_commit(request, latency, confirmation)
+            .and_then(|pending| {
+                self.send_prepared_intents(
+                    pending,
+                    assertions,
+                    Some(policy),
+                    conflict_policy,
+                    request.opts.admission_timeout(),
+                )
+            });
+        // The runtime counts the refusals that arrive in a response.
+        if matches!(sent, Err(MidgeError::WriteStall(_))) {
             self.runtime_handle
                 .diagnostics
                 .record_write_admission_rejection(
                     crate::diagnostics::WriteAdmissionRejection::Commit,
                 );
         }
-        let sequence = submitted?;
-        #[cfg(test)]
-        crate::engine::tests::snapshot_publication::pause_caller();
-
-        let started = CommitTiming::phase_start(timing.as_ref());
-        let result = self.confirm_application(sequence, confirmation);
-        CommitTiming::record_durability(timing, started);
-        result.map(|()| sequence)
+        sent
     }
 
-    fn submit_prepared_intents(
+    fn send_prepared_intents(
         &mut self,
+        pending: PendingCommit,
         key_assertions: Vec<crate::runtime::KeyAssertion>,
         durability_policy: Option<cntryl_midge_durability::wal::DurabilityPolicy>,
         conflict_policy: crate::runtime::ConflictPolicy,
         admission_timeout: Option<std::time::Duration>,
-        collect_submit_timing: bool,
-    ) -> MidgeResult<u64> {
-        if self.write_set.has_spills() {
+    ) -> MidgeResult<(SentCommit, ExpectedCommit)> {
+        let mut expected = ExpectedCommit {
+            op_count: None,
+            start_sequence: self.start_sequence,
+            family: self.cf_id,
+        };
+        let sent = if self.write_set.has_spills() {
             let mut source = self.write_set.take_source();
             source.own_assertion_charge(self.assertion_charge.take());
             source.set_family(self.cf_id);
+            expected.op_count = Some(source.len());
             self.coordinator.submit_spilled_ops(
                 &self.runtime_handle,
                 crate::runtime::SpilledTransactionSubmission {
@@ -908,12 +1039,13 @@ impl Transaction {
                     ),
                     admission_timeout,
                 },
-                collect_submit_timing,
+                pending,
             )
         } else {
             let (runtime_ops, charge) = self
                 .write_set
                 .take_in_memory_ops(self.assertion_charge.take());
+            expected.op_count = Some(runtime_ops.len());
             self.coordinator.submit_ops(
                 &self.runtime_handle,
                 crate::runtime::TransactionSubmission {
@@ -925,9 +1057,10 @@ impl Transaction {
                     conflict_policy,
                     admission_timeout,
                 },
-                collect_submit_timing,
+                pending,
             )
-        }
+        }?;
+        Ok((sent, expected))
     }
 
     fn track_unlogged_submission(&self) {
@@ -947,18 +1080,6 @@ impl Transaction {
                 dirty.insert(self.cf_id);
             }
         }
-    }
-
-    /// Attribute this commit's wall-clock latency to the durability it asked
-    /// for. Commits that fail after reaching the runtime count too, since a
-    /// caller waited for them; commits rejected before any engine work (an
-    /// invalid option combination, a missing snapshot) are not timed.
-    fn record_commit_latency(&self, opts: crate::engine::api::WriteOptions, started: Instant) {
-        let kind = durability_kind(opts);
-        let elapsed = started.elapsed();
-        self.runtime_handle
-            .diagnostics
-            .record(|m| m.record_commit_latency(kind, elapsed));
     }
 
     fn validate_assertions(&self) -> MidgeResult<()> {
@@ -1015,47 +1136,6 @@ impl Transaction {
     #[must_use]
     pub(crate) fn start_sequence(&self) -> u64 {
         self.start_sequence
-    }
-
-    fn sync(&self) -> MidgeResult<()> {
-        self.wait_for_barrier(crate::runtime::RuntimeMsg::WalSync {
-            request_id: crate::runtime::next_request_id()?,
-        })
-    }
-
-    fn confirm_application(&self, sequence: u64, confirmation: Confirmation) -> MidgeResult<()> {
-        match confirmation {
-            Confirmation::AtApplication => Ok(()),
-            Confirmation::SyncAssertions => self.sync(),
-            Confirmation::CoverAssertions => {
-                self.wait_for_barrier(crate::runtime::RuntimeMsg::WaitCloudDurable {
-                    request_id: crate::runtime::next_request_id()?,
-                    sequence,
-                    asserted_family: Some(self.cf_id),
-                })
-            }
-            Confirmation::CoverWrite => {
-                // Even a failure to allocate a request ID here follows application.
-                let result = crate::runtime::next_request_id().and_then(|request_id| {
-                    self.wait_for_barrier(crate::runtime::RuntimeMsg::SealWalForCloud {
-                        request_id,
-                        sequence,
-                        wait_for_ack: true,
-                    })
-                });
-                result.map_err(|error| post_apply_durability_error(error, sequence))
-            }
-        }
-    }
-
-    fn wait_for_barrier(&self, message: crate::runtime::RuntimeMsg) -> MidgeResult<()> {
-        match self.runtime_handle.send_and_wait(message)? {
-            crate::runtime::RuntimeResponse::Ok { .. } => Ok(()),
-            crate::runtime::RuntimeResponse::Error { error, .. } => Err(error),
-            _ => Err(MidgeError::Internal(
-                "Unexpected response to a commit durability barrier".to_string(),
-            )),
-        }
     }
 
     /// Get a value within this transaction (read-your-own-writes semantics)
@@ -1441,23 +1521,10 @@ impl Drop for Transaction {
     }
 }
 
-/// Classify a failure from the durability step that runs after a commit was
-/// already applied and made visible. Retry-later kinds would invite callers
-/// to apply a non-idempotent mutation twice. Every failure at this stage is
-/// `OutcomeUnknown`: the cause cannot turn an applied write into `NotApplied`.
-fn post_apply_durability_error(error: MidgeError, sequence: u64) -> MidgeError {
-    match error {
-        MidgeError::OutcomeUnknown(_) => error,
-        other => MidgeError::OutcomeUnknown(format!(
-            "transaction was applied at sequence {sequence}, but its durability \
-                 could not be confirmed ({other}); treat the outcome as unknown"
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::post_apply_durability_error;
     use cntryl_midge_core::common::WriteStallReason;
     #[test]
     fn should_report_unknown_outcome_when_durability_step_fails_after_apply_with_retryable_error() {

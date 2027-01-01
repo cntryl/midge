@@ -350,6 +350,14 @@ impl EventLoop {
             );
             return None;
         }
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        if self.waits_for_earlier_submission(
+            request.request_id,
+            request.ops.iter().map(op_cf_id).chain(asserted),
+        ) {
+            self.wait_for_submission_turn(request.into_message());
+            return None;
+        }
         let mut request = self.wait_for_family_hold(request)?;
         let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
         if let Some(error) = self.waits_behind_parked(
@@ -364,12 +372,12 @@ impl EventLoop {
             .as_ref()
             .is_some_and(|proof| proof.is_current(&self.state))
         {
-            self.parked.admitted(request.request_id);
+            self.commit_admitted(request.request_id);
             return Some(request);
         }
         request.validation = None;
         if !self.needs_detached_validation(&request) {
-            self.parked.admitted(request.request_id);
+            self.commit_admitted(request.request_id);
             return Some(request);
         }
         let request_id = request.request_id;
@@ -388,7 +396,9 @@ impl EventLoop {
 
     pub(super) fn validation_would_defer(&self, request: &ApplyTransactionRequest) -> bool {
         let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        let families = request.ops.iter().map(op_cf_id).chain(asserted.clone());
         self.write_waits_for_hold(request)
+            || self.waits_for_earlier_submission(request.request_id, families)
             || self
                 .waits_behind_parked(
                     request.request_id,

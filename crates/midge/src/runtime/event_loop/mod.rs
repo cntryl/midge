@@ -21,6 +21,7 @@ mod cloud_integration;
 mod cloud_memtable_admission;
 mod compaction;
 mod compaction_retry;
+mod confirmations;
 mod control;
 mod coordination;
 mod dispatch;
@@ -37,6 +38,7 @@ mod scheduler;
 mod settle;
 mod shutdown;
 mod snapshot;
+mod submission_order;
 mod validation;
 mod verification;
 mod wal;
@@ -183,6 +185,8 @@ pub struct EventLoop {
     authority: AuthorityReadResources,
     settle: settle::OpenCommits,
     parked: parked_commits::ParkedCommits,
+    submission_order: submission_order::SubmissionOrder,
+    confirmations: confirmations::Confirmations,
     shutdown: ShutdownState,
     diagnostics: EventLoopDiagnostics,
 }
@@ -323,6 +327,8 @@ impl EventLoop {
             authority: AuthorityReadResources::new(read_diagnostics, config),
             settle: settle::OpenCommits::default(),
             parked: parked_commits::ParkedCommits::default(),
+            submission_order: submission_order::SubmissionOrder::default(),
+            confirmations: confirmations::Confirmations::default(),
             shutdown: ShutdownState {
                 shutting_down: false,
                 shutdown_cloud_drain_timeout: config.shutdown_cloud_drain_timeout,
@@ -804,6 +810,14 @@ impl EventLoop {
     /// Helper: deliver a `RuntimeResponse` to the requester.
     #[inline]
     pub(super) fn respond(&self, request_id: u64, resp: RuntimeResponse) {
+        let budget = self.routing.runtime_response_timeout;
+        if let Some(confirm) = self.routing.router.confirm_after(&resp, budget) {
+            // Applied, so settled; the caller hears once it is confirmed.
+            self.confirmations.push(confirm);
+            self.finish_commit(request_id);
+            return;
+        }
+        self.confirmations.answered(request_id);
         self.routing.respond(request_id, resp);
         cntryl_midge_core::failpoints::fail_point!("midge::runtime::after_response");
         self.finish_commit(request_id);

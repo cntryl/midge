@@ -295,6 +295,19 @@ tx.commit(opts)?;
 See [transactions and MVCC](../transactions-and-mvcc.md) for what a waiting
 commit holds and what ends its wait.
 
+To commit without waiting, submit and ask for the result later:
+
+```rust
+let mut handles = Vec::new();
+for tx in transactions {
+    handles.push(tx.submit(WriteOptions::cloud_strict())?);
+}
+for handle in &mut handles {
+    let sequence = handle.wait(Duration::from_secs(60)).transpose()?;
+    // `None` means the commit is still open; ask again later.
+}
+```
+
 A scan bounded by a small `limit` fills the block cache like a point read; an
 unbounded or large scan reads through it without inserting, so it cannot evict
 the point-read working set. `Query::cache_fill(CacheFill::Normal)` or

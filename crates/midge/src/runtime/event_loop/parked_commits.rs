@@ -274,6 +274,11 @@ impl EventLoop {
                 due.push(request_id);
             }
         });
+        // An in-memory database has no flush to make room, only a rebuild,
+        // and nothing else may be asking for one.
+        if !due.is_empty() && self.state.is_memory_mode() {
+            self.reclaim_in_memory_versions();
+        }
         let mut released = Vec::new();
         let turns = MAX_QUEUED_TURNS.saturating_sub(self.queued_wal_messages());
         for request_id in due {

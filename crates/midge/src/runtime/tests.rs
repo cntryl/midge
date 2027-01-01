@@ -923,8 +923,22 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
     let (_runtime, mut handle) = Runtime::new();
     let (tx, rx) = crossbeam::channel::bounded(1);
     handle.msg_tx = tx;
-    let coordinator = crate::engine::IngestCoordinator::new(0);
+    let coordinator = Arc::new(crate::engine::IngestCoordinator::new(0));
+    let release = || crate::engine::api::CommitRelease {
+        pins: Arc::clone(&handle.snapshot_pins),
+        snapshot_id: 0,
+        guard: None,
+        diagnostics: Arc::clone(&handle.diagnostics),
+        coordinator: Arc::clone(&coordinator),
+        latency: None,
+        applied_at: None,
+    };
     let submit = || {
+        let commit = crate::runtime::PendingCommit::new(
+            crate::runtime::Confirmation::AtApplication,
+            None,
+            Box::new(release()),
+        );
         coordinator.submit_ops(
             &handle,
             TransactionSubmission {
@@ -939,7 +953,7 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
                 conflict_policy: ConflictPolicy::LastWriteWins,
                 admission_timeout: None,
             },
-            false,
+            commit,
         )
     };
     thread::scope(|scope| {
@@ -953,13 +967,21 @@ fn should_retain_conservative_preflight_when_pressure_check_times_out() {
             op_count: 1,
             write_stall_hint: true,
         });
-        assert_eq!(first.join().unwrap().unwrap(), 1);
+        let sent = first.join().unwrap().unwrap();
+        assert!(matches!(
+            handle.wait_commit(&sent),
+            Ok(RuntimeResponse::TransactionApplied {
+                last_sequence: 1,
+                ..
+            })
+        ));
     });
 
     // Act
     let rejected = submit();
 
     // Assert
+    let rejected = rejected.map(drop);
     assert!(
         matches!(&rejected, Err(MidgeError::WriteStall(stall))
             if stall.reason() == cntryl_midge_core::common::WriteStallReason::Deferred && stall.family() == Some(0) && stall.message() == "write stalled for CF 0"),

@@ -246,6 +246,14 @@ impl WalCoordinator {
                 return None;
             }
         };
+        let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
+        if event_loop.waits_for_earlier_submission(
+            request.request_id,
+            touched_cfs.iter().copied().chain(asserted),
+        ) {
+            event_loop.wait_for_submission_turn(request.into_message());
+            return None;
+        }
         let request = event_loop.wait_for_spilled_family_hold(request, &touched_cfs)?;
         let asserted = request.assertions.iter().map(|assertion| assertion.cf_id);
         if let Some(error) = event_loop.waits_behind_parked(
@@ -257,6 +265,7 @@ impl WalCoordinator {
         }
         if let Err(error) = event_loop
             .ensure_l0_write_admission(&touched_cfs)
+            .and_then(|()| event_loop.admit_waiting_commit(request.request_id, &touched_cfs, &[]))
             .and_then(|()| event_loop.prepare_cloud_spilled_transaction_memtables(&request.source))
         {
             event_loop.park_or_refuse(request.into_message(), error);
@@ -264,7 +273,7 @@ impl WalCoordinator {
         }
         let request_id = request.request_id;
         let request = event_loop.prepare_detached_spilled_validation(request, &touched_cfs)?;
-        event_loop.parked.admitted(request_id);
+        event_loop.commit_admitted(request_id);
         Some((request, touched_cfs))
     }
 
@@ -292,6 +301,9 @@ impl WalCoordinator {
         // may freeze memtables, which a rejected write must not trigger.
         if let Err(error) = event_loop
             .admit_transaction(&touched_cfs)
+            .and_then(|()| {
+                event_loop.admit_waiting_commit(request.request_id, &touched_cfs, &request.ops)
+            })
             .and_then(|()| event_loop.prepare_cloud_transaction_memtables(&request.ops))
         {
             event_loop.park_or_refuse(request.into_message(), error);

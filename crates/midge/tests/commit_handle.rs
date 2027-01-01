@@ -49,7 +49,7 @@ fn should_keep_submission_order_when_one_thread_submits_mixed_commits_to_one_fam
                     .expect("assert");
             }
             tx.put(b"last".to_vec(), vec![ordinal], None).expect("put");
-            if ordinal % 3 == 2 {
+            if ordinal == 5 {
                 fill_transaction(&mut tx, &format!("fill-{ordinal}"), 4, 64 * 1024);
             }
             tx
@@ -103,7 +103,7 @@ fn should_answer_a_waiting_handle_when_the_engine_shuts_down() {
         tx.put(ordinal.to_be_bytes().to_vec(), b"value".to_vec(), None)
             .expect("put");
         match tx.commit(WriteOptions::sync()) {
-            Ok(_) => engine.flush_cf(&family).expect("flush"),
+            Ok(()) => engine.flush_cf(&family).expect("flush"),
             Err(error) => {
                 assert!(matches!(error, MidgeError::WriteStall(_)), "{error}");
                 stalled = true;

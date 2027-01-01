@@ -763,7 +763,10 @@ impl EventLoop {
 
         let request_id = request.request_id;
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
-        if let Err(error) = self.admit_transaction(&touched_cfs) {
+        if let Err(error) = self
+            .admit_transaction(&touched_cfs)
+            .and_then(|()| self.admit_waiting_commit(request_id, &touched_cfs, &request.ops))
+        {
             return self.park_or_fail(request, error);
         }
         match self.prepare_coalesced_cloud_memtables(
@@ -778,6 +781,7 @@ impl EventLoop {
         if self.validation_would_defer(&request) {
             return PrepareOutcome::Fallback(request);
         }
+        self.commit_admitted(request_id);
         if Self::validates_against_earlier_writes(&request) {
             staged_writes.cover(earlier);
         }
@@ -836,6 +840,49 @@ impl EventLoop {
             })
     }
 
+    /// A commit that may wait for room is not refused on the pressure hint
+    /// before it is submitted, so admission asks the same question. It also
+    /// asks for the memtable memory of an in-memory database, which otherwise
+    /// refuses inside the append, after the request is consumed.
+    pub(super) fn admit_waiting_commit(
+        &mut self,
+        request_id: u64,
+        touched_cfs: &[cntryl_midge_core::types::ColumnFamilyId],
+        ops: &[crate::runtime::TransactionOp],
+    ) -> cntryl_midge_core::common::MidgeResult<()> {
+        if self.routing.router.admission_deadline(request_id).is_none() {
+            return Ok(());
+        }
+        for &cf_id in touched_cfs {
+            let pressure = self.ingest_pressure(cf_id)?;
+            if pressure != 0 {
+                return Err(crate::runtime::ingest_stall_error(cf_id, pressure));
+            }
+        }
+        if !self.state.is_memory_mode() {
+            return Ok(());
+        }
+        let mut families = std::collections::BTreeMap::new();
+        for op in ops {
+            families
+                .entry(crate::runtime::transaction_spill::op_cf_id(op))
+                .or_insert_with(crate::runtime::memory::MemtableGrowthBound::default)
+                .add(op);
+        }
+        // Held together until all of them fit.
+        let held = families
+            .iter()
+            .map(|(&family, growth)| growth.probe(&self.state, family))
+            .collect::<cntryl_midge_core::common::MidgeResult<Vec<_>>>();
+        match held {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.state.memtable_admission_blocked = true;
+                Err(error)
+            }
+        }
+    }
+
     /// Dispatch and drain share the same checks. A drained write must still
     /// recheck authority because the lease can lapse while the batch forms.
     pub(super) fn admit_transaction(
@@ -870,6 +917,9 @@ impl EventLoop {
         let touched_cfs = Self::transaction_cf_ids(&request.ops);
         if let Err(error) = self
             .admit_transaction(&touched_cfs)
+            .and_then(|()| {
+                self.admit_waiting_commit(request.request_id, &touched_cfs, &request.ops)
+            })
             .and_then(|()| self.prepare_cloud_transaction_memtables(&request.ops))
         {
             if self.waits_until(request.request_id, &error).is_some() {

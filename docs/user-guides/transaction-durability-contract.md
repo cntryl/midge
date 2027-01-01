@@ -321,6 +321,10 @@ for the snapshot release contract.
 | `WriteOptions::cloud_async()` | local WAL fsync, durable boundary and memtable apply complete | Yes in the same cache | survives power loss with a surviving cache and the same writer history | synced local WAL, published remote WAL or later SST state |
 | `WriteOptions::cloud_strict()` | cloud-backed WAL seal, rotate, upload, and acknowledgment complete | Cloud durable in cloud mode | write survives local cache loss after cloud acknowledgment | uploaded WAL segment or later SST state |
 
+`Transaction::submit` gives the same guarantees as `commit` once its handle
+reports success. An unanswered or dropped handle says nothing about the
+outcome, and an error after application is `OutcomeUnknown`.
+
 ### Reconciling a lost commit reply
 
 Give each request a stable operation ID. Reserve a disjoint key prefix such

@@ -521,6 +521,16 @@ impl EventLoop {
                 continue;
             }
 
+            // Before anything can block: what an answer or an admission made
+            // due.
+            self.release_submission_turns();
+            if let Some(message) = self.next_due_confirmation() {
+                if RuntimeDispatcher::handle(self, message, msg_rx) == HandleOutcome::Break {
+                    break;
+                }
+                continue;
+            }
+
             if let Some(outcome) = self.run_actionable_pass(msg_rx, MAX_DRAIN_WRITES_ON_WAKE) {
                 if outcome == HandleOutcome::Break {
                     break;

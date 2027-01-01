@@ -33,6 +33,7 @@ pub(crate) mod wal_transition_boundary;
 mod config;
 mod handle;
 mod lifecycle;
+mod pending_commit;
 mod protocol;
 mod router;
 #[path = "runtime.rs"]
@@ -50,9 +51,13 @@ pub use state::RuntimeState;
 pub use config::RuntimeConfig;
 pub(crate) use config::{CloudRuntimePolicy, CloudWalSealPolicy, RuntimeRetryPolicy};
 pub use handle::RuntimeHandle;
+pub(crate) use handle::{ingest_stall_error, SentCommit};
 pub(crate) use lifecycle::{
     RuntimeLifecycle, RuntimeLifecycleState, RuntimeTransactionGuard, WriterFreezeGate,
 };
+#[cfg(test)]
+pub(crate) use pending_commit::post_apply_durability_error;
+pub(crate) use pending_commit::{CommitObserver, Confirmation, PendingCommit};
 pub(crate) use protocol::next_request_id;
 #[cfg(test)]
 pub use protocol::CompactionPlan;
