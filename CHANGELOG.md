@@ -27,6 +27,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ### Fixed
 
+- Builds with `cloud-common` but no provider feature compile again, including
+  `--features telemetry` without default features. Opening a cloud store there
+  fails with the error naming the provider feature to enable (#1590).
 - Local databases delete the SSTs, WAL and metadata of earlier writers once
   they are replaced. Before, every restart left files behind for good. On the
   next open they also delete SSTs that earlier versions left, if the catalog
