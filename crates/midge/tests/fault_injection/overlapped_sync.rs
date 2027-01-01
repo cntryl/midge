@@ -2,7 +2,8 @@
 //! ROOT still names only the exact prefix that the sync covered.
 use cntryl_midge::__internal::simulation::{CrashDevice, SimulatedClock};
 use cntryl_midge::{
-    Engine, MidgeResult, OpenOptions, TransactionMode, WriteOptions, WriterHandoffConfig,
+    Engine, MidgeError, MidgeResult, OpenOptions, TransactionMode, WriteOptions,
+    WriterHandoffConfig,
 };
 use crossbeam::channel::{bounded, unbounded, Receiver, Sender};
 use std::path::Path;
@@ -546,7 +547,7 @@ fn should_acknowledge_buffered_commits_when_a_flush_holds_its_seal() {
 }
 
 #[test]
-fn should_shut_down_promptly_when_a_flush_loses_its_seal() {
+fn should_report_the_seal_error_when_a_flush_loses_its_seal() {
     // Arrange
     const SEGMENTS_DURABLE: &str = "midge::wal::after_replacement_writer";
     let _failpoints = failpoints();
@@ -566,7 +567,10 @@ fn should_shut_down_promptly_when_a_flush_loses_its_seal() {
     drop(engine);
 
     // Assert
-    assert!(flushed.is_err(), "{flushed:?}");
+    assert!(
+        matches!(&flushed, Err(MidgeError::RecoveryFailed(_))),
+        "{flushed:?}"
+    );
     assert!(later.is_err(), "{later:?}");
     assert!(elapsed < WAIT, "shutdown waited for the lost seal");
     let image = database.power_loss(None);

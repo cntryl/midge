@@ -284,7 +284,8 @@ impl EventLoop {
         let flush = sync.flush;
         self.commit_buffered_work(&sync, completion)
             .inspect_err(|error| {
-                // Give up the publication turn, or shutdown waits for it.
+                // The flush reports its seal's own error and gives up the
+                // publication turn.
                 if let Some(flush_id) = flush {
                     self.fail_flush_pipeline(flush_id, error);
                 }
