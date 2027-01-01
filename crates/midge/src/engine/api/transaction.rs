@@ -1082,9 +1082,12 @@ impl Transaction {
     ///
     /// The limit measures logical value bytes. A read can allocate more memory
     /// for a decoded SST page, and the returned value can keep that page alive.
+    /// Neighbouring keys share storage reads as in [`Self::batch_get`]. The
+    /// sizes of earlier values decide how many keys are read together, so when
+    /// sizes vary, a call can read some values past the limit and drop them.
     ///
     /// # Errors
-    /// Returns an error if an attempted read fails, allocation fails, or this
+    /// Returns an error if the read of a returned key fails, allocation fails, or this
     /// transaction loses cloud read authority.
     pub fn batch_get_bounded(
         &self,
@@ -1092,9 +1095,36 @@ impl Transaction {
         max_bytes: usize,
     ) -> MidgeResult<Vec<Option<Bytes>>> {
         self.runtime_handle.read_with_authority(|| {
-            crate::interfaces::collect_bounded_point_reads(keys, max_bytes, |key| {
-                self.get_value(key)
-            })
+            let mut batch = crate::interfaces::BoundedBatch::new(max_bytes);
+            let mut values: [Option<Bytes>; BATCH_GET_CHUNK] = std::array::from_fn(|_| None);
+            let mut count = 1;
+            while batch.len() < keys.len() {
+                let unread = &keys[batch.len()..];
+                count = count.min(unread.len());
+                let chunk = &mut values[..count];
+                match self.batch_get_chunk(&unread[..count], chunk) {
+                    Ok(()) => (),
+                    // The damaged row may lie past the limit. Only a row that
+                    // the result needs can fail the call.
+                    Err(MidgeError::Corruption(_)) if count > 1 => {
+                        chunk.fill(None);
+                        count = 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+                for value in chunk {
+                    if !batch.push(value.take())? {
+                        return Ok(batch.into_values());
+                    }
+                }
+                // Grow in steps: a run of small values says little about the
+                // size of the values after it.
+                count = (4 * count)
+                    .min(batch.expected_room())
+                    .clamp(1, BATCH_GET_CHUNK);
+            }
+            Ok(batch.into_values())
         })
     }
 

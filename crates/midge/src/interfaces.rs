@@ -35,29 +35,64 @@ fn collect_point_reads(
     Ok(result)
 }
 
-pub(crate) fn collect_bounded_point_reads(
+/// The values that a bounded batch read has accepted so far.
+pub(crate) struct BoundedBatch {
+    values: Vec<Option<Bytes>>,
+    remaining: usize,
+    largest: usize,
+}
+
+impl BoundedBatch {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            values: Vec::new(),
+            remaining: max_bytes,
+            largest: 0,
+        }
+    }
+
+    /// Add the next value if the limit allows it. Returns whether the batch
+    /// can take another one.
+    pub(crate) fn push(&mut self, value: Option<Bytes>) -> MidgeResult<bool> {
+        let bytes = value.as_ref().map_or(0, Bytes::len);
+        if bytes > self.remaining && !self.values.is_empty() {
+            return Ok(false);
+        }
+        self.values
+            .try_reserve(1)
+            .map_err(|_| MidgeError::ResourceLimit("batch get result allocation".into()))?;
+        self.values.push(value);
+        self.remaining = self.remaining.saturating_sub(bytes);
+        self.largest = self.largest.max(bytes);
+        Ok(self.remaining != 0)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// How many more values fit if none is larger than those seen so far.
+    pub(crate) fn expected_room(&self) -> usize {
+        self.remaining / self.largest.max(1)
+    }
+
+    pub(crate) fn into_values(self) -> Vec<Option<Bytes>> {
+        self.values
+    }
+}
+
+fn collect_bounded_point_reads(
     keys: &[&[u8]],
     max_bytes: usize,
     mut get: impl FnMut(&[u8]) -> MidgeResult<Option<Bytes>>,
 ) -> MidgeResult<Vec<Option<Bytes>>> {
-    let mut result = Vec::new();
-    let mut remaining = max_bytes;
+    let mut batch = BoundedBatch::new(max_bytes);
     for key in keys {
-        let value = get(key)?;
-        let bytes = value.as_ref().map_or(0, Bytes::len);
-        if bytes > remaining && !result.is_empty() {
-            break;
-        }
-        result
-            .try_reserve(1)
-            .map_err(|_| MidgeError::ResourceLimit("batch get result allocation".into()))?;
-        result.push(value);
-        remaining = remaining.saturating_sub(bytes);
-        if remaining == 0 {
+        if !batch.push(get(key)?)? {
             break;
         }
     }
-    Ok(result)
+    Ok(batch.into_values())
 }
 
 /// The operational interface of an open Midge engine.

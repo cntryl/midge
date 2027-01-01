@@ -236,6 +236,51 @@ fn should_preserve_bounded_batch_prefix_when_keys_repeat_or_are_missing() -> Mid
     erased_reader.rollback()
 }
 
+#[test]
+fn should_cut_a_bounded_batch_at_the_same_row_when_value_sizes_vary() -> MidgeResult<()> {
+    // Arrange: sizes that mislead a guess from earlier rows, missing rows,
+    // repeated keys and unsorted input.
+    let engine = Engine::open(OpenOptions::in_memory().build()?)?;
+    let mut writer = engine.begin_tx(0, TransactionMode::ReadWrite)?;
+    let size = |index: u16| match index % 7 {
+        0 => 0,
+        1..=4 => 1 + usize::from(index % 5),
+        5 => 300,
+        _ => 5_000,
+    };
+    for index in (0..400_u16).filter(|index| index % 11 != 0) {
+        writer.put(index.to_be_bytes().to_vec(), vec![7; size(index)], None)?;
+    }
+    writer.commit(WriteOptions::sync())?;
+    let keys: Vec<_> = (0..600_u32)
+        .map(|n| u16::try_from(n * 37 % 450).unwrap().to_be_bytes())
+        .collect();
+    let keys: Vec<_> = keys.iter().map(<[u8; 2]>::as_slice).collect();
+    let reader = engine.begin_tx(0, TransactionMode::ReadOnly)?;
+    let all = scalar(&reader, &keys)?;
+
+    for limit in [0, 1, 7, 300, 5_000, 20_000, 400_000, usize::MAX] {
+        for start in [0, 1, 250, 599] {
+            // Act
+            let prefix = reader.batch_get_bounded(&keys[start..], limit)?;
+
+            // Assert: the row-by-row rule decides where the prefix ends.
+            let mut used = 0_usize;
+            let mut expected = 0;
+            for value in &all[start..] {
+                let bytes = value.as_ref().map_or(0, Bytes::len);
+                if expected != 0 && (used >= limit || used + bytes > limit) {
+                    break;
+                }
+                used += bytes;
+                expected += 1;
+            }
+            assert_eq!(prefix, all[start..start + expected], "{limit} {start}");
+        }
+    }
+    Ok(())
+}
+
 fn scalar(tx: &Transaction, keys: &[&[u8]]) -> MidgeResult<Vec<Option<Bytes>>> {
     keys.iter().map(|key| tx.get(key)).collect()
 }
