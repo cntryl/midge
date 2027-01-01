@@ -16,11 +16,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   writes, plus the transaction that crosses the limit. `sync()` is unchanged.
 - A backup on a replaced cloud writer can fail with `Fenced`, because the new
   writer may delete WAL that the backup still needs (#1548).
+- A backup on a replaced local writer can fail, because the new writer may
+  delete SSTs, WAL and metadata that the backup still needs. Nothing can be
+  restored from the failed copy (#1564).
 - Shutdown can wait for a running cloud flush for about twice
   `storage_io_timeout`, within the caller's own budget (#1561).
 
 ### Fixed
 
+- Local databases delete the SSTs, WAL and metadata of earlier writers once
+  they are replaced. Before, every restart left files behind for good. SSTs that
+  earlier versions left are deleted on the next open. Leftover WAL segments and
+  metadata files from those versions stay on disk (#1564).
+- Replaced local SSTs are hashed on a worker thread before deletion, so commits
+  do not wait for it (#1564).
 - Cloud writers delete replaced roots and WAL history without waiting for a
   flush, and delete what an earlier writer left behind (#1547, #1548).
 - Cloud flush publication has its own storage budget, and an SST above the

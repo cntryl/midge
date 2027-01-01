@@ -12,11 +12,8 @@ struct Candidate {
     _charge: ResourceReservation,
 }
 
-/// An older worker can still be copying a cut by name, so files that this
-/// worker did not write stay in place.
 #[derive(Default)]
 pub(super) struct Metadata {
-    inherited: Option<Vec<Reference>>,
     waiting: Vec<Candidate>,
 }
 
@@ -27,27 +24,21 @@ fn references(fs: &dyn ReadFs, root: &Root) -> MidgeResult<Vec<Reference>> {
 }
 
 impl Metadata {
-    pub(super) fn new(journal: &Journal) -> Self {
-        let selector = &journal.selector;
-        Self {
-            inherited: references(selector.fs.as_ref(), &selector.selected).ok(),
-            waiting: Vec::new(),
-        }
-    }
-
     /// The caller has confirmed the ROOT that replaced `previous`.
     pub(super) fn defer(&mut self, journal: &Journal, previous: &Root) {
         let selector = &journal.selector;
         let fs = selector.fs.as_ref();
-        let (Some(inherited), Ok(old), Ok(current)) = (
-            &self.inherited,
-            references(fs, previous),
-            references(fs, &selector.selected),
-        ) else {
+        let (Ok(old), Ok(current)) = (references(fs, previous), references(fs, &selector.selected))
+        else {
             return;
         };
         for reference in old {
-            if inherited.contains(&reference) || current.contains(&reference) {
+            if current.contains(&reference)
+                || self
+                    .waiting
+                    .iter()
+                    .any(|entry| entry.reference == reference)
+            {
                 continue;
             }
             // Leave a file on disk if tracking it would exceed the budget.

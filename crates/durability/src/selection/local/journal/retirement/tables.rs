@@ -2,9 +2,13 @@
 //! content available until every earlier catalog reader has released its cut.
 
 use super::{Journal, ResourceReservation};
-use crate::selection::{local::CatalogEdit, Identity};
+use crate::selection::{
+    local::{self, CatalogEdit},
+    table::VerifiedTable,
+    Catalog, Identity,
+};
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult};
-use cntryl_midge_core::io::FsPath;
+use cntryl_midge_core::io::{Fs, FsPath};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -59,37 +63,8 @@ impl Views {
     }
 }
 
-/// An older worker can still be copying a cut by name. Its reader pins
-/// are not in this worker's registry, so leave inherited objects untouched.
-pub(super) struct Inherited {
-    ids: Vec<Identity>,
-    _charge: ResourceReservation,
-}
-
-impl Inherited {
-    pub(super) fn capture(journal: &Journal) -> Option<Self> {
-        let count = journal.catalog.selected_tables().count();
-        let charge = journal
-            .edit_memory
-            .reserve(
-                count.checked_mul(size_of::<Identity>())?,
-                "inherited table references",
-            )
-            .ok()?;
-        let mut ids = Vec::with_capacity(count);
-        ids.extend(
-            journal
-                .catalog
-                .selected_tables()
-                .map(|table| table.id().table),
-        );
-        ids.sort_unstable();
-        Some(Self {
-            ids,
-            _charge: charge,
-        })
-    }
-}
+/// No reader of this writer can precede the catalog that it opened.
+const INHERITED: u64 = 0;
 
 struct Candidate {
     id: Identity,
@@ -140,18 +115,34 @@ impl Tables {
         candidates
     }
 
-    pub(super) fn extend(&mut self, other: Self, inherited: Option<&Inherited>) {
-        if let Some(known) = inherited {
-            self.waiting.extend(
-                other
-                    .waiting
-                    .into_iter()
-                    .filter(|entry| known.ids.binary_search(&entry.id).is_err()),
-            );
+    /// Every replaced table that the selected catalog still lists. An earlier
+    /// writer stopped before it could delete these files.
+    pub(super) fn inherited(journal: &Journal) -> Self {
+        let mut tables = Self::default();
+        for table in journal.catalog.retired_tables() {
+            // A later open can find what this budget cannot track.
+            let Ok(charge) = journal
+                .edit_memory
+                .reserve(2 * size_of::<Candidate>(), "inherited table proof")
+            else {
+                break;
+            };
+            tables.waiting.push(Candidate {
+                id: table.id().table,
+                previous: INHERITED,
+                _charge: charge,
+            });
         }
+        tables
     }
 
-    pub(super) fn prunable(&mut self, catalog: &crate::selection::Catalog) -> Vec<Identity> {
+    /// The edit has been selected. A promoted input is still a live table.
+    pub(super) fn extend(&mut self, other: Self, catalog: &Catalog) {
+        self.waiting
+            .extend(other.waiting.into_iter().filter(|e| catalog.retired(e.id)));
+    }
+
+    pub(super) fn prunable(&mut self, catalog: &Catalog) -> Vec<Identity> {
         self.deleted.retain(|id| catalog.retired(*id));
         catalog.prunable(&self.deleted, |id| {
             self.waiting.iter().any(|entry| entry.id == id)
@@ -162,35 +153,55 @@ impl Tables {
         self.waiting.is_empty()
     }
 
-    pub(super) fn ready(&self, oldest: u64) -> bool {
+    /// Whether no reader of this writer can still need the table.
+    pub(super) fn removable(&self, table: &VerifiedTable, oldest: u64, views: &Views) -> bool {
+        let id = table.id();
         self.waiting
-            .first()
-            .is_some_and(|entry| entry.previous < oldest)
+            .iter()
+            .any(|entry| entry.id == id.table && entry.previous < oldest)
+            && !views.contains(&id.name())
     }
 
-    /// Called under the epoch lock after checking the exact current ROOT.
-    pub(super) fn reclaim(&mut self, journal: &Journal, oldest: u64, views: &Views) {
-        let fs = journal.selector.fs.as_ref();
-        let deleted = &mut self.deleted;
-        self.waiting.retain(|entry| {
-            if entry.previous >= oldest {
-                return true;
-            }
-            if let Some(proof) = journal.catalog.retired_table(entry.id) {
-                if views.contains(&proof.id().name()) {
-                    return true;
-                }
-                if proof.check_contents(fs).is_ok()
-                    && fs.remove_file(&FsPath::new(proof.id().name())).is_ok()
-                {
-                    deleted.insert(entry.id);
-                    cntryl_midge_core::failpoints::fail_point!(
-                        "midge::compaction::after_input_sst_gc"
-                    );
-                }
-            }
-            false
-        });
+    /// The tables that no reader of this writer can still need.
+    pub(super) fn ready<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        oldest: u64,
+        views: &'a Views,
+    ) -> impl Iterator<Item = &'a VerifiedTable> {
+        self.waiting
+            .iter()
+            .filter(move |entry| entry.previous < oldest)
+            .filter_map(|entry| catalog.retired_table(entry.id))
+            .filter(|table| !views.contains(&table.id().name()))
+    }
+
+    /// Whether this writer replaced the table itself.
+    pub(super) fn owns(&self, id: Identity) -> bool {
+        self.waiting
+            .iter()
+            .any(|entry| entry.id == id && entry.previous != INHERITED)
+    }
+
+    /// Called under the epoch lock after checking the exact current ROOT. The
+    /// file held exactly the retired content if `exact`.
+    pub(super) fn remove(&mut self, fs: &dyn Fs, table: &VerifiedTable, exact: bool) {
+        let id = table.id();
+        let path = FsPath::new(id.name());
+        let removed = if exact {
+            local::required_file(fs, &path)
+                .is_ok_and(|file| file.len().is_ok_and(|length| length == table.length()))
+                && fs.remove_file(&path).is_ok()
+        } else {
+            // An earlier writer can stop after deleting the file and before
+            // dropping its entry.
+            matches!(fs.exists(&path), Ok(false))
+        };
+        if removed {
+            self.deleted.insert(id.table);
+            cntryl_midge_core::failpoints::fail_point!("midge::compaction::after_input_sst_gc");
+        }
+        self.waiting.retain(|entry| entry.id != id.table);
         self.waiting.shrink_to_fit();
     }
 }

@@ -222,7 +222,7 @@ impl CacheJournal {
             let Some(check) = self.disk.as_mut().and_then(|disk| disk.checking.take()) else {
                 return;
             };
-            let (prefix, pending) = (check.prefix, self.pending_retirements());
+            let (prefix, pending) = (check.file, self.pending_retirements());
             self.release_retired(Some((prefix, (*check).finish())));
             if self.pending_retirements() == pending {
                 // Authority is gone. Leave the files to their next owner.
