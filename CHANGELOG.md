@@ -60,6 +60,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   control worker stopped" or "a committed publication has no read view". Flushes
   also proceed while open transactions hold the remaining memory (#1601).
 - When a cloud writer does stop, later errors include the reason (#1601).
+- A cloud commit no longer fails with `Busy` when it needs more sequence numbers
+  while the upload thread is occupied. It keeps its place and waits (#1601).
+- A large buffered transaction with long keys no longer stops the WAL when memory
+  runs out partway through. Its memory is reserved before the first write (#1601).
 - The latest commit span of each column family, and its ancestors, are exported
   when they end instead of after that family's next flush (#1586). The flush
   still links to it, but no longer through a subscriber without OpenTelemetry
