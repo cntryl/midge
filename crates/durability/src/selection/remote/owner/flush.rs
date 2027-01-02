@@ -1,6 +1,11 @@
 //! Build and upload on the flush worker. Only the control worker can turn
 //! the verified generation into a selected table.
-use super::super::{cache::PrivateFlushRead, history::CheckedWal, retirement::Cut, ControlStore};
+use super::super::{
+    cache::{LocalSegments, PrivateFlushRead},
+    history::CheckedWal,
+    retirement::Cut,
+    ControlStore,
+};
 use super::{
     tables::{discard_unpublished, TableHandle, Turn},
     Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult, OperationDeadline,
@@ -78,6 +83,7 @@ pub(super) struct Read {
     selected: Arc<CloudSelection>,
     store: ControlStore,
     private: Option<(PrivateFlushRead, Arc<Cut>)>,
+    local: LocalSegments,
     pin: FamilyPin,
 }
 
@@ -315,6 +321,7 @@ impl Staged {
             catalog,
             through,
             memory,
+            |prefix| read.local.open(prefix),
             |txn, row| covered(txn, &row),
         )?;
         // A private refusal is reported only after the shared rows, whose
@@ -526,6 +533,7 @@ impl Writer {
             .cache
             .as_ref()
             .ok_or_else(|| invalid("missing private cache"))?;
+        let local = LocalSegments::new(cache);
         let pin = cache.pin_family(request.family, request.through, &deadline)?;
         // Transactions after the shared tip are strictly ordered. Only a
         // cut beyond it can overlap selected private rows.
@@ -543,6 +551,7 @@ impl Writer {
             selected,
             store: self.store.clone(),
             private,
+            local,
             pin,
         })
     }

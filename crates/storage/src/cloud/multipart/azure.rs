@@ -71,8 +71,13 @@ pub(super) async fn upload(
     let Some(etag) = response.header("etag").filter(|etag| !etag.is_empty()) else {
         return Ok(None);
     };
+    let generation = crate::cloud::range::VersionHeader::AZURE.read(&response)?;
     Ok(checked_parts.then(|| StorageWriteReceipt {
-        metadata: StorageObjectMetadata::new(chunks.source.size, etag.into()),
+        metadata: StorageObjectMetadata {
+            size: chunks.source.size,
+            etag: etag.into(),
+            generation,
+        },
         content_crc32c: chunks.source.content_crc32c,
     }))
 }

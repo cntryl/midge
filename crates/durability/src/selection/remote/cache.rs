@@ -12,11 +12,13 @@ use crate::selection::{
     local::{self, CacheClaim, CacheJournal, PreparedCache},
     namespace::{LocalClaim, Roles, NAMESPACE},
     wal::{initial_prefix, Transaction},
-    Fingerprint,
+    Fingerprint, Prefix,
 };
 use crate::wal::encoding::TxnBatchRecord;
 use crate::wal::traits::SelectedWalPrefix;
-use cntryl_midge_core::io::{Fs, FsError, FsPath, ReadFs};
+use cntryl_midge_core::io::{
+    open_persistent_handle, stream::FileReader, File, Fs, FsError, FsPath, OpenOptions, ReadFs,
+};
 use std::sync::Arc;
 
 mod resume;
@@ -136,6 +138,35 @@ impl Writer {
             check,
         )?;
         Ok(pin)
+    }
+}
+
+/// This writer's own copies of segments that it has uploaded.
+pub(super) struct LocalSegments {
+    fs: Arc<dyn Fs>,
+    storage: Option<cntryl_midge_storage::LocalStorageBudget>,
+}
+
+impl LocalSegments {
+    pub(super) fn new(cache: &CacheAuthority) -> Self {
+        Self {
+            fs: cache.fs.clone(),
+            storage: cache.storage.get().cloned(),
+        }
+    }
+
+    /// A copy that holds exactly the selected bytes. The caller downloads the
+    /// segment if there is none.
+    pub(super) fn open(&self, prefix: Prefix) -> Option<FileReader<Arc<dyn File>>> {
+        let spare = self.storage.as_ref()?.spare(prefix.segment);
+        let file = spare.or_else(|| {
+            let path = local::segment_path(prefix.segment);
+            open_persistent_handle(self.fs.as_ref(), &path, OpenOptions::READ_ONLY)
+                .ok()
+                .map(Arc::from)
+        })?;
+        prefix.verify(FileReader::new(file.clone()).ok()?).ok()?;
+        Some(FileReader::with_len(file, prefix.end))
     }
 }
 
@@ -508,5 +539,38 @@ impl ControlStore {
             ));
         }
         Ok(snapshot.root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_storage::LocalStorageBudget;
+
+    #[test]
+    fn should_offer_a_local_segment_only_when_it_holds_the_selected_bytes() {
+        // Arrange
+        let segment = |id, selected: &[u8]| Prefix {
+            segment: id,
+            end: selected.len() as u64,
+            digest: digest(selected),
+        };
+        let name = |id| local::segment_path(id).0;
+        let files = [
+            (name(1), b"selected, and a later append".to_vec()),
+            (name(2), b"damaged!".to_vec()),
+            (name(3), b"sel".to_vec()),
+        ];
+        let local = LocalSegments {
+            fs: Arc::new(CrashDevice::with_files(&files.into()).fs()),
+            storage: Some(LocalStorageBudget::for_recovery(1024, 0)),
+        };
+
+        // Act
+        let offered = [1, 2, 3, 4].map(|id| local.open(segment(id, b"selected")).is_some());
+
+        // Assert: the caller downloads a damaged, short or missing segment.
+        assert_eq!(offered, [true, false, false, false]);
     }
 }

@@ -890,6 +890,9 @@ impl WalActor {
                 storage.settle_local_wal_admission(admitted, 0);
             }
         }
+        if let Some(storage) = &self.storage_budget {
+            storage.note_failure(&failure.error);
+        }
         if matches!(
             failure.error,
             cntryl_midge_core::common::MidgeError::NoSpace(_)

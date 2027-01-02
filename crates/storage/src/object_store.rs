@@ -577,6 +577,10 @@ struct StoreState {
     trace: Vec<(RequestId, Fate)>,
     /// How long each request under a key prefix takes to answer.
     slow: Option<(String, Duration)>,
+    /// Whether a write answers with the checksum and version it stored.
+    receipts: bool,
+    /// Body bytes sent to readers, by key.
+    read: BTreeMap<String, u64>,
 }
 
 /// What a store holds at one point, so a campaign can replay from it.
@@ -662,6 +666,8 @@ impl SimulatedObjectStore {
                 late: Vec::new(),
                 trace: Vec::new(),
                 slow: None,
+                receipts: false,
+                read: BTreeMap::new(),
             })),
             alive: Arc::new(AtomicBool::new(true)),
         }
@@ -773,6 +779,12 @@ impl SimulatedObjectStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Answer later writes with a checksum receipt, as AWS S3, Azure and GCS
+    /// do. Without this, a writer has to read its object back.
+    pub fn send_receipts(&self) {
+        self.lock().receipts = true;
+    }
+
     /// Decide the fate of later requests by `schedule`.
     pub fn set_schedule(&self, schedule: Schedule) {
         self.lock().schedule = schedule;
@@ -787,6 +799,14 @@ impl SimulatedObjectStore {
             *counts.entry(*operation).or_insert(0) += *count;
         }
         counts
+    }
+
+    /// Total bytes that readers have downloaded from keys containing `part`.
+    #[must_use]
+    pub fn bytes_read_from(&self, part: &str) -> u64 {
+        let state = self.lock();
+        let read = state.read.iter().filter(|(key, _)| key.contains(part));
+        read.map(|(_, bytes)| bytes).sum()
     }
 
     /// Total bytes of stored objects whose key starts with `prefix`.
@@ -901,6 +921,18 @@ impl SimulatedObjectStore {
                 answer
             }
         };
+        let body = match &answer {
+            CloudEvent::Get { result, .. } | CloudEvent::GetRange { result, .. } => {
+                result.as_ref().map_or(0, Vec::len)
+            }
+            CloudEvent::GetWithMetadata { result, .. } => {
+                result.as_ref().map_or(0, |(bytes, _)| bytes.len())
+            }
+            _ => 0,
+        };
+        if body != 0 {
+            *state.read.entry(key.to_owned()).or_default() += body as u64;
+        }
         drop(state);
         // Other requests proceed while this one is under way.
         if let Some(delay) = slow {
@@ -995,6 +1027,39 @@ impl crate::cloud::CloudReadCapability for SimulatedObjectStore {
 }
 
 impl crate::cloud::CloudWriteCapability for SimulatedObjectStore {
+    fn write_with_receipt(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        options: crate::cloud::CloudRequestOptions,
+        callback: CloudCallback,
+    ) {
+        if !self.lock().receipts {
+            self.write(key, data, options, callback);
+            return;
+        }
+        let content_crc32c = crc32c::crc32c(&data);
+        let effect = Effect::Put {
+            key: key.to_string(),
+            bytes: data,
+            headers: options.headers_with_deadline(),
+        };
+        let mut event = self.execute(Operation::Put, key, effect);
+        if let CloudEvent::Put { result: Ok(()), .. } = event {
+            let state = self.lock();
+            let stored = state.objects.bytes.get(key);
+            let receipt = stored.map(|bytes| crate::StorageWriteReceipt {
+                metadata: state.objects.metadata(key, bytes),
+                content_crc32c,
+            });
+            event = CloudEvent::PutReceipt {
+                key: key.to_string(),
+                result: Ok(receipt),
+            };
+        }
+        let _ = callback.send(event);
+    }
+
     fn submit_put(
         &self,
         key: &str,

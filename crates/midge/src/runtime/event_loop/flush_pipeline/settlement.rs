@@ -12,6 +12,9 @@ impl EventLoop {
             .immutable_flush_by_id(flush_id)
             .map(|(cf_id, flush)| (cf_id, flush.sequence));
         self.actors.flush_actor.finish_pipeline(flush_id);
+        if let Some(storage) = self.actors.wal_actor.storage_budget() {
+            storage.note_failure(error);
+        }
         self.publication.publication_gate.release(
             &crate::runtime::event_loop::coordination::ManifestPublicationOwner::Flush { flush_id },
         );

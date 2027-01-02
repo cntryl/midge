@@ -22,6 +22,10 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 - Reopening a cloud database while its previous writer is still closing reports
   `LeaseHeld`, which a caller can retry. It could report `Corruption`, `Fenced`
   or an I/O error for an undamaged database (#1615).
+- A cloud flush no longer downloads the SST it just uploaded when the provider
+  confirmed its checksum, and downloads it once instead of twice otherwise. It
+  also checks its rows against the writer's own copy of the WAL instead of
+  downloading it again (#1613).
 
 ## [0.13.0]
 

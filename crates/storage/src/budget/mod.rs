@@ -5,6 +5,7 @@ use cntryl_midge_core::common::WriteStallReason;
 mod actor;
 pub mod policy;
 mod pressure;
+mod spares;
 mod state;
 
 use cntryl_midge_core::types::HybridStorageBudgetSnapshot;
@@ -31,6 +32,7 @@ fn write_capacity_error(result: actor::ReservationResult, operation: &str) -> Mi
 #[derive(Clone)]
 pub struct LocalStorageBudget {
     budget_actor: std::sync::Arc<parking_lot::Mutex<actor::StorageBudgetActor>>,
+    spares: std::sync::Arc<parking_lot::Mutex<spares::Spares>>,
 }
 
 /// Exclusive staging space held through upload and scratch cleanup.
@@ -168,6 +170,7 @@ impl LocalStorageBudget {
         actor.reconcile_local_disk_usage(0, wal_bytes);
         Self {
             budget_actor: std::sync::Arc::new(parking_lot::Mutex::new(actor)),
+            spares: std::sync::Arc::default(),
         }
     }
 }
@@ -191,6 +194,8 @@ impl LocalStorageBudget {
                 .map_or_else(|error| *error, |_| actor::ReservationResult::Ok),
             std::time::Instant::now(),
         );
+        drop(actor);
+        self.yield_spares(free);
         result
     }
 }
@@ -307,14 +312,16 @@ impl LocalStorageBudget {
 
     /// Charge segment headers, footers and journal files before writing them.
     pub fn admit_wal_control_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        self.budget_actor
-            .lock()
-            .admit_wal_control_bytes(bytes)
-            .map_err(|_| {
-                cntryl_midge_core::MidgeError::NoSpace(
-                    "ephemeral local disk budget cannot advance WAL history".into(),
-                )
-            })
+        let mut actor = self.budget_actor.lock();
+        let admitted = actor.admit_wal_control_bytes(bytes);
+        let free = actor.disk_state().free_bytes(actor.max_local_bytes());
+        drop(actor);
+        self.yield_spares(free);
+        admitted.map_err(|_| {
+            cntryl_midge_core::MidgeError::NoSpace(
+                "ephemeral local disk budget cannot advance WAL history".into(),
+            )
+        })
     }
 
     /// Refresh WAL bytes after startup finishes mutating files and before admission begins.

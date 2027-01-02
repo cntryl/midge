@@ -138,6 +138,14 @@ and then replaces the control object. Midge also reads new objects back to
 record their exact versions. Deletion of replaced objects is batched and adds
 its own requests, as do startup, lease renewal, flushes and compaction.
 
+A flush uploads its rows a second time, as an SST. With an upload checksum, it
+reads back only the last 4 KiB of that SST. Without one, it downloads the SST
+once to verify it. A flush also compares its rows with the WAL segments it
+replaces. It reads them from the local disk while free space within the
+configured limits allows keeping them, and downloads the others. A writer that
+took over from another process downloads the segments it inherited. Compaction
+downloads its input SSTs.
+
 Generic S3-compatible endpoints and OCI keep verified readback by default,
 because an endpoint may echo `x-amz-checksum-crc32c` without validating it.
 After confirming an endpoint rejects a PUT whose body does not match that

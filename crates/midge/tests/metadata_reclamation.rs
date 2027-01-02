@@ -736,50 +736,47 @@ fn should_not_reread_selected_history_pages_when_a_writer_appends_a_segment() ->
     Ok(())
 }
 
-#[cfg(feature = "failpoints")]
 #[test]
 fn should_delete_the_uploaded_table_when_its_flush_cannot_check_the_wal() -> MidgeResult<()> {
     use cntryl_midge_storage::object_store::{Failure, Fate};
 
-    // Arrange
-    let _failpoints = fail::FailScenario::setup();
+    // Arrange: the table can be uploaded and checked, but the log cannot.
     let directory = tempfile::tempdir()?;
     let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
     put(&engine, 0, WriteOptions::strict())?;
-    let store = objects.clone();
-    let (uploaded, upload) = std::sync::mpsc::channel();
-    fail::cfg_callback(
-        "midge::selection::before_cloud_flush_wal_check",
-        move || {
-            let _ = uploaded.send(keys_under(&store, "sst/").len());
-            store.set_schedule(Schedule::Seeded {
-                seed: 1,
-                fates: vec![Fate::FailBefore(Failure::Server)],
-                scope: Vec::new(),
-                operations: vec![Operation::RangeRead],
-            });
-        },
-    )
-    .expect("fail the WAL check");
+    let segments = keys_under(&objects, "wal/");
+    let (prefix, _) = segments[0].split_once("wal/").expect("segment key");
+    objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec![format!("{prefix}wal/")],
+        operations: vec![Operation::Head, Operation::RangeRead],
+    });
+    let before = objects.trace().len();
+    let attempts = |operation: Operation, part: &str| {
+        objects.trace()[before..]
+            .iter()
+            .filter(|(request, _)| request.operation == operation && request.key.contains(part))
+            .count()
+    };
     let tables = || keys_under(&objects, "sst/");
 
     // Act
     let family = engine.get_column_family("default").expect("default family");
-    let refused = std::thread::scope(|scope| {
+    let deleted = std::thread::scope(|scope| {
         let flush = scope.spawn(|| engine.flush_cf(&family));
-        let uploaded = upload.recv_timeout(TIMEOUT);
-        let gone = settles(|| tables().is_empty());
-        fail::remove("midge::selection::before_cloud_flush_wal_check");
+        let deleted = settles(|| attempts(Operation::Delete, "sst/") > 0 && tables().is_empty());
         objects.set_schedule(Schedule::Eager);
         let _ = flush.join().expect("flush thread");
-        (uploaded, gone)
+        deleted
     });
     flush_default(&engine)?;
 
     // Assert
-    assert_eq!(refused, (Ok(1), true), "{:#?}", tables());
+    assert!(deleted, "{:#?}", tables());
+    assert!(attempts(Operation::Put, "sst/") > 0);
     assert_eq!(tables().len(), 1, "{:#?}", tables());
     assert_rows(&engine, 1)?;
     engine.shutdown(TIMEOUT)
@@ -824,6 +821,11 @@ fn should_delete_the_uploaded_table_when_its_publication_is_refused() -> MidgeRe
 
 /// Refuse every read of an uploaded SST, as a bucket policy can.
 fn refuse_table_checks(objects: &SimulatedObjectStore) {
+    use Operation::{Get, Head, RangeRead};
+    refuse_on_tables(objects, vec![Head, Get, RangeRead]);
+}
+
+fn refuse_on_tables(objects: &SimulatedObjectStore, operations: Vec<Operation>) {
     use cntryl_midge_storage::object_store::{Failure, Fate};
 
     let manifest = keys_under(objects, "MANIFEST-");
@@ -832,8 +834,108 @@ fn refuse_table_checks(objects: &SimulatedObjectStore) {
         seed: 1,
         fates: vec![Fate::FailBefore(Failure::Server)],
         scope: vec![format!("{prefix}sst/")],
-        operations: vec![Operation::Head, Operation::Get, Operation::RangeRead],
+        operations,
     });
+}
+
+/// Write 2 MiB and flush it. Returns what this downloaded from `part` and how
+/// much the tables hold.
+fn bytes_read_by_a_flush(objects: &SimulatedObjectStore, part: &str) -> MidgeResult<(u64, u64)> {
+    let directory = tempfile::tempdir()?;
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    let family = engine.get_column_family("default").expect("default family");
+    let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    let mut noise = 1_u64;
+    for key in 0..512_u32 {
+        // Values that do not compress.
+        let value = (0..512).flat_map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            noise.to_le_bytes()
+        });
+        tx.put(key.to_be_bytes().to_vec(), value.collect(), None)?;
+    }
+    tx.commit(WriteOptions::strict())?;
+    engine.flush_cf(&family)?;
+    let read = objects.bytes_read_from(part);
+    let tables = keys_under(objects, "sst/");
+    let stored = tables.iter().filter_map(|key| objects.object(key));
+    let stored = stored.map(|bytes| bytes.len() as u64).sum();
+    engine.shutdown(TIMEOUT)?;
+    Ok((read, stored))
+}
+
+#[test]
+fn should_flush_without_downloading_the_table_when_the_provider_sends_a_receipt() -> MidgeResult<()>
+{
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    objects.send_receipts();
+
+    // Act
+    let (read, stored) = bytes_read_by_a_flush(&objects, "sst/")?;
+
+    // Assert: opening the table for readers needs its index.
+    assert!(stored > 2 * 1024 * 1024, "{stored}");
+    assert!(read < stored / 8, "{read} of {stored}");
+    Ok(())
+}
+
+#[test]
+fn should_not_download_the_log_when_the_writer_that_wrote_it_flushes() -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    objects.send_receipts();
+
+    // Act
+    let (read, stored) = bytes_read_by_a_flush(&objects, "wal/")?;
+
+    // Assert: history pages are small, and a segment holds every row.
+    assert!(read < stored / 8, "{read} of {stored}");
+    Ok(())
+}
+
+#[test]
+fn should_not_publish_a_table_when_the_provider_refuses_to_read_it() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    objects.send_receipts();
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    put(&engine, 0, WriteOptions::strict())?;
+    refuse_on_tables(&objects, vec![Operation::Get, Operation::RangeRead]);
+
+    // Act
+    let refused = flush_default(&engine);
+    objects.set_schedule(Schedule::Eager);
+    let recovered = flush_default(&engine);
+
+    // Assert
+    assert!(refused.is_err());
+    assert!(recovered.is_ok(), "{recovered:?} after {refused:?}");
+    put(&engine, 1, WriteOptions::strict())?;
+    assert_rows(&engine, 2)?;
+    engine.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_download_the_table_once_when_the_provider_sends_no_receipt() -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+
+    // Act
+    let (read, stored) = bytes_read_by_a_flush(&objects, "sst/")?;
+
+    // Assert
+    assert!(stored > 2 * 1024 * 1024, "{stored}");
+    assert!(
+        (stored..stored + stored / 8).contains(&read),
+        "{read} of {stored}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -877,8 +979,15 @@ fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeRes
     }
     let inputs = keys_under(&objects, "sst/").len();
     let store = objects.clone();
+    // Tests that run beside this one reach the failpoint too, even while it is
+    // being removed.
+    let refusing = std::sync::Arc::new(std::sync::Mutex::new(true));
+    let armed = refusing.clone();
     fail::cfg_callback("midge::cloud::inject_fail_sst_upload", move || {
-        refuse_table_checks(&store);
+        let armed = armed.lock().expect("armed");
+        if *armed {
+            refuse_table_checks(&store);
+        }
     })
     .expect("refuse the output's check");
 
@@ -888,6 +997,7 @@ fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeRes
         engine.compact_all().is_err()
     });
     let left = keys_under(&objects, "sst/");
+    *refusing.lock().expect("armed") = false;
     fail::remove("midge::cloud::inject_fail_sst_upload");
     objects.set_schedule(Schedule::Eager);
     engine.compact_all()?;
