@@ -861,6 +861,7 @@ fn should_leave_at_most_one_table_when_its_check_keeps_being_refused() -> MidgeR
     engine.shutdown(TIMEOUT)
 }
 
+#[cfg(feature = "failpoints")]
 #[test]
 fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeResult<()> {
     // Arrange: checks fail from the upload of each output on.
