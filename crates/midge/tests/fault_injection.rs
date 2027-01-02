@@ -8985,6 +8985,9 @@ mod cloud_persistence_hardening {
             .expect_err("cloud_strict cannot confirm durability while uploads fail");
         let before = engine.cloud_durable_sequence().unwrap();
         store.set_schedule(Schedule::Eager);
+        // Nobody waits for the upload any more, so its next attempt can be far
+        // off. A new caller brings it forward.
+        let confirmed = engine.wait_cloud_durable(before + 1, Duration::from_secs(10));
         let durable = wait_for_cloud_catch_up(&engine, before + 1);
         shutdown_test_engine(engine);
         let fresh = tempfile::tempdir().unwrap();
@@ -8992,6 +8995,7 @@ mod cloud_persistence_hardening {
 
         // Assert
         assert!(matches!(&error, MidgeError::OutcomeUnknown(_)), "{error:?}");
+        assert!(confirmed.is_ok(), "{confirmed:?}");
         assert!(durable.wal_cloud_durable_seq >= durable.current_sequence);
         assert_eq!(get_default(&reopened, key), Some(value));
         shutdown_test_engine(reopened);
