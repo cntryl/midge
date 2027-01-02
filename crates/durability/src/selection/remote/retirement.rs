@@ -560,12 +560,13 @@ impl Writer {
     pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
         while deadline.remaining() >= IDLE_SLICE {
             self.retirement.collect_sweep();
-            if self.retirement.sweep.is_none() && !self.start_sweep(deadline) {
+            // This runs on the thread that renews the lease, and a long queue
+            // can outlast it. A pass lasts no longer than the lease it starts
+            // with, so renew first.
+            if self.renew_if_due(DEFAULT_STORAGE_IO_TIMEOUT).is_err() {
                 return;
             }
-            // This runs on the thread that renews the lease, and a long queue
-            // can outlast it.
-            if self.renew_if_due(DEFAULT_STORAGE_IO_TIMEOUT).is_err() {
+            if self.retirement.sweep.is_none() && !self.start_sweep(deadline) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));
