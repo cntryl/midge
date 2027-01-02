@@ -824,6 +824,11 @@ fn should_delete_the_uploaded_table_when_its_publication_is_refused() -> MidgeRe
 
 /// Refuse every read of an uploaded SST, as a bucket policy can.
 fn refuse_table_checks(objects: &SimulatedObjectStore) {
+    use Operation::{Get, Head, RangeRead};
+    refuse_on_tables(objects, vec![Head, Get, RangeRead]);
+}
+
+fn refuse_on_tables(objects: &SimulatedObjectStore, operations: Vec<Operation>) {
     use cntryl_midge_storage::object_store::{Failure, Fate};
 
     let manifest = keys_under(objects, "MANIFEST-");
@@ -832,8 +837,94 @@ fn refuse_table_checks(objects: &SimulatedObjectStore) {
         seed: 1,
         fates: vec![Fate::FailBefore(Failure::Server)],
         scope: vec![format!("{prefix}sst/")],
-        operations: vec![Operation::Head, Operation::Get, Operation::RangeRead],
+        operations,
     });
+}
+
+/// Write 2 MiB and flush it. Returns what the flush downloaded from tables
+/// and the size of the tables.
+fn table_bytes_read_by_a_flush(objects: &SimulatedObjectStore) -> MidgeResult<(u64, u64)> {
+    let directory = tempfile::tempdir()?;
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    let family = engine.get_column_family("default").expect("default family");
+    let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+    let mut noise = 1_u64;
+    for key in 0..512_u32 {
+        // Values that do not compress.
+        let value = (0..512).flat_map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            noise.to_le_bytes()
+        });
+        tx.put(key.to_be_bytes().to_vec(), value.collect(), None)?;
+    }
+    tx.commit(WriteOptions::strict())?;
+    engine.flush_cf(&family)?;
+    let read = objects.bytes_read_from("sst/");
+    let tables = keys_under(objects, "sst/");
+    let stored = tables.iter().filter_map(|key| objects.object(key));
+    let stored = stored.map(|bytes| bytes.len() as u64).sum();
+    engine.shutdown(TIMEOUT)?;
+    Ok((read, stored))
+}
+
+#[test]
+fn should_flush_without_downloading_the_table_when_the_provider_sends_a_receipt() -> MidgeResult<()>
+{
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    objects.send_receipts();
+
+    // Act
+    let (read, stored) = table_bytes_read_by_a_flush(&objects)?;
+
+    // Assert: opening the table for readers needs its index.
+    assert!(stored > 2 * 1024 * 1024, "{stored}");
+    assert!(read < stored / 8, "{read} of {stored}");
+    Ok(())
+}
+
+#[test]
+fn should_not_publish_a_table_when_the_provider_refuses_to_read_it() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    objects.send_receipts();
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    put(&engine, 0, WriteOptions::strict())?;
+    refuse_on_tables(&objects, vec![Operation::Get, Operation::RangeRead]);
+
+    // Act
+    let refused = flush_default(&engine);
+    objects.set_schedule(Schedule::Eager);
+    let recovered = flush_default(&engine);
+
+    // Assert
+    assert!(refused.is_err());
+    assert!(recovered.is_ok(), "{recovered:?} after {refused:?}");
+    put(&engine, 1, WriteOptions::strict())?;
+    assert_rows(&engine, 2)?;
+    engine.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_download_the_table_once_when_the_provider_sends_no_receipt() -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+
+    // Act
+    let (read, stored) = table_bytes_read_by_a_flush(&objects)?;
+
+    // Assert
+    assert!(stored > 2 * 1024 * 1024, "{stored}");
+    assert!(
+        (stored..stored + stored / 8).contains(&read),
+        "{read} of {stored}"
+    );
+    Ok(())
 }
 
 #[test]

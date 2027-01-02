@@ -30,14 +30,14 @@ fn created_from_source(
         Result<Option<crate::StorageWriteReceipt>, crate::StorageError>,
         RecvTimeoutError,
     >,
-) -> MidgeResult<()> {
+) -> MidgeResult<Option<crate::StorageWriteReceipt>> {
     match reply {
         Ok(Ok(Some(receipt))) if !receipt.matches_identity(size, checksum) => {
             Err(MidgeError::Corruption(format!(
                 "immutable cloud PUT '{key}' differs from its source"
             )))
         }
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(receipt)) => Ok(receipt),
         Ok(Err(error)) => Err(MidgeError::OutcomeUnknown(format!(
             "immutable cloud PUT '{key}' has no positive terminal reply: {error}"
         ))),
@@ -378,10 +378,14 @@ impl<'a> BlockingCloud<'a> {
         }
     }
 
-    /// Create one object from a body that is sent without a copy. A success
-    /// without a receipt proves no content, so the caller must read the
-    /// object back.
-    pub fn put_immutable_owned(&self, key: &str, bytes: Vec<u8>) -> MidgeResult<()> {
+    /// Create one object from a body that is sent without a copy. A receipt
+    /// proves that the version it names holds exactly these bytes. Without
+    /// one, the caller must read the object back.
+    pub fn put_immutable_owned(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> MidgeResult<Option<crate::StorageWriteReceipt>> {
         use crate::{StorageBackend, StoragePrecondition, StorageRequest};
         let deadline = self.begin("immutable put", key)?;
         let timeout = self.remaining(&deadline, "immutable put", key)?;
@@ -396,13 +400,12 @@ impl<'a> BlockingCloud<'a> {
         created_from_source(key, size, checksum, result)
     }
 
-    /// Create one object from a file in bounded parts. A success without a
-    /// receipt proves no content, so the caller must read the object back.
+    /// [`Self::put_immutable_owned`] from a file in bounded parts.
     pub fn put_immutable_file(
         &self,
         key: &str,
         source: crate::StorageFileUpload,
-    ) -> MidgeResult<()> {
+    ) -> MidgeResult<Option<crate::StorageWriteReceipt>> {
         use crate::{StorageBackend, StoragePrecondition, StorageRequest};
         let deadline = self.begin("immutable file put", key)?;
         let timeout = self.remaining(&deadline, "immutable file put", key)?;

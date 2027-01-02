@@ -9,13 +9,17 @@ use cntryl_midge_core::MidgeError;
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
-use cntryl_midge_storage::{StorageBackend, StorageFileUpload, FILE_UPLOAD_PART_BYTES};
+use cntryl_midge_storage::{
+    StorageBackend, StorageFileUpload, StorageWriteReceipt, FILE_UPLOAD_PART_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::sync::{Arc, Weak};
 
 const DIGEST_WINDOW: usize = 64 * 1024;
 const PREFERRED_READBACK_WINDOW: usize = 1024 * 1024;
+/// The end of a table, which every reader opens first.
+const READ_PROBE: u64 = 4 * 1024;
 const REQUEST_WORKSPACE: usize = 1024 * 1024;
 
 /// Memory for a multipart upload, whatever the size of the table.
@@ -209,9 +213,9 @@ impl VerifiedTable {
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
     ) -> Result<Self, UploadFailure> {
-        self.upload(local, cloud, deadline, memory)?;
+        let receipt = self.upload(local, cloud, deadline, memory)?;
         let mut table = self
-            .bind_remote(cloud, deadline, &memory.clone().into())
+            .bind_uploaded(receipt.as_ref(), cloud, deadline, &memory.clone().into())
             .map_err(UploadFailure::stored)?;
         if let Some(version) = &mut table.remote {
             version.readers = Some(Arc::new(()));
@@ -219,13 +223,15 @@ impl VerifiedTable {
         Ok(table)
     }
 
+    /// Checks the local bytes against the digest, then uploads them. The
+    /// caller reads the object back unless the provider returns a receipt.
     fn upload(
         &self,
         local: &dyn Fs,
         cloud: &CloudStorage,
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
-    ) -> Result<(), UploadFailure> {
+    ) -> Result<Option<StorageWriteReceipt>, UploadFailure> {
         if cloud.supports_file_upload() && self.length > FILE_UPLOAD_PART_BYTES as u64 {
             return Ok(self.upload_parts(local, cloud, deadline, memory)?);
         }
@@ -251,7 +257,7 @@ impl VerifiedTable {
         });
         BlockingCloud::new(cloud, deadline)
             .with_reservation(Arc::new(charge))
-            .put_immutable_terminal(&self.id.remote_key(), &bytes)
+            .put_immutable_owned(&self.id.remote_key(), bytes.into())
             .map_err(|error| match error {
                 // The write itself has no answer, so a copy may still arrive.
                 MidgeError::OutcomeUnknown(_) => {
@@ -261,15 +267,14 @@ impl VerifiedTable {
             })
     }
 
-    /// Memory stays bounded by the part size. The caller binds the object
-    /// only after it reads the uploaded digest back.
+    /// [`Self::upload`] with memory bounded by the part size.
     fn upload_parts(
         &self,
         local: &dyn Fs,
         cloud: &CloudStorage,
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
-    ) -> MidgeResult<()> {
+    ) -> MidgeResult<Option<StorageWriteReceipt>> {
         let charge = memory.reserve(part_workspace(cloud), "cloud V12 multipart upload")?;
         let file = super::open_persistent_handle(
             local,
@@ -438,6 +443,16 @@ impl VerifiedTable {
     ) -> MidgeResult<Version> {
         let io = BlockingCloud::new(cloud, deadline);
         let (head, version) = self.identity(&io)?;
+        self.read_back(io, &head, memory)?;
+        Ok(version)
+    }
+
+    fn read_back(
+        &self,
+        io: BlockingCloud<'_>,
+        head: &ObjectMetadata,
+        memory: &ReadMemory,
+    ) -> MidgeResult<()> {
         let preferred = usize::try_from(self.length.min(PREFERRED_READBACK_WINDOW as u64))
             .map_err(|_| invalid("V12 readback extent"))?;
         let charge = memory
@@ -447,8 +462,7 @@ impl VerifiedTable {
             })?;
         let window = charge.bytes();
         let io = io.with_reservation(Arc::new(charge));
-        self.check_digest(&io, &head, window)?;
-        Ok(version)
+        self.check_digest(&io, head, window)
     }
 
     fn check_digest(
@@ -591,12 +605,33 @@ impl VerifiedTable {
     /// # Errors
     /// Fails on missing version evidence, broken ranges or digest mismatch.
     pub fn bind_remote(
-        mut self,
+        self,
         cloud: &Arc<CloudStorage>,
         deadline: &OperationDeadline,
         memory: &ReadMemory,
     ) -> MidgeResult<Self> {
-        let mut version = self.verify_remote_bytes(cloud, deadline, memory)?;
+        self.bind_uploaded(None, cloud, deadline, memory)
+    }
+
+    /// [`Self::bind_remote`] without the read, if `receipt` proves that the
+    /// provider stored the checked bytes as the current version.
+    fn bind_uploaded(
+        mut self,
+        receipt: Option<&StorageWriteReceipt>,
+        cloud: &Arc<CloudStorage>,
+        deadline: &OperationDeadline,
+        memory: &ReadMemory,
+    ) -> MidgeResult<Self> {
+        let io = BlockingCloud::new(cloud, deadline);
+        let (head, mut version) = self.identity(&io)?;
+        if receipt.is_some_and(|receipt| receipt.metadata.same_version(&head)) {
+            // Publishing a table that this writer may not read would stop it.
+            let tail = self.length.saturating_sub(READ_PROBE)..self.length;
+            io.get_identity_slice(&self.id.remote_key(), tail, head)?
+                .ok_or_else(|| invalid("missing remote table"))?;
+        } else {
+            self.read_back(io, &head, memory)?;
+        }
         version.issuer = Arc::downgrade(cloud);
         self.remote = Some(version);
         Ok(self)
