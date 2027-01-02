@@ -929,6 +929,17 @@ impl Writer {
         edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
     ) -> MidgeResult<T> {
         let mut candidate = self.proposal(publication)?;
+        let result = self.publish_catalog_as(&mut candidate, deadline, retirement, edit);
+        self.settle_candidate(&candidate, result)
+    }
+
+    fn publish_catalog_as<T>(
+        &mut self,
+        candidate: &mut Root,
+        deadline: &OperationDeadline,
+        retirement: WalRetirement<'_>,
+        edit: impl FnOnce(&mut Catalog) -> MidgeResult<T>,
+    ) -> MidgeResult<T> {
         let prunable = self.retirement.prunable(&self.catalog);
         let (mut catalog, value, _staging) =
             self.catalog
@@ -953,18 +964,18 @@ impl Writer {
                 .filter(|table| selected.get(&table.id().table) != Some(table)),
         )?;
         self.check_staging(deadline)?;
-        let versions = catalog.stage_cloud_edit(&io.control, &self.catalog, &mut candidate)?;
+        let versions = catalog.stage_cloud_edit(&io.control, &self.catalog, candidate)?;
         let retired = match retirement {
             _ if candidate.wal.is_none() => None,
             WalRetirement::Keep => None,
             WalRetirement::Scan => {
-                self.stage_wal_retirement(&mut candidate, &catalog, deadline, None)?
+                self.stage_wal_retirement(candidate, &catalog, deadline, None)?
             }
             WalRetirement::Checked(checked) => {
-                self.stage_wal_retirement(&mut candidate, &catalog, deadline, Some(checked))?
+                self.stage_wal_retirement(candidate, &catalog, deadline, Some(checked))?
             }
         };
-        history::check_extent(&io.wal, &candidate)?;
+        history::check_extent(&io.wal, candidate)?;
         cntryl_midge_core::failpoints::fail_point!(
             "midge::cloud::after_metadata_chain_upload_before_pointer_cas"
         );
@@ -973,7 +984,7 @@ impl Writer {
             self.selected.manifest.clone(),
             self.selected.intents.clone(),
         ];
-        self.publish_verified(candidate, deadline)?;
+        self.publish_verified(candidate.clone(), deadline)?;
         self.defer_owned_catalog(previous_generation, previous, versions);
         if let Some(wal) = retired {
             self.retirement.defer_wal(previous_generation, wal);

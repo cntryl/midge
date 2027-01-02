@@ -199,6 +199,24 @@ impl Retirement {
         }
     }
 
+    /// Retire the files that `candidate` staged when it can never be selected.
+    /// No reader ever saw them, so they need not outlive any generation.
+    fn defer_unselected(&mut self, selected: &super::Root, candidate: &super::Root) {
+        let (old, new) = (selected, candidate);
+        for (old, new) in [(&old.manifest, &new.manifest), (&old.intents, &new.intents)] {
+            if old == new {
+                continue;
+            }
+            if let Ok(key) = crate::selection::catalog::metadata_path(new) {
+                self.defer_recorded(0, Tier::Control, key.0, new.clone());
+            }
+        }
+        if let Some(page) = candidate.wal.clone().filter(|_| old.wal != new.wal) {
+            let key = crate::selection::history::history_path(page.id);
+            self.defer_recorded(0, Tier::History, key.0, page);
+        }
+    }
+
     pub(super) fn defer_root(&mut self, previous: u64, replaced: super::Selected) {
         self.defer(
             previous,
@@ -433,6 +451,19 @@ impl Retirement {
 }
 
 impl Writer {
+    /// Clean up after a refused edit. `apply` fences this writer before it
+    /// submits a control change, so without that nothing can select the files.
+    pub(super) fn settle_candidate<T>(
+        &mut self,
+        candidate: &super::Root,
+        result: MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        if result.is_err() && !self.fenced {
+            self.retirement.defer_unselected(&self.selected, candidate);
+        }
+        result
+    }
+
     /// Queue what a confirmed takeover replaced in the same control change.
     /// This makes no request: cleanup must never fail or delay a takeover.
     pub(super) fn retire_replaced(

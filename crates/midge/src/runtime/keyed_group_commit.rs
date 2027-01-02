@@ -127,6 +127,13 @@ where
         out
     }
 
+    /// Whether `matches` holds for any waiter, pending or in flight.
+    pub fn any(&self, matches: impl Fn(&W) -> bool) -> bool {
+        let state = self.state.lock();
+        let inflight = state.inflight.values().flatten();
+        state.pending.iter().chain(inflight).any(matches)
+    }
+
     pub fn pending_len(&self) -> usize {
         let state = self.state.lock();
         state.pending.len()

@@ -299,6 +299,11 @@ impl EventLoop {
         deadline: &OperationDeadline,
         drain: CloudDrain,
     ) -> MidgeResult<()> {
+        // This caller waits without running the background pass, which
+        // otherwise says so.
+        if let Some(owner) = self.state.wal.cloud_owner() {
+            owner.set_awaited(true);
+        }
         while self.pipeline.pending_cloud_seal.is_some()
             || self.pipeline.selected_publication.is_some()
         {

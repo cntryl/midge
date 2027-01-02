@@ -54,6 +54,7 @@ impl Fixture {
             uploads,
             timeout: TIMEOUT,
             retrying: Arc::new(AtomicBool::new(false)),
+            awaited: Arc::new(AtomicBool::new(false)),
             lost: Arc::new(OnceLock::new()),
         };
         Ok(Self {
@@ -120,6 +121,30 @@ fn should_send_few_requests_when_publishing_keeps_being_refused() -> MidgeResult
 
     // Assert: twenty attempts last minutes, not seconds.
     assert!(waited > Duration::from_secs(240), "{waited:?}");
+    Ok(())
+}
+
+#[test]
+fn should_retry_a_refused_publication_sooner_when_a_caller_waits() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = Fixture::new()?;
+    fixture.refuse_puts("roots/");
+    let (mut pending, _publication) = fixture.seal_and_attempt()?;
+    for _ in 0..12 {
+        let refused = pending.take().expect("the refused cut stays pending");
+        pending = fixture.coordinator.attempt(refused);
+    }
+    let refused = pending.expect("the refused cut stays pending");
+    let now = Instant::now();
+
+    // Act
+    let alone = refused.due(false).saturating_duration_since(now);
+    let awaited = refused.due(true).saturating_duration_since(now);
+
+    // Assert
+    assert!(alone > Duration::from_secs(25), "{alone:?}");
+    assert!(awaited > Duration::from_secs(4), "{awaited:?}");
+    assert!(awaited <= MAX_AWAITED_DELAY, "{awaited:?}");
     Ok(())
 }
 

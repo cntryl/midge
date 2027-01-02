@@ -20,11 +20,13 @@ impl Encoded {
         root: &mut Root,
         catalog: &Catalog,
     ) -> MidgeResult<[ObjectMetadata; 2]> {
+        // The caller deletes what `root` names if this edit is never selected,
+        // so name each file as soon as it exists.
         let (manifest, manifest_version) =
             store_with_identity(io, Kind::Manifest, root.publication, &self.manifest)?;
+        root.manifest = manifest;
         let (intents, intent_version) =
             store_with_identity(io, Kind::Intents, root.publication, &self.intents)?;
-        root.manifest = manifest;
         root.intents = intents;
         root.validate()?;
         catalog.validate(root)?;

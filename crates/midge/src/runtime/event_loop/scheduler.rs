@@ -212,14 +212,7 @@ impl EventLoop {
     /// and leaves the queue in order.
     pub(super) fn background_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         self.progress_cloud_seal();
-        let retrying = self
-            .state
-            .wal
-            .cloud_owner()
-            .map(cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload);
-        if let Some(retrying) = retrying {
-            self.state.note_upload_retries(retrying);
-        }
+        self.observe_upload_retries();
         self.progress_wal_pipeline();
         self.progress_selected_publication();
         if self.wal_group_in_flight() {
@@ -227,6 +220,27 @@ impl EventLoop {
             return;
         }
         self.idle_wal_progress(drain_writes_from);
+    }
+
+    /// Learn whether the provider refuses uploads, and say if a caller waits
+    /// for them. A caller that gave up no longer counts.
+    pub(super) fn observe_upload_retries(&mut self) {
+        let Some(owner) = self.state.wal.cloud_owner() else {
+            return;
+        };
+        let retrying = owner.retrying_upload();
+        owner.set_awaited(retrying && self.uploads_are_awaited());
+        self.state.note_upload_retries(retrying);
+    }
+
+    pub(super) fn uploads_are_awaited(&self) -> bool {
+        let is_live = |request_id| self.routing.router.registered_at(request_id).is_some();
+        let mut flushes = self.publication.flush_barrier_waiters.values().flatten();
+        self.shutdown.shutting_down
+            || !self.parked.is_empty()
+            || !self.pipeline.write_stall_waiters.is_empty()
+            || self.pipeline.durability.is_awaited(is_live)
+            || flushes.any(|waiter| is_live(waiter.request_id))
     }
 
     /// The steps that need every admitted WAL group to be settled.
