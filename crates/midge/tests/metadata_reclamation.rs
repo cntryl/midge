@@ -821,3 +821,81 @@ fn should_delete_the_uploaded_table_when_its_publication_is_refused() -> MidgeRe
     assert_rows(&engine, 1)?;
     engine.shutdown(TIMEOUT)
 }
+
+/// Refuse every read of an uploaded SST, as a bucket policy can.
+fn refuse_table_checks(objects: &SimulatedObjectStore) {
+    use cntryl_midge_storage::object_store::{Failure, Fate};
+
+    let manifest = keys_under(objects, "MANIFEST-");
+    let (prefix, _) = manifest[0].split_once("MANIFEST-").expect("manifest key");
+    objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec![format!("{prefix}sst/")],
+        operations: vec![Operation::Head, Operation::Get, Operation::RangeRead],
+    });
+}
+
+#[test]
+fn should_leave_at_most_one_table_when_its_check_keeps_being_refused() -> MidgeResult<()> {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    put(&engine, 0, WriteOptions::strict())?;
+    let family = engine.get_column_family("default").expect("default family");
+    refuse_table_checks(&objects);
+
+    // Act
+    let refused = (0..4).all(|_| engine.flush_cf(&family).is_err());
+    let left = keys_under(&objects, "sst/");
+    objects.set_schedule(Schedule::Eager);
+    flush_default(&engine)?;
+
+    // Assert: the next attempt deletes the unchecked table first.
+    assert!(refused);
+    assert!(left.len() <= 1, "{left:#?}");
+    assert_eq!(keys_under(&objects, "sst/").len(), 1);
+    assert_rows(&engine, 1)?;
+    engine.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeResult<()> {
+    // Arrange: checks fail from the upload of each output on.
+    let _failpoints = fail::FailScenario::setup();
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    for _ in 0..2 {
+        put(&engine, 0, WriteOptions::strict())?;
+        put(&engine, 1, WriteOptions::strict())?;
+        flush_default(&engine)?;
+    }
+    let inputs = keys_under(&objects, "sst/").len();
+    let store = objects.clone();
+    fail::cfg_callback("midge::cloud::inject_fail_sst_upload", move || {
+        refuse_table_checks(&store);
+    })
+    .expect("refuse the output's check");
+
+    // Act
+    let refused = (0..3).all(|_| {
+        objects.set_schedule(Schedule::Eager);
+        engine.compact_all().is_err()
+    });
+    let left = keys_under(&objects, "sst/");
+    fail::remove("midge::cloud::inject_fail_sst_upload");
+    objects.set_schedule(Schedule::Eager);
+    engine.compact_all()?;
+    let settled = settles(|| keys_under(&objects, "sst/").len() == 1);
+
+    // Assert
+    assert!(refused);
+    assert!(left.len() <= inputs + 1, "{left:#?}");
+    assert!(settled, "{:#?}", keys_under(&objects, "sst/"));
+    assert_rows(&engine, 2)?;
+    engine.shutdown(TIMEOUT)
+}

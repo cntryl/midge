@@ -1,7 +1,7 @@
 //! A flush must prove the exact frozen rows, including shadowed versions.
 //! The journal also checks the selected WAL before advancing a family cut.
 use super::{invalid, Fingerprint, MidgeResult, ReadFs, TableId, VerifiedTable};
-use crate::selection::{wal::Transaction, Catalog};
+use crate::selection::{remote::RemoteStores, wal::Transaction, Catalog};
 use crate::wal::{encoding::TxnBatchRecord, types::WalOpRole};
 use cntryl_midge_core::common::{
     resource_budget::{ResourceBudget, ResourceReservation},
@@ -267,15 +267,13 @@ impl FrozenFlush<'_> {
         self,
         source: Arc<SkipListMemtable>,
         local: &dyn Fs,
-        cloud: &Arc<CloudStorage>,
+        stores: &RemoteStores,
         deadline: &OperationDeadline,
     ) -> MidgeResult<FrozenFlush<'static>> {
         if !std::ptr::eq(self.source.get(), source.as_ref()) {
             return Err(invalid("wrong frozen cloud flush source"));
         }
-        let table = self
-            .table
-            .upload_and_bind(local, cloud, deadline, &self.budget)?;
+        let table = stores.upload_table(self.table, local, deadline, &self.budget)?;
         Ok(FrozenFlush {
             table,
             extra: self.extra,
