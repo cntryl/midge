@@ -541,3 +541,36 @@ impl ControlStore {
         Ok(snapshot.root)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cntryl_midge_core::simulation::crash_fs::CrashDevice;
+    use cntryl_midge_storage::LocalStorageBudget;
+
+    #[test]
+    fn should_offer_a_local_segment_only_when_it_holds_the_selected_bytes() {
+        // Arrange
+        let segment = |id, selected: &[u8]| Prefix {
+            segment: id,
+            end: selected.len() as u64,
+            digest: digest(selected),
+        };
+        let name = |id| local::segment_path(id).0;
+        let files = [
+            (name(1), b"selected, and a later append".to_vec()),
+            (name(2), b"damaged!".to_vec()),
+            (name(3), b"sel".to_vec()),
+        ];
+        let local = LocalSegments {
+            fs: Arc::new(CrashDevice::with_files(&files.into()).fs()),
+            storage: Some(LocalStorageBudget::for_recovery(1024, 0)),
+        };
+
+        // Act
+        let offered = [1, 2, 3, 4].map(|id| local.open(segment(id, b"selected")).is_some());
+
+        // Assert: the caller downloads a damaged, short or missing segment.
+        assert_eq!(offered, [true, false, false, false]);
+    }
+}
