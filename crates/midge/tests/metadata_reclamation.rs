@@ -899,3 +899,39 @@ fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeRes
     assert_rows(&engine, 2)?;
     engine.shutdown(TIMEOUT)
 }
+
+#[test]
+fn should_resume_writes_when_the_provider_accepts_publishing_again() -> MidgeResult<()> {
+    use cntryl_midge_storage::object_store::{Failure, Fate};
+
+    // Arrange: uploads are refused long enough for the waits to grow.
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    put(&engine, 0, WriteOptions::strict())?;
+    let roots = keys_under(&objects, "roots/");
+    let (prefix, _) = roots[0].split_once("roots/").expect("root key");
+    objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec![format!("{prefix}roots/")],
+        operations: vec![Operation::Put],
+    });
+
+    // Act
+    let waited = std::thread::scope(|scope| {
+        let strict = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            put(&engine, 1, WriteOptions::strict()).map(|()| started.elapsed())
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        objects.set_schedule(Schedule::Eager);
+        strict.join().expect("strict commit")
+    })?;
+
+    // Assert: a waiting caller is served within the shorter limit.
+    assert!(waited < Duration::from_secs(12), "{waited:?}");
+    assert_rows(&engine, 2)?;
+    engine.shutdown(TIMEOUT)
+}
