@@ -4,7 +4,7 @@ use super::*;
 use crate::selection::wal::{Link, SegmentWriter};
 use cntryl_midge_core::common::OperationDeadline;
 use cntryl_midge_core::simulation::clock::SimulatedClock;
-use cntryl_midge_storage::object_store::{Schedule, SimulatedObjectStore};
+use cntryl_midge_storage::object_store::{Operation, Schedule, SimulatedObjectStore};
 
 fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>, Prefix, Link) {
     let mut log = SegmentWriter::start(Vec::new(), root, id, previous).unwrap();
@@ -310,4 +310,54 @@ fn should_refuse_a_changed_sealed_segment_before_delivering_any_rows_or_acquirin
     assert!(replay.is_err());
     assert!(takeover.is_err());
     assert_eq!(damaged.image().objects, image.objects);
+}
+
+#[test]
+fn should_report_a_lost_segment_as_damage_when_it_disappears_during_a_read() {
+    // Arrange: a reader that started before the live writer moved on.
+    let clock = SimulatedClock::new();
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&objects, &clock);
+    let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(10));
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = store.read(&deadline).unwrap();
+    let (bytes, prefix, _) = segment(&root, 1, None, 1);
+    let plan = writer.upload_plan().unwrap();
+    let staged = plan.stage(&bytes, prefix, None, &deadline).unwrap();
+    writer.publish_wal([8; 16], &staged, &deadline).unwrap();
+    let mut segment_keys = objects
+        .keys()
+        .into_iter()
+        .filter(|key| key.contains("wal/0000"));
+    let key = segment_keys.next_back().expect("uploaded segment");
+    let key = key.strip_prefix("db/").expect("database prefix");
+    let cloud = Arc::new(objects.process());
+    let cloud = cntryl_midge_storage::cloud::CloudStorage::new(cloud, "db".to_owned());
+    let io = cntryl_midge_storage::cloud::BlockingCloud::new(&cloud, &deadline);
+    let head = io.range_identity(key).unwrap().expect("segment version");
+    objects.delay_requests(&format!("db/{key}"), std::time::Duration::from_millis(200));
+    let sizes = || {
+        let trace = objects.trace();
+        let heads = trace
+            .iter()
+            .filter(|(id, _)| id.operation == Operation::Head && id.key.contains("wal/0000000000"));
+        heads.count()
+    };
+    let before = sizes();
+
+    // Act
+    let replayed = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| store.replay(&deadline, |_, _| Ok(())));
+        while sizes() == before && !deadline.is_expired() {
+            std::thread::yield_now();
+        }
+        io.delete_matching(key, head.clone()).unwrap();
+        reader.join().unwrap()
+    });
+
+    // Assert
+    assert!(
+        matches!(replayed, Err(MidgeError::Corruption(_))),
+        "{replayed:?}"
+    );
 }

@@ -71,6 +71,23 @@ struct RemoteSegment<'a, 'b> {
     offset: u64,
     window: usize,
     progress: WorkProgress,
+    /// What a failed request reported. The reader's own error hides the class
+    /// that tells lost data from a transport failure.
+    failed: Option<cntryl_midge_core::MidgeError>,
+}
+
+impl RemoteSegment<'_, '_> {
+    fn fetch(&self, end: u64) -> MidgeResult<Vec<u8>> {
+        let range = self.offset..end;
+        let bytes = self
+            .cloud
+            .get_identity_slice(&self.key, range, self.identity.clone())?
+            .ok_or_else(|| invalid("selected segment disappeared"))?;
+        if bytes.len() as u64 != end - self.offset {
+            return Err(invalid("invalid segment slice length"));
+        }
+        Ok(bytes)
+    }
 }
 
 impl Read for RemoteSegment<'_, '_> {
@@ -80,14 +97,11 @@ impl Read for RemoteSegment<'_, '_> {
         if end == self.offset {
             return Ok(0);
         }
-        let bytes = self
-            .cloud
-            .get_identity_slice(&self.key, self.offset..end, self.identity.clone())
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("selected segment disappeared"))?;
-        if bytes.len() as u64 != end - self.offset {
-            return Err(io::Error::other("invalid segment slice length"));
-        }
+        let bytes = self.fetch(end).map_err(|error| {
+            let message = io::Error::other(error.to_string());
+            self.failed = Some(error);
+            message
+        })?;
         dst[..bytes.len()].copy_from_slice(&bytes);
         self.offset = end;
         self.progress.completed(bytes.len() as u64, 0);
@@ -150,15 +164,20 @@ fn scan(
         offset: 0,
         window,
         progress: WorkProgress::new("remote_read"),
+        failed: None,
     };
-    let summary = wal::scan_stream(
+    let scanned = wal::scan_stream(
         &mut BufReader::with_capacity(window, &mut source),
         root,
         prefix,
         previous,
         limits.max_frame_bytes,
         visit,
-    )?;
+    );
+    if let Some(error) = source.failed.take() {
+        return Err(error);
+    }
+    let summary = scanned?;
     source.progress.finish();
     Ok(summary)
 }
