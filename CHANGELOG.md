@@ -19,6 +19,9 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
   longer than the writer's lease (#1615).
 - An SST whose upload succeeded but whose check failed is deleted before the
   next one is uploaded, instead of staying in the bucket (#1616).
+- Reopening a cloud database while its previous writer is still closing reports
+  `LeaseHeld`, which a caller can retry. It could report `Corruption`, `Fenced`
+  or an I/O error for an undamaged database (#1615).
 
 ## [0.13.0]
 

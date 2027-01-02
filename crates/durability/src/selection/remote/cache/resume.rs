@@ -30,6 +30,24 @@ enum CacheSource<'a> {
     Existing(Namespace, &'a Root),
 }
 
+impl CacheSource<'_> {
+    /// The previous writer can still be closing. Then this local selection
+    /// and the cloud are from different moments, which is not damage.
+    fn refusal(self, fs: &dyn Fs, error: MidgeError) -> MidgeError {
+        let Self::Existing(_, read) = self else {
+            return error;
+        };
+        let mismatch = matches!(
+            error,
+            MidgeError::Corruption(_) | MidgeError::Fenced(_) | MidgeError::WriteConflict(_)
+        );
+        if mismatch && local::read(fs, read.database).is_ok_and(|now| now != *read) {
+            return MidgeError::LeaseHeld("the previous writer is still closing".into());
+        }
+        error
+    }
+}
+
 fn require_empty(fs: &dyn Fs) -> MidgeResult<()> {
     if !fs
         .list_dir(&FsPath::new("."))
@@ -415,16 +433,22 @@ impl ControlStore {
             return Err(MidgeError::InvalidArgument("empty writer identity".into()));
         }
         let memory = read.memory;
-        let (old, version, mut snapshot) = self.plan_cache_wal(source, read, deadline)?;
-        self.check_source(owner, source, &old, &version, &snapshot)?;
         let io = self.io(deadline);
-        let (takeover, offer) = match source {
-            CacheSource::Fresh(offer) => (None, offer),
-            CacheSource::Existing(namespace, cache) => {
-                let prior = Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io, read)?;
-                (Some(prior), None)
-            }
+        let verify = || {
+            let (old, version, snapshot) = self.plan_cache_wal(source, read, deadline)?;
+            self.check_source(owner, source, &old, &version, &snapshot)?;
+            let (takeover, offer) = match source {
+                CacheSource::Fresh(offer) => (None, offer),
+                CacheSource::Existing(namespace, cache) => {
+                    let prior =
+                        Takeover::verify(fs.clone(), namespace, cache, &snapshot, &io, read)?;
+                    (Some(prior), None)
+                }
+            };
+            Ok((old, version, snapshot, takeover, offer))
         };
+        let (old, version, mut snapshot, takeover, offer) =
+            verify().map_err(|error| source.refusal(fs.as_ref(), error))?;
         let existing = takeover.as_ref().map(|prior| prior.cache);
 
         let previous = snapshot.root;
@@ -509,5 +533,61 @@ impl ControlStore {
         }
         writer.check_cache_binding(&journal, &local_fs)?;
         Ok((writer, journal, recovered))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::{tests::cache::append_one, Genesis};
+    use cntryl_midge_core::simulation::{clock::SimulatedClock, crash_fs::CrashDevice};
+    use cntryl_midge_storage::cloud::CloudStorage;
+    use cntryl_midge_storage::object_store::{Schedule, SimulatedObjectStore};
+    use std::time::Duration;
+
+    #[test]
+    fn should_report_a_held_lease_when_the_old_writer_finishes_closing_during_a_reopen(
+    ) -> MidgeResult<()> {
+        // Arrange: this reopen read the local selection before the old writer
+        // uploaded its last rows and released the cloud lease.
+        let provider = SimulatedObjectStore::versioned(Schedule::Eager);
+        let store = ControlStore::new(
+            Arc::new(CloudStorage::new(Arc::new(provider.process()), "db".into())),
+            [1; 16],
+            Arc::new(SimulatedClock::new()),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        )?;
+        let genesis = Genesis {
+            database: [1; 16],
+            owner: [3; 16],
+            epoch: 1,
+            publication: [4; 16],
+            sequence_limit: 16,
+            segment_limit: 4,
+        };
+        let deadline = OperationDeadline::from_budget(Duration::from_secs(10));
+        let memory = ResourceBudget::new(1024 * 1024);
+        let fs: Arc<dyn Fs> = Arc::new(CrashDevice::new().fs());
+        let mut writer = store.initialize([2; 16], genesis, &deadline)?;
+        let worker = writer
+            .start_cache(fs.clone(), [5; 16])?
+            .into_writer(memory.clone())?;
+        append_one(worker.as_ref(), 1);
+        let namespace = Namespace::read_local(fs.as_ref())?.expect("claimed cache");
+        let outdated = local::read(fs.as_ref(), store.database)?;
+        writer.drain_cache(&memory, &deadline)?;
+        drop(worker);
+        writer.release(&deadline)?;
+
+        // Act
+        let source = CacheSource::Existing(namespace, &outdated);
+        let early = store.open_resident(fs.clone(), [6; 16], &memory, &deadline, source);
+        let again = store.resume_cache(fs, [7; 16], &memory, &deadline);
+
+        // Assert
+        let early = early.map(drop);
+        assert!(matches!(early, Err(MidgeError::LeaseHeld(_))), "{early:?}");
+        again.map(drop)
     }
 }
