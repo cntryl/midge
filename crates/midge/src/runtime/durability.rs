@@ -310,6 +310,20 @@ impl DurabilityCoordinator {
         drained
     }
 
+    /// Whether a caller that `is_live` accepts still waits for durability.
+    pub(crate) fn is_awaited(&self, is_live: impl Fn(u64) -> bool) -> bool {
+        let live = |waiter: &DurabilityWaiter| match waiter {
+            DurabilityWaiter::Test(_) => true,
+            DurabilityWaiter::ConfirmTransactionApply { request_id }
+            | DurabilityWaiter::CloudDurability { request_id } => is_live(*request_id),
+        };
+        let mut flushes = self.flush_waits.iter();
+        self.waiters
+            .as_ref()
+            .is_some_and(|waiters| waiters.any(live))
+            || flushes.any(|wait| is_live(wait.request_id))
+    }
+
     /// Check if there are pending waiters.
     pub fn has_pending_waiters(&self) -> bool {
         self.waiters.as_ref().is_some_and(|w| w.pending_len() > 0)

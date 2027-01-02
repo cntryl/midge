@@ -5,6 +5,7 @@ use cntryl_midge_core::common::{
     resource_budget::ResourceReservation, OperationDeadline, DEFAULT_STORAGE_IO_TIMEOUT,
 };
 use cntryl_midge_core::io::{traits::ReadObserver, Fs};
+use cntryl_midge_core::MidgeError;
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage, ObjectMetadata};
 use cntryl_midge_storage::remote_block_cache::RemoteBlockCache;
 use cntryl_midge_storage::remote_sst::RemoteSstFs;
@@ -97,6 +98,28 @@ impl Version {
     }
 }
 
+/// Why a table was not uploaded and bound.
+pub(in crate::selection) struct UploadFailure {
+    pub(in crate::selection) error: MidgeError,
+    /// The provider confirmed the object, and only its check failed.
+    pub(in crate::selection) stored: bool,
+}
+
+impl UploadFailure {
+    /// Keep an object with the wrong content for diagnosis.
+    fn stored(error: MidgeError) -> Self {
+        let stored = !matches!(error, MidgeError::Corruption(_));
+        Self { error, stored }
+    }
+}
+
+impl From<MidgeError> for UploadFailure {
+    fn from(error: MidgeError) -> Self {
+        let stored = false;
+        Self { error, stored }
+    }
+}
+
 impl TableId {
     #[must_use]
     pub fn remote_key(self) -> String {
@@ -185,9 +208,11 @@ impl VerifiedTable {
         cloud: &Arc<CloudStorage>,
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
-    ) -> MidgeResult<Self> {
+    ) -> Result<Self, UploadFailure> {
         self.upload(local, cloud, deadline, memory)?;
-        let mut table = self.bind_remote(cloud, deadline, &memory.clone().into())?;
+        let mut table = self
+            .bind_remote(cloud, deadline, &memory.clone().into())
+            .map_err(UploadFailure::stored)?;
         if let Some(version) = &mut table.remote {
             version.readers = Some(Arc::new(()));
         }
@@ -200,9 +225,9 @@ impl VerifiedTable {
         cloud: &CloudStorage,
         deadline: &OperationDeadline,
         memory: &super::ResourceBudget,
-    ) -> MidgeResult<()> {
+    ) -> Result<(), UploadFailure> {
         if cloud.supports_file_upload() && self.length > FILE_UPLOAD_PART_BYTES as u64 {
-            return self.upload_parts(local, cloud, deadline, memory);
+            return Ok(self.upload_parts(local, cloud, deadline, memory)?);
         }
         let length = usize::try_from(self.length).map_err(|_| invalid("V12 upload extent"))?;
         // A late callback retains its charge.
@@ -210,23 +235,30 @@ impl VerifiedTable {
             memory.reserve(length.saturating_mul(WHOLE_BODY_COPIES), "cloud V12 upload")?;
         let file = self.id.file(local)?;
         if file.len().map_err(super::FsError::into_midge)? != self.length {
-            return Err(invalid("V12 length changed before upload"));
+            return Err(invalid("V12 length changed before upload").into());
         }
         let bytes = file
             .read_at(0, self.length)
             .map_err(super::FsError::into_midge)?;
         if bytes.len() != length || crate::selection::digest(&bytes) != self.digest {
-            return Err(invalid("V12 bytes changed before upload"));
+            return Err(invalid("V12 bytes changed before upload").into());
         }
         cntryl_midge_core::failpoints::fail_point!("midge::cloud::inject_fail_sst_upload", |_| {
-            Err(cntryl_midge_core::MidgeError::Io(std::io::Error::other(
-                "cloud SST upload failed",
-            )))
+            Err(
+                cntryl_midge_core::MidgeError::Io(std::io::Error::other("cloud SST upload failed"))
+                    .into(),
+            )
         });
         BlockingCloud::new(cloud, deadline)
             .with_reservation(Arc::new(charge))
             .put_immutable_terminal(&self.id.remote_key(), &bytes)
-            .map_err(crate::selection::objects::unselected_error)
+            .map_err(|error| match error {
+                // The write itself has no answer, so a copy may still arrive.
+                MidgeError::OutcomeUnknown(_) => {
+                    crate::selection::objects::unselected_error(error).into()
+                }
+                error => UploadFailure::stored(error),
+            })
     }
 
     /// Memory stays bounded by the part size. The caller binds the object

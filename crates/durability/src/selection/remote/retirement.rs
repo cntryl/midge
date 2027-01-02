@@ -2,6 +2,7 @@
 //! forgets candidates on ambiguous evidence: leaking an unreachable object
 //! is safe, deleting a possibly live generation is not.
 use crate::selection::Reference;
+use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 
 use super::{
     Arc, Catalog, CloudStorage, Duration, Fingerprint, Identity, Instant, MidgeResult,
@@ -101,6 +102,8 @@ pub(super) struct Retirement {
     pending: Vec<Candidate>,
     /// Confirmed deletions whose catalog entries are still selected.
     deleted: BTreeSet<Identity>,
+    /// History pages that the edit in progress wrote.
+    staged: Vec<Reference>,
     /// Selected history pages that this writer uploaded.
     pages: Vec<(Reference, ObjectMetadata)>,
     sweep: Option<sweep::Sweep>,
@@ -119,6 +122,7 @@ impl Retirement {
             cuts: Mutex::default(),
             pending: Vec::new(),
             deleted: BTreeSet::new(),
+            staged: Vec::new(),
             pages: Vec::new(),
             sweep: None,
             next_check: None,
@@ -196,6 +200,27 @@ impl Retirement {
                 metadata,
                 page.digest,
             );
+        }
+    }
+
+    /// Retire the files that `candidate` staged when it can never be selected.
+    /// No reader ever saw them, so they need not outlive any generation.
+    fn defer_unselected(&mut self, selected: &super::Root, candidate: &super::Root) {
+        let (old, new) = (selected, candidate);
+        for (old, new) in [(&old.manifest, &new.manifest), (&old.intents, &new.intents)] {
+            if old == new {
+                continue;
+            }
+            if let Ok(key) = crate::selection::catalog::metadata_path(new) {
+                self.defer_recorded(0, Tier::Control, key.0, new.clone());
+            }
+        }
+        let mut pages = std::mem::take(&mut self.staged);
+        pages.extend(candidate.wal.clone().filter(|_| old.wal != new.wal));
+        pages.dedup();
+        for page in pages {
+            let key = crate::selection::history::history_path(page.id);
+            self.defer_recorded(0, Tier::History, key.0, page);
         }
     }
 
@@ -433,6 +458,20 @@ impl Retirement {
 }
 
 impl Writer {
+    /// Clean up after a refused edit. `apply` fences this writer before it
+    /// submits a control change, so without that nothing can select the files.
+    pub(super) fn settle_candidate<T>(
+        &mut self,
+        candidate: &super::Root,
+        result: MidgeResult<T>,
+    ) -> MidgeResult<T> {
+        if result.is_err() && !self.fenced {
+            self.retirement.defer_unselected(&self.selected, candidate);
+        }
+        self.retirement.staged.clear();
+        result
+    }
+
     /// Queue what a confirmed takeover replaced in the same control change.
     /// This makes no request: cleanup must never fail or delay a takeover.
     pub(super) fn retire_replaced(
@@ -467,6 +506,7 @@ impl Writer {
     ) -> MidgeResult<Option<WalBatch>> {
         let store = self.store.clone();
         let mut covered = Vec::new();
+        let mut staged = Vec::new();
         let pages = self.while_renewing(|| {
             let io = store.io(deadline).wal;
             let mut prepare = |prefix, metadata: &ObjectMetadata| {
@@ -474,10 +514,12 @@ impl Writer {
                 Ok(())
             };
             match checked {
-                Some(proof) => proof.retire(&io, candidate, catalog, &mut prepare),
-                None => super::history::retire(&io, candidate, catalog, &mut prepare),
+                Some(proof) => proof.retire(&io, candidate, catalog, &mut staged, &mut prepare),
+                None => super::history::retire(&io, candidate, catalog, &mut staged, &mut prepare),
             }
-        })?;
+        });
+        self.retirement.staged = staged;
+        let pages = pages?;
         // This includes segments from a predecessor. Its readers are fenced,
         // and fail on a missing object.
         let mut batch = Vec::new();
@@ -510,9 +552,20 @@ impl Writer {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn reclaims(&self) -> bool {
+        self.retirement.sweep.is_some()
+    }
+
     pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
         while deadline.remaining() >= IDLE_SLICE {
             self.retirement.collect_sweep();
+            // This runs on the thread that renews the lease, and a long queue
+            // can outlast it. A pass lasts no longer than the lease it starts
+            // with, so renew first.
+            if self.renew_if_due(DEFAULT_STORAGE_IO_TIMEOUT).is_err() {
+                return;
+            }
             if self.retirement.sweep.is_none() && !self.start_sweep(deadline) {
                 return;
             }

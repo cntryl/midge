@@ -810,6 +810,28 @@ fn should_publish_the_accepted_cloud_cut_when_upload_memory_returns() -> MidgeRe
 }
 
 #[test]
+fn should_stop_hastening_uploads_when_the_waiting_caller_gives_up() -> MidgeResult<()> {
+    // Arrange
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let (runtime, _) = cloud_loop_with_one_commit()?;
+    let before = runtime.uploads_are_awaited();
+    let _response = runtime.routing.router.register(97_910, "WaitCloudDurable");
+    runtime.pipeline.durability.queue_waiter(
+        crate::runtime::durability::DurabilityWaiter::CloudDurability { request_id: 97_910 },
+    );
+
+    // Act
+    let waiting = runtime.uploads_are_awaited();
+    runtime.routing.router.cancel(97_910);
+
+    // Assert
+    assert!(!before);
+    assert!(waiting);
+    assert!(!runtime.uploads_are_awaited());
+    Ok(())
+}
+
+#[test]
 fn should_clear_memory_pressure_when_a_cloud_flush_receipt_precedes_the_probe() -> MidgeResult<()> {
     use crate::runtime::write_admission::PRESSURE_MEMORY;
 

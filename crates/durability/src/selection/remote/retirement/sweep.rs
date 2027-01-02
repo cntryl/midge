@@ -109,7 +109,9 @@ impl Pass {
     }
 
     fn run(self, candidates: Vec<Candidate>) -> Outcome {
-        if !matches!(self.authority(), Ok(true)) {
+        // The owner can renew its lease between the two reads of one check.
+        let owned = self.authority().or_else(|_| self.authority());
+        if !matches!(owned, Ok(true)) {
             cntryl_midge_core::failpoints::fail_point!(
                 "midge::cloud::metadata_retention_authority_read_failed"
             );

@@ -26,6 +26,8 @@ mod compaction;
 mod family;
 mod flush;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod tracing;
 pub use checkpoint::CloudCheckpoint;
 pub use compaction::{CloudCompaction, CloudCompactionHandle, CompactionPartitions};
@@ -117,6 +119,7 @@ pub struct CacheOwner {
     mailbox: Option<Arc<Mailbox>>,
     threads: Vec<JoinHandle<()>>,
     retrying: Arc<AtomicBool>,
+    awaited: Arc<AtomicBool>,
 }
 
 /// A read can observe the live grant without keeping the control worker
@@ -175,6 +178,12 @@ impl CacheOwner {
     #[must_use]
     pub fn retrying_upload(&self) -> bool {
         self.retrying.load(Ordering::Acquire)
+    }
+
+    /// Tell the worker whether a caller waits for uploads now. A refused one is
+    /// then retried sooner, at the cost of more requests.
+    pub fn set_awaited(&self, awaited: bool) {
+        self.awaited.store(awaited, Ordering::Release);
     }
 
     /// Bind snapshot admission to the same cache and epoch as the writer.
@@ -479,6 +488,8 @@ impl Writer {
             })?;
         let retrying = Arc::new(AtomicBool::new(false));
         let status = retrying.clone();
+        let awaited = Arc::new(AtomicBool::new(false));
+        let wanted = awaited.clone();
         let control = thread::Builder::new()
             .name("midge-cloud-control".into())
             .spawn(move || {
@@ -488,6 +499,7 @@ impl Writer {
                         uploads,
                         timeout,
                         retrying: status,
+                        awaited: wanted,
                         lost,
                     }
                     .run(&receiver);
@@ -497,6 +509,7 @@ impl Writer {
             mailbox: Some(mailbox),
             threads: vec![control, body],
             retrying,
+            awaited,
         })
     }
 }
@@ -518,6 +531,8 @@ struct PendingCut {
     failures: u32,
     pressure_failures: u32,
     due: Instant,
+    /// When to try again instead while a caller waits.
+    prompt_due: Instant,
     /// A segment was just published and more are owed. One waiting request
     /// goes first, so neither side can starve the other.
     yielding: bool,
@@ -536,10 +551,27 @@ impl PendingCut {
             failures: 0,
             pressure_failures: 0,
             due: Instant::now(),
+            prompt_due: Instant::now(),
             yielding: false,
         }
     }
+
+    fn due(&self, awaited: bool) -> Instant {
+        if awaited {
+            self.prompt_due
+        } else {
+            self.due
+        }
+    }
 }
+
+/// Every attempt repeats the whole publication, some thirty requests, for as
+/// long as the provider refuses it. Waits double, so an outage delays the WAL
+/// by about its own length again, up to these limits.
+const MAX_REFUSED_DELAY: Duration = Duration::from_secs(30);
+const MAX_AWAITED_DELAY: Duration = Duration::from_secs(5);
+/// How soon a waiting cut notices that a caller began to wait.
+const AWAITED_POLL: Duration = Duration::from_millis(500);
 
 impl Command {
     // Only work that checks its own inputs and leaves the pending WAL intact
@@ -582,6 +614,7 @@ struct Coordinator {
     uploads: Sender<Body>,
     timeout: Duration,
     retrying: Arc<AtomicBool>,
+    awaited: Arc<AtomicBool>,
     lost: Arc<OnceLock<String>>,
 }
 
@@ -595,10 +628,13 @@ impl Coordinator {
             };
             let deadline = OperationDeadline::from_budget(self.timeout);
             let Some(request) = request else {
-                if let Some(cut) = pending.take() {
-                    pending = self.attempt(cut);
-                } else {
-                    self.writer.reclaim_due(&deadline);
+                // A long wait is polled, in case a caller began to wait.
+                let awaited = self.is_awaited();
+                match pending.take_if(|cut| cut.due(awaited) <= Instant::now()) {
+                    Some(cut) => pending = self.attempt(cut),
+                    // Refused attempts leave files, so an outage must not keep
+                    // them from being deleted.
+                    None => self.writer.reclaim_due(&deadline),
                 }
                 continue;
             };
@@ -692,11 +728,23 @@ impl Coordinator {
                 if std::mem::take(&mut cut.yielding) {
                     return self.writer.receive_ready(requests);
                 }
-                Some(cut.due)
+                let due = cut
+                    .due(self.awaited.load(Ordering::Acquire))
+                    .min(Instant::now() + AWAITED_POLL);
+                Some(
+                    self.writer
+                        .retirement
+                        .wake()
+                        .map_or(due, |wake| due.min(wake)),
+                )
             }
             None => self.writer.retirement.wake(),
         };
         self.writer.receive_until(requests, self.timeout, due)
+    }
+
+    fn is_awaited(&self) -> bool {
+        self.awaited.load(Ordering::Acquire)
     }
 
     fn report_loss(&mut self, ended: &MidgeError) {
@@ -797,10 +845,12 @@ impl Coordinator {
         let retrying = retryable_upload || retryable_pressure;
         self.retrying.store(retrying, Ordering::Release);
         if retrying {
-            let policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
+            let mut policy = cntryl_midge_storage::cloud::WalUploadRetryPolicy::default();
+            // Memory pressure sends no request, so it keeps the short waits.
             let failures = if retryable_pressure {
                 &mut pending.pressure_failures
             } else {
+                policy.max_delay = MAX_REFUSED_DELAY;
                 &mut pending.failures
             };
             *failures = failures.saturating_add(1);
@@ -808,7 +858,9 @@ impl Coordinator {
             if let (true, Err(error)) = (failures.is_power_of_two(), &result) {
                 ::tracing::warn!(%error, attempts = *failures, "the cloud WAL upload is delayed");
             }
-            pending.due = Instant::now() + policy.delay_after(*failures);
+            let (now, delay) = (Instant::now(), policy.delay_after(*failures));
+            pending.due = now + delay;
+            pending.prompt_due = now + delay.min(MAX_AWAITED_DELAY);
             return Some(pending);
         }
         let result = match result {
@@ -879,22 +931,28 @@ impl Writer {
 
     // Apply the same heartbeat policy while idle and while a body is in flight.
     // Check before each dequeue so a permanently ready queue cannot starve it.
+    /// Renew a lease with at most half its time left, and return how long it
+    /// then needs no renewal.
+    pub(super) fn renew_if_due(&mut self, timeout: Duration) -> MidgeResult<Duration> {
+        let margin = Duration::from_millis(self.store.ttl) / 2;
+        loop {
+            self.check()?;
+            let left = self.valid_until.saturating_duration_since(Instant::now());
+            if left > margin {
+                return Ok(left.saturating_sub(margin));
+            }
+            self.renew(&OperationDeadline::from_budget(timeout.min(left)))?;
+        }
+    }
+
     fn receive_until<T>(
         &mut self,
         source: &Receiver<T>,
         timeout: Duration,
         due: Option<Instant>,
     ) -> MidgeResult<Option<T>> {
-        let margin = Duration::from_millis(self.store.ttl) / 2;
         loop {
-            self.check()?;
-            let left = self.valid_until.saturating_duration_since(Instant::now());
-            if left <= margin {
-                let renewal = OperationDeadline::from_budget(timeout.min(left));
-                self.renew(&renewal)?;
-                continue;
-            }
-            let mut wait = left.saturating_sub(margin);
+            let mut wait = self.renew_if_due(timeout)?;
             if let Some(due) = due {
                 wait = wait.min(due.saturating_duration_since(Instant::now()));
                 if wait.is_zero() {

@@ -3,7 +3,9 @@ use super::{
     invalid, until_answered, unversioned, Arc, BlockingCloud, CloudStorage, ControlStore, Identity,
     MidgeResult, Namespace, OperationDeadline, Roles,
 };
-use cntryl_midge_core::common::resource_budget::ResourceReservation;
+use crate::selection::table::VerifiedTable;
+use cntryl_midge_core::common::resource_budget::{ResourceBudget, ResourceReservation};
+use cntryl_midge_core::io::Fs;
 
 #[derive(Clone, Copy)]
 pub(super) enum Purpose {
@@ -17,13 +19,19 @@ pub struct RemoteStores {
     pub(super) control: Arc<CloudStorage>,
     pub(super) wal: Arc<CloudStorage>,
     pub(super) sst: Arc<CloudStorage>,
+    unchecked: Arc<Unchecked>,
 }
 
 impl RemoteStores {
     /// Supply clones of the same handle for roles on the same prefix.
     #[must_use]
     pub fn new(control: Arc<CloudStorage>, wal: Arc<CloudStorage>, sst: Arc<CloudStorage>) -> Self {
-        Self { control, wal, sst }
+        Self {
+            control,
+            wal,
+            sst,
+            unchecked: Arc::default(),
+        }
     }
 
     pub(super) fn same_handles(&self, other: &Self) -> bool {
@@ -204,4 +212,58 @@ fn check_claim(
         return Err(invalid("foreign cloud namespace"));
     }
     Ok(())
+}
+
+/// Tables that this process uploaded but could not check, with their sizes.
+/// Nothing selects them and every attempt builds a table under a new name, so
+/// each would stay in the bucket for good.
+#[derive(Default)]
+pub(super) struct Unchecked(parking_lot::Mutex<Vec<(String, u64)>>);
+
+impl RemoteStores {
+    /// Upload `table` and bind the exact generation the provider stored.
+    ///
+    /// # Errors
+    /// Fails before the upload while an earlier table still cannot be checked:
+    /// another copy would fail the same way and only leave more behind. Uploads
+    /// that run at the same time can each leave one.
+    pub(in crate::selection) fn upload_table(
+        &self,
+        table: VerifiedTable,
+        local: &dyn Fs,
+        deadline: &OperationDeadline,
+        memory: &ResourceBudget,
+    ) -> MidgeResult<VerifiedTable> {
+        self.discard_unchecked(deadline)?;
+        let uploaded = (table.id().remote_key(), table.length());
+        table
+            .upload_and_bind(local, &self.sst, deadline, memory)
+            .map_err(|failure| {
+                if failure.stored {
+                    self.unchecked.0.lock().push(uploaded);
+                }
+                failure.error
+            })
+    }
+
+    fn discard_unchecked(&self, deadline: &OperationDeadline) -> MidgeResult<()> {
+        let io = BlockingCloud::new(&self.sst, deadline);
+        let mut tables = std::mem::take(&mut *self.unchecked.0.lock());
+        while let Some((key, size)) = tables.pop() {
+            match io.range_identity(&key) {
+                // As for any unselected table, a refused delete leaves an
+                // unreachable object and must not hold up the next upload.
+                Ok(Some(stored)) if stored.size == size => {
+                    let _ = io.delete_matching(&key, stored);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tables.push((key, size));
+                    self.unchecked.0.lock().append(&mut tables);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
 }

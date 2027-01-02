@@ -9,6 +9,20 @@ Compatibility expectations for pre-1.0 releases are defined in [docs/development
 
 ## [Unreleased]
 
+### Fixed
+
+- A cloud database whose provider keeps refusing to publish no longer repeats
+  the whole publication every second and leaves files behind each time. The
+  waits double up to 30 seconds, or 5 seconds while a caller waits for the
+  upload, and files that were certainly never published are deleted (#1614).
+- `shutdown` no longer reports `Fenced` when deleting old cloud files takes
+  longer than the writer's lease (#1615).
+- An SST whose upload succeeded but whose check failed is deleted before the
+  next one is uploaded, instead of staying in the bucket (#1616).
+- Reopening a cloud database while its previous writer is still closing reports
+  `LeaseHeld`, which a caller can retry. It could report `Corruption`, `Fenced`
+  or an I/O error for an undamaged database (#1615).
+
 ## [0.13.0]
 
 ### Added

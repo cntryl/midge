@@ -71,6 +71,23 @@ struct RemoteSegment<'a, 'b> {
     offset: u64,
     window: usize,
     progress: WorkProgress,
+    /// What a failed request reported. The reader's own error hides the class
+    /// that tells lost data from a transport failure.
+    failed: Option<cntryl_midge_core::MidgeError>,
+}
+
+impl RemoteSegment<'_, '_> {
+    fn fetch(&self, end: u64) -> MidgeResult<Vec<u8>> {
+        let range = self.offset..end;
+        let bytes = self
+            .cloud
+            .get_identity_slice(&self.key, range, self.identity.clone())?
+            .ok_or_else(|| invalid("selected segment disappeared"))?;
+        if bytes.len() as u64 != end - self.offset {
+            return Err(invalid("invalid segment slice length"));
+        }
+        Ok(bytes)
+    }
 }
 
 impl Read for RemoteSegment<'_, '_> {
@@ -80,14 +97,11 @@ impl Read for RemoteSegment<'_, '_> {
         if end == self.offset {
             return Ok(0);
         }
-        let bytes = self
-            .cloud
-            .get_identity_slice(&self.key, self.offset..end, self.identity.clone())
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("selected segment disappeared"))?;
-        if bytes.len() as u64 != end - self.offset {
-            return Err(io::Error::other("invalid segment slice length"));
-        }
+        let bytes = self.fetch(end).map_err(|error| {
+            let message = io::Error::other(error.to_string());
+            self.failed = Some(error);
+            message
+        })?;
         dst[..bytes.len()].copy_from_slice(&bytes);
         self.offset = end;
         self.progress.completed(bytes.len() as u64, 0);
@@ -150,15 +164,20 @@ fn scan(
         offset: 0,
         window,
         progress: WorkProgress::new("remote_read"),
+        failed: None,
     };
-    let summary = wal::scan_stream(
+    let scanned = wal::scan_stream(
         &mut BufReader::with_capacity(window, &mut source),
         root,
         prefix,
         previous,
         limits.max_frame_bytes,
         visit,
-    )?;
+    );
+    if let Some(error) = source.failed.take() {
+        return Err(error);
+    }
+    let summary = scanned?;
     source.progress.finish();
     Ok(summary)
 }
@@ -393,6 +412,7 @@ pub(in crate::selection) fn retire(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     catalog: &Catalog,
+    staged: &mut Vec<Reference>,
     mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Pages>> {
     let (pages, chain) = load_chain(io, candidate)?;
@@ -420,7 +440,7 @@ pub(in crate::selection) fn retire(
         }
         Ok(covered)
     })?;
-    write_checkpoint(io, candidate, checkpoint, chain)
+    write_checkpoint(io, candidate, checkpoint, chain, staged)
 }
 
 fn load_chain(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<(Vec<Page>, Vec<Reference>)> {
@@ -432,11 +452,14 @@ fn load_chain(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<(Vec<Page>, Ve
     Ok((pages, chain))
 }
 
+/// Adds each page to `staged` as soon as it exists, so the caller can delete
+/// them all if the edit is refused.
 fn write_checkpoint(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     checkpoint: Option<super::Checkpoint>,
     previous: Vec<Reference>,
+    staged: &mut Vec<Reference>,
 ) -> MidgeResult<Option<Pages>> {
     let Some(checkpoint) = checkpoint else {
         return Ok(None);
@@ -445,6 +468,7 @@ fn write_checkpoint(
     checkpoint.rewrite(candidate, |id, bytes| {
         let page = objects::store_with_identity(io, Kind::WalHistory, id, &bytes)?;
         stored.push(page.clone());
+        staged.push(page.0.clone());
         Ok(page.0)
     })?;
     let chain = check_extent(io, candidate)?;
@@ -545,6 +569,7 @@ impl CheckedWal {
         io: &BlockingCloud<'_>,
         candidate: &mut Root,
         catalog: &Catalog,
+        staged: &mut Vec<Reference>,
         mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
     ) -> MidgeResult<Option<Pages>> {
         let (pages, chain) = load_chain(io, candidate)?;
@@ -567,7 +592,7 @@ impl CheckedWal {
             prepare(prefix, head)?;
             Ok(true)
         })?;
-        write_checkpoint(io, candidate, checkpoint, chain)
+        write_checkpoint(io, candidate, checkpoint, chain, staged)
     }
 }
 

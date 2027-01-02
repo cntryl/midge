@@ -280,6 +280,16 @@ impl Writer {
         deadline: &OperationDeadline,
     ) -> MidgeResult<()> {
         let mut candidate = self.proposal(publication)?;
+        let result = self.publish_wal_as(&mut candidate, staged, deadline);
+        self.settle_candidate(&candidate, result)
+    }
+
+    fn publish_wal_as(
+        &mut self,
+        candidate: &mut Root,
+        staged: &StagedWal,
+        deadline: &OperationDeadline,
+    ) -> MidgeResult<()> {
         if staged.owner != self.current.owner
             || staged.epoch != self.current.epoch
             || staged.database != candidate.database
@@ -299,13 +309,13 @@ impl Writer {
         let (pages, head) = history::extend(
             &io.wal,
             self.history_head.take(),
-            &mut candidate,
+            candidate,
             staged.prefix,
             staged.proof.summary.link,
             staged.proof.version.clone(),
         )?;
         let previous = self.selected.generation;
-        self.publish_verified(candidate, deadline)?;
+        self.publish_verified(candidate.clone(), deadline)?;
         self.retirement.defer_history(previous, pages);
         self.history_head = Some(head);
         self.tip = Some(staged.proof.summary.link);

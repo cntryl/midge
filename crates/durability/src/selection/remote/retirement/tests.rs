@@ -2,7 +2,10 @@ use super::{
     sweep::{Outcome, Sweep},
     Tier, Writer,
 };
-use crate::selection::{remote::ControlStore, Genesis};
+use crate::selection::{
+    remote::{ControlStore, CONTROL},
+    Genesis,
+};
 use cntryl_midge_core::common::{resource_budget::ResourceBudget, MidgeResult, OperationDeadline};
 use cntryl_midge_core::simulation::clock::SimulatedClock;
 use cntryl_midge_storage::cloud::{BlockingCloud, CloudStorage};
@@ -375,4 +378,69 @@ fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeR
     assert!(fixture.writer.retirement.pending.is_empty());
     assert_eq!(deletes(&fixture, "wal/"), refused + OBJECTS);
     Ok(())
+}
+
+#[test]
+fn should_keep_the_lease_when_the_final_cleanup_outlasts_it() -> MidgeResult<()> {
+    // Arrange: the cleanup starts with little of the lease left.
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/last".into())?;
+    fixture.writer.valid_until = super::Instant::now() + Duration::from_secs(5);
+
+    // Act
+    fixture.writer.reclaim_before_close(&Fixture::deadline());
+
+    // Assert
+    let left = fixture.writer.valid_until - super::Instant::now();
+    assert!(left > Duration::from_secs(20), "{left:?}");
+    assert_eq!(deletes(&fixture, "wal/last"), 1);
+    fixture.writer.release(&Fixture::deadline())
+}
+
+#[test]
+fn should_finish_the_final_cleanup_when_one_control_read_fails() -> MidgeResult<()> {
+    // Arrange: a renewal between the two reads of one check has this effect.
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/last".into())?;
+    let trace = fixture.provider.trace();
+    let (last, _) = trace
+        .iter()
+        .rfind(|(id, _)| id.operation == Operation::RangeRead && id.key.ends_with(CONTROL))
+        .expect("control read");
+    let mut next = last.clone();
+    next.occurrence += 1;
+    let fate = Fate::FailBefore(Failure::Server);
+    let script = Schedule::Scripted([(next, fate)].into());
+    fixture.provider.set_schedule(script);
+
+    // Act
+    fixture.writer.reclaim_before_close(&Fixture::deadline());
+
+    // Assert
+    let trace = fixture.provider.trace();
+    assert!(trace.iter().any(|(_, seen)| *seen == fate));
+    assert_eq!(deletes(&fixture, "wal/last"), 1);
+    fixture.writer.release(&Fixture::deadline())
+}
+
+#[test]
+fn should_stop_the_final_cleanup_when_nothing_can_be_deleted() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/locked/last".into())?;
+    let prefix = locked_prefix(&fixture);
+    refuse_deletes(&fixture, vec![prefix]);
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(60));
+
+    // Act
+    fixture.writer.reclaim_before_close(&deadline);
+
+    // Assert
+    assert!(deadline.remaining() > Duration::from_secs(40));
+    let sent = deletes(&fixture, "locked/");
+    assert!((1..=8).contains(&sent), "{sent}");
+    fixture.writer.release(&Fixture::deadline())
 }

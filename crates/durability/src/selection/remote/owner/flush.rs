@@ -458,7 +458,7 @@ impl CloudFlush {
         let proof = flush.upload(
             source.clone(),
             self.fs.as_ref(),
-            &self.installed.stores.sst,
+            &self.installed.stores,
             deadline,
         );
         self.discard_staging(&candidate, scratch, owner);
@@ -487,12 +487,9 @@ impl CloudFlush {
                 build.limit,
             ))
         } else {
-            table.upload_and_bind(
-                self.fs.as_ref(),
-                &self.installed.stores.sst,
-                deadline,
-                build.budget,
-            )
+            self.installed
+                .stores
+                .upload_table(table, self.fs.as_ref(), deadline, build.budget)
         };
         self.discard_staging(&candidate, scratch, owner);
         let table = result?;
