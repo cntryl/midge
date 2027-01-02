@@ -2,6 +2,7 @@
 //! forgets candidates on ambiguous evidence: leaking an unreachable object
 //! is safe, deleting a possibly live generation is not.
 use crate::selection::Reference;
+use cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT;
 
 use super::{
     Arc, Catalog, CloudStorage, Duration, Fingerprint, Identity, Instant, MidgeResult,
@@ -550,6 +551,11 @@ impl Writer {
         while deadline.remaining() >= IDLE_SLICE {
             self.retirement.collect_sweep();
             if self.retirement.sweep.is_none() && !self.start_sweep(deadline) {
+                return;
+            }
+            // This runs on the thread that renews the lease, and a long queue
+            // can outlast it.
+            if self.renew_if_due(DEFAULT_STORAGE_IO_TIMEOUT).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));

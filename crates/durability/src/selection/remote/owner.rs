@@ -925,22 +925,28 @@ impl Writer {
 
     // Apply the same heartbeat policy while idle and while a body is in flight.
     // Check before each dequeue so a permanently ready queue cannot starve it.
+    /// Renew a lease with at most half its time left, and return how long it
+    /// then needs no renewal.
+    pub(super) fn renew_if_due(&mut self, timeout: Duration) -> MidgeResult<Duration> {
+        let margin = Duration::from_millis(self.store.ttl) / 2;
+        loop {
+            self.check()?;
+            let left = self.valid_until.saturating_duration_since(Instant::now());
+            if left > margin {
+                return Ok(left.saturating_sub(margin));
+            }
+            self.renew(&OperationDeadline::from_budget(timeout.min(left)))?;
+        }
+    }
+
     fn receive_until<T>(
         &mut self,
         source: &Receiver<T>,
         timeout: Duration,
         due: Option<Instant>,
     ) -> MidgeResult<Option<T>> {
-        let margin = Duration::from_millis(self.store.ttl) / 2;
         loop {
-            self.check()?;
-            let left = self.valid_until.saturating_duration_since(Instant::now());
-            if left <= margin {
-                let renewal = OperationDeadline::from_budget(timeout.min(left));
-                self.renew(&renewal)?;
-                continue;
-            }
-            let mut wait = left.saturating_sub(margin);
+            let mut wait = self.renew_if_due(timeout)?;
             if let Some(due) = due {
                 wait = wait.min(due.saturating_duration_since(Instant::now()));
                 if wait.is_zero() {

@@ -376,3 +376,41 @@ fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeR
     assert_eq!(deletes(&fixture, "wal/"), refused + OBJECTS);
     Ok(())
 }
+
+#[test]
+fn should_keep_the_lease_when_the_final_cleanup_outlasts_it() -> MidgeResult<()> {
+    // Arrange: the cleanup starts with little of the lease left.
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/last".into())?;
+    fixture.writer.valid_until = super::Instant::now() + Duration::from_secs(5);
+
+    // Act
+    fixture.writer.reclaim_before_close(&Fixture::deadline());
+
+    // Assert
+    let left = fixture.writer.valid_until - super::Instant::now();
+    assert!(left > Duration::from_secs(20), "{left:?}");
+    assert_eq!(deletes(&fixture, "wal/last"), 1);
+    fixture.writer.release(&Fixture::deadline())
+}
+
+#[test]
+fn should_stop_the_final_cleanup_when_nothing_can_be_deleted() -> MidgeResult<()> {
+    // Arrange
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/locked/last".into())?;
+    let prefix = locked_prefix(&fixture);
+    refuse_deletes(&fixture, vec![prefix]);
+    let deadline = OperationDeadline::from_budget(Duration::from_secs(60));
+
+    // Act
+    fixture.writer.reclaim_before_close(&deadline);
+
+    // Assert
+    assert!(deadline.remaining() > Duration::from_secs(40));
+    let sent = deletes(&fixture, "locked/");
+    assert!((1..=8).contains(&sent), "{sent}");
+    fixture.writer.release(&Fixture::deadline())
+}
