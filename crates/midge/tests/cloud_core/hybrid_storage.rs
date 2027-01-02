@@ -472,3 +472,43 @@ fn should_preserve_snapshot_values_when_cloud_publication_removes_local_staging(
         }
     });
 }
+
+#[test]
+fn should_compact_more_than_half_of_the_disk_budget_when_data_compresses_well(
+) -> Result<(), MidgeError> {
+    // Arrange: compaction reserves disk for the size before compression, twice.
+    // Here that is more than the budget, in one table of the usual target size.
+    const BUDGET: u64 = 4 * 1024 * 1024;
+    let dir = test_temp_dir();
+    let opts = OpenOptions::cloud_simulated(dir.path(), "bucket", "compact")
+        .local_storage_budget(BUDGET)
+        .build()?;
+    let mut engine = Engine::open(opts)?;
+    let family = engine.create_column_family("rows")?;
+    for file in 0..12_u32 {
+        let mut tx = engine.begin_tx(family.id(), TransactionMode::ReadWrite)?;
+        for row in 0..256_u32 {
+            // Every file covers the whole key range, so nothing moves as is.
+            let key = (row * 12 + file).to_be_bytes().to_vec();
+            tx.put(key, vec![7; 1024], None)?;
+        }
+        // The budget is small, so a commit may have to wait for disk space.
+        tx.commit(WriteOptions::strict().with_admission_timeout(Duration::from_secs(30)))?;
+        engine.flush_cf(&family)?;
+    }
+
+    // Act
+    let compacted = engine.compact_all();
+
+    // Assert
+    assert!(compacted.is_ok(), "{compacted:?}");
+    let layout = engine.metrics().get_storage_layout()?;
+    let l0 = layout.levels.iter().find(|level| level.level == 0);
+    assert_eq!(l0.map_or(0, |level| level.file_count), 0);
+    let tx = engine.begin_tx(family.id(), TransactionMode::ReadOnly)?;
+    let rows = tx.scan(&cntryl_midge::Query::new())?.try_collect()?;
+    assert_eq!(rows.len(), 12 * 256);
+    drop(tx);
+    engine.shutdown(Duration::from_secs(30))?;
+    Ok(())
+}

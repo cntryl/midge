@@ -735,3 +735,89 @@ fn should_not_reread_selected_history_pages_when_a_writer_appends_a_segment() ->
     assert!(reads.iter().all(|&count| count <= 2), "{reads:?}");
     Ok(())
 }
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_delete_the_uploaded_table_when_its_flush_cannot_check_the_wal() -> MidgeResult<()> {
+    use cntryl_midge_storage::object_store::{Failure, Fate};
+
+    // Arrange
+    let _failpoints = fail::FailScenario::setup();
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    put(&engine, 0, WriteOptions::strict())?;
+    let store = objects.clone();
+    let (uploaded, upload) = std::sync::mpsc::channel();
+    fail::cfg_callback(
+        "midge::selection::before_cloud_flush_wal_check",
+        move || {
+            let _ = uploaded.send(keys_under(&store, "sst/").len());
+            store.set_schedule(Schedule::Seeded {
+                seed: 1,
+                fates: vec![Fate::FailBefore(Failure::Server)],
+                scope: Vec::new(),
+                operations: vec![Operation::RangeRead],
+            });
+        },
+    )
+    .expect("fail the WAL check");
+    let tables = || keys_under(&objects, "sst/");
+
+    // Act
+    let family = engine.get_column_family("default").expect("default family");
+    let refused = std::thread::scope(|scope| {
+        let flush = scope.spawn(|| engine.flush_cf(&family));
+        let uploaded = upload.recv_timeout(TIMEOUT);
+        let gone = settles(|| tables().is_empty());
+        fail::remove("midge::selection::before_cloud_flush_wal_check");
+        objects.set_schedule(Schedule::Eager);
+        let _ = flush.join().expect("flush thread");
+        (uploaded, gone)
+    });
+    flush_default(&engine)?;
+
+    // Assert
+    assert_eq!(refused, (Ok(1), true), "{:#?}", tables());
+    assert_eq!(tables().len(), 1, "{:#?}", tables());
+    assert_rows(&engine, 1)?;
+    engine.shutdown(TIMEOUT)
+}
+
+#[test]
+fn should_delete_the_uploaded_table_when_its_publication_is_refused() -> MidgeResult<()> {
+    use cntryl_midge_storage::object_store::{Failure, Fate};
+
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let clock = SimulatedClock::new();
+    let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
+    put(&engine, 0, WriteOptions::strict())?;
+    let manifest = keys_under(&objects, "MANIFEST-");
+    let (prefix, _) = manifest[0].split_once("MANIFEST-").expect("manifest key");
+    objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec![format!("{prefix}MANIFEST-")],
+        operations: vec![Operation::Put],
+    });
+    let family = engine.get_column_family("default").expect("default family");
+
+    // Act
+    let refused = (0..3).all(|_| engine.flush_cf(&family).is_err());
+    let left = settles(|| keys_under(&objects, "sst/").is_empty());
+    objects.set_schedule(Schedule::Eager);
+    flush_default(&engine)?;
+
+    // Assert
+    assert!(
+        refused && left,
+        "{refused} {:#?}",
+        keys_under(&objects, "sst/")
+    );
+    assert_eq!(keys_under(&objects, "sst/").len(), 1);
+    assert_rows(&engine, 1)?;
+    engine.shutdown(TIMEOUT)
+}

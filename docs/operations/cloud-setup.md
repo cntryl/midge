@@ -187,6 +187,25 @@ bucket names, Midge automatically uses AWS path-style addressing for them. S3 Ex
 directory buckets, access-point ARNs, and their specialized endpoints are not
 supported by `CloudProviderConfig::aws_s3`.
 
+### S3 permissions
+
+Allow the writer these actions on the database prefix:
+
+| Action | Used for |
+| --- | --- |
+| `s3:GetObject` | Reads, recovery and verification |
+| `s3:PutObject`, `s3:AbortMultipartUpload` | Uploads |
+| `s3:DeleteObject` | Removal of replaced objects |
+
+Without `s3:DeleteObject`, every replaced WAL segment and SST stays in the
+bucket. Allow `s3:ListBucket` on the bucket too. Creating a database lists its
+prefix, and without this permission S3 answers 403 instead of 404 for an object
+that does not exist.
+
+A deletion on a versioned bucket only adds a delete marker. The bytes stay, and
+are billed, until the lifecycle rule below removes the noncurrent version. So a
+bucket without that rule grows by everything the database ever wrote.
+
 ### S3 versioning and lifecycle
 
 Midge and AWS Backup both require bucket versioning. For first-time enablement on an existing
@@ -224,6 +243,14 @@ own lease. Whenever a check fails or gets no answer, the object stays.
 This includes what an earlier writer left: the segments, tables and selection
 metadata that the writer which replaced it no longer needs. The replaced writer
 is fenced, so its reads fail with `MidgeError::Fenced`.
+
+The list of objects to delete is kept in memory. After a crash, objects that
+were waiting for deletion, or were uploaded but not yet selected, stay in the
+bucket. They are never read. Usually they are what was replaced shortly before
+the crash, but while deletions are refused or a long backup runs, the list
+grows, and a crash then leaves all of it. A provider that refuses deletions does
+not stop the database: Midge logs a warning and tries a few refused objects
+again after waits that grow to a minute. Treat that warning as a fault to fix.
 
 A backup that was still copying when another writer took over can fail for this
 reason. It returns `MidgeError::Fenced` and publishes no backup at the

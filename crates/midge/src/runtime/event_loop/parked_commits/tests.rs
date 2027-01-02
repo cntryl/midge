@@ -2,6 +2,7 @@
 //! loop that the test drives.
 
 use super::super::EventLoop;
+use crate::runtime::tests::HeldSync;
 use crate::runtime::{ConflictPolicy, RuntimeMsg, RuntimeResponse, TransactionOp};
 use cntryl_midge_core::common::{MidgeError, MidgeResult, OperationDeadline};
 use cntryl_midge_durability::wal::DurabilityPolicy;
@@ -445,5 +446,132 @@ fn should_answer_at_its_own_deadline_when_the_earlier_submission_parks_later() -
         "{second:?}"
     );
     assert!(first.is_empty(), "the earlier commit still waits");
+    Ok(())
+}
+
+#[test]
+fn should_answer_at_its_own_deadline_when_an_untimed_submission_is_in_between() -> MidgeResult<()> {
+    // Arrange: the one in between names no family, so it waits for the first
+    // and holds back the third, which shares nothing with the first.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = stalled()?;
+    let hour = Some(Duration::from_hours(1));
+    let first = submit_with_handle(&mut event_loop, write(1, b"k", None), hour);
+    let mut empty = write(2, b"k", None);
+    let mut other = write(3, b"k", None);
+    if let RuntimeMsg::ApplyTransaction { ops, .. } = &mut empty {
+        ops.clear();
+    }
+    if let RuntimeMsg::ApplyTransaction { ops, .. } = &mut other {
+        if let TransactionOp::Put { cf_id, .. } = &mut ops[0] {
+            *cf_id = FAMILY + 1;
+        }
+    }
+    let between = submit_with_handle(&mut event_loop, empty, None);
+
+    // Act
+    let brief = Some(Duration::from_millis(50));
+    let third = submit_with_handle(&mut event_loop, other, brief);
+    let third = answer(&mut event_loop, &third);
+
+    // Assert
+    assert!(
+        matches!(
+            &third,
+            RuntimeResponse::Error {
+                error: MidgeError::WriteStall(_),
+                ..
+            }
+        ),
+        "{third:?}"
+    );
+    assert!(first.is_empty(), "the first commit still waits");
+    assert!(between.is_empty(), "the one in between still waits");
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn should_answer_at_its_own_deadline_when_another_commit_is_slow_to_sync() -> MidgeResult<()> {
+    // Arrange: one commit waits for room, then another reaches a stuck disk.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let _scenario = fail::FailScenario::setup();
+    let mut event_loop = stalled()?;
+    let brief = Some(Duration::from_millis(500));
+    let waiting = submit_with_handle(&mut event_loop, write(1, b"k", None), brief);
+    make_room(&mut event_loop);
+    event_loop.pipeline.inline_flush_worker = false;
+    let sync = HeldSync::at("midge::wal::before_physical_sync");
+    let slow = event_loop.routing.router.register(2, "fixture");
+    event_loop.handle_runtime_msg(write(2, b"other", None), &crossbeam::channel::never());
+    event_loop.state.limits.l0_compaction_trigger = 0;
+    event_loop.state.limits.max_immutable_memtables = 0;
+    let started = Instant::now();
+    while sync.reached.is_empty() {
+        assert!(started.elapsed() < HANG_LIMIT, "never reached the sync");
+        turn(&mut event_loop);
+        std::thread::yield_now();
+    }
+
+    // Act
+    let sleep = waiting
+        .is_empty()
+        .then(|| event_loop.idle_progress_timeout().unwrap_or(HANG_LIMIT));
+    let started = Instant::now();
+    while waiting.is_empty() && started.elapsed() < Duration::from_secs(5) {
+        turn(&mut event_loop);
+        std::thread::yield_now();
+    }
+    let refused = waiting.try_recv();
+    let unsynced = slow.is_empty();
+    drop(sync);
+    let slow = answer(&mut event_loop, &slow);
+
+    // Assert
+    assert!(
+        sleep.is_none_or(|sleep| sleep <= Duration::from_millis(500)),
+        "{sleep:?}"
+    );
+    assert!(
+        matches!(
+            &refused,
+            Ok(RuntimeResponse::Error {
+                error: MidgeError::WriteStall(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(unsynced, "the sync ended too early to prove anything");
+    applied_at(&slow);
+    Ok(())
+}
+
+#[test]
+fn should_wait_for_room_when_the_disk_has_space_for_the_flush_but_not_the_log() -> MidgeResult<()> {
+    // Arrange: the flush headroom already covers the write, and a compaction
+    // holds the rest of the disk.
+    let _guard = cntryl_midge_core::failpoints::test_failpoint_guard();
+    let mut event_loop = super::super::tests::create_test_local_event_loop()?;
+    let budget = cntryl_midge_storage::LocalStorageBudget::new(4 * 1024 * 1024, 0);
+    event_loop.actors.wal_actor.set_local_budget(budget.clone());
+    let message = write(1, b"key", None);
+    let RuntimeMsg::ApplyTransaction { ops, .. } = &message else {
+        unreachable!("a transaction")
+    };
+    event_loop.prepare_cloud_transaction_memtables(ops, true)?;
+    let free = budget.budget_snapshot().free_bytes;
+    let compaction = budget.reserve_compaction_staging(free - 16)?;
+
+    // Act
+    let waiting = submit(&mut event_loop, message);
+    turn(&mut event_loop);
+    let early = waiting.try_recv();
+    drop(compaction);
+    let applied = early.is_err().then(|| answer(&mut event_loop, &waiting));
+
+    // Assert
+    assert!(early.is_err(), "refused instead of waiting: {early:?}");
+    assert!(applied_at(&applied.expect("answer")) > 0);
     Ok(())
 }

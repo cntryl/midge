@@ -113,6 +113,7 @@ impl EventLoop {
             return [
                 self.pipeline.wal_commits.receipt_wait_timeout(),
                 self.pipeline.memtable_apply.deadline_timeout(),
+                self.admission_expiry_timeout(),
                 CompactionCoordinator::manual_compaction_wait_timeout(self),
             ]
             .into_iter()
@@ -211,9 +212,18 @@ impl EventLoop {
     /// and leaves the queue in order.
     pub(super) fn background_progress(&mut self, drain_writes_from: Option<&Receiver<RuntimeMsg>>) {
         self.progress_cloud_seal();
+        let retrying = self
+            .state
+            .wal
+            .cloud_owner()
+            .map(cntryl_midge_durability::selection::remote::CacheOwner::retrying_upload);
+        if let Some(retrying) = retrying {
+            self.state.note_upload_retries(retrying);
+        }
         self.progress_wal_pipeline();
         self.progress_selected_publication();
         if self.wal_group_in_flight() {
+            self.refuse_expired_admissions();
             return;
         }
         self.idle_wal_progress(drain_writes_from);

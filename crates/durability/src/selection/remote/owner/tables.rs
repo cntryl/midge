@@ -16,14 +16,16 @@ pub(super) struct TableHandle {
 }
 
 /// Decides once whether a queued edit runs: the worker starts it, or its
-/// caller withdraws it. A withdrawn edit was certainly not published, so its
-/// caller can drop the outputs and need not treat the outcome as uncertain.
+/// caller withdraws it. A withdrawn or refused edit was certainly not
+/// published, so its caller can drop the outputs and need not treat the
+/// outcome as uncertain.
 #[derive(Clone, Default)]
 pub(super) struct Turn(Arc<AtomicU8>);
 
 impl Turn {
     const STARTED: u8 = 1;
     const WITHDRAWN: u8 = 2;
+    const REFUSED: u8 = 3;
 
     fn settle(&self, state: u8) -> bool {
         let settled = self
@@ -37,15 +39,25 @@ impl Turn {
         self.settle(Self::STARTED)
     }
 
+    /// The worker started the edit, and it ended without a control change.
+    pub(super) fn refuse(&self) {
+        self.0.store(Self::REFUSED, Ordering::Release);
+    }
+
     /// Whether the edit never ran and never will.
-    pub(super) fn withdraw(&self) -> bool {
+    fn withdraw(&self) -> bool {
         self.settle(Self::WITHDRAWN)
+    }
+
+    /// Whether no control change can ever select the edit's outputs.
+    pub(super) fn is_unpublished(&self) -> bool {
+        self.withdraw() || self.0.load(Ordering::Acquire) == Self::REFUSED
     }
 }
 
 /// Delete uploaded outputs that no edit selected. The time is short because a
 /// failure only leaves an unreachable object.
-pub(super) fn discard_withdrawn(installed: &CloudSelection, outputs: &[VerifiedTable]) {
+pub(super) fn discard_unpublished(installed: &CloudSelection, outputs: &[VerifiedTable]) {
     let deadline = OperationDeadline::from_budget(Duration::from_secs(5));
     for output in outputs {
         output.discard_unsubmitted(&installed.stores.sst, &deadline);
@@ -240,6 +252,15 @@ impl Writer {
             cntryl_midge_core::failpoints::fail_point!("midge::compaction::remove_only_committed");
         }
         self.table_receipt(publication, verify)
+    }
+
+    /// Tell the caller when `result` proves that nothing selected its outputs.
+    /// `apply` fences this writer before it submits a control change, and only
+    /// a confirmed change lifts that. So an error without it came earlier.
+    pub(super) fn settle_turn<T>(&self, turn: &Turn, result: &MidgeResult<T>) {
+        if result.is_err() && !self.fenced {
+            turn.refuse();
+        }
     }
 
     pub(super) fn table_receipt(

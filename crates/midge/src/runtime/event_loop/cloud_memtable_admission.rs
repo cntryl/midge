@@ -21,6 +21,7 @@ impl EventLoop {
     pub(super) fn prepare_cloud_transaction_memtables(
         &mut self,
         ops: &[TransactionOp],
+        waits_for_log: bool,
     ) -> MidgeResult<()> {
         let Some(window) = self.cloud_flush_staging_window() else {
             return Ok(());
@@ -29,13 +30,14 @@ impl EventLoop {
         for op in ops {
             add_operation_growth(&mut growth, op);
         }
-        self.admit_cloud_memtable_growth(&growth, window, true)
+        self.admit_cloud_memtable_growth(&growth, window, waits_for_log, true)
             .map(|_| ())
     }
 
     pub(super) fn prepare_cloud_spilled_transaction_memtables(
         &mut self,
         source: &crate::runtime::transaction_spill::TransactionOpSource,
+        waits_for_log: bool,
     ) -> MidgeResult<()> {
         let Some(window) = self.cloud_flush_staging_window() else {
             return Ok(());
@@ -45,7 +47,7 @@ impl EventLoop {
             add_operation_growth(&mut growth, &op);
             Ok(())
         })?;
-        self.admit_cloud_memtable_growth(&growth, window, true)
+        self.admit_cloud_memtable_growth(&growth, window, waits_for_log, true)
             .map(|_| ())
     }
 
@@ -57,6 +59,7 @@ impl EventLoop {
     pub(super) fn prepare_coalesced_cloud_memtables(
         &mut self,
         ops: &[TransactionOp],
+        waits_for_log: bool,
         group_has_prepared_member: bool,
         staged_growth: &mut HashMap<u32, usize>,
     ) -> MidgeResult<bool> {
@@ -77,7 +80,12 @@ impl EventLoop {
         // End the group before freezing so its prepared members can apply.
         // The frozen generation must contain the writes covered by its frontier.
         // The prepared-member check does not depend on the growth estimate.
-        if !self.admit_cloud_memtable_growth(&growth, window, !group_has_prepared_member)? {
+        if !self.admit_cloud_memtable_growth(
+            &growth,
+            window,
+            waits_for_log,
+            !group_has_prepared_member,
+        )? {
             return Ok(false);
         }
         *staged_growth = growth;
@@ -88,6 +96,7 @@ impl EventLoop {
         &mut self,
         growth: &HashMap<u32, usize>,
         window: u64,
+        waits_for_log: bool,
         may_freeze: bool,
     ) -> MidgeResult<bool> {
         let mut freeze = Vec::new();
@@ -135,12 +144,43 @@ impl EventLoop {
                     .wal_actor
                     .reclaimable_cloud_wal_bytes(&self.state)
             })?;
+        // A follower that does not fit must not fail the whole group's append.
+        // Any other commit that does not wait is judged there, by exact size.
+        if waits_for_log || !may_freeze {
+            if let Err(error) = self.probe_wal_room(wal_bytes_bound(growth)) {
+                return if may_freeze { Err(error) } else { Ok(false) };
+            }
+        }
         for cf_id in freeze {
             self.freeze_active_memtable(cf_id)?;
         }
         // The turn that ends this commit starts the flush. Started here, the
         // flush would seal the WAL segment that the commit still has to use.
         Ok(true)
+    }
+
+    /// Whether the commit is logged and asked to wait for room.
+    pub(super) fn waits_for_log(
+        &self,
+        request_id: u64,
+        policy: Option<cntryl_midge_durability::wal::DurabilityPolicy>,
+    ) -> bool {
+        policy != Some(cntryl_midge_durability::wal::DurabilityPolicy::BestEffort)
+            && self.routing.router.admission_deadline(request_id).is_some()
+    }
+
+    /// Refuse while the transaction is still whole and can wait for room. The
+    /// append reserves the exact size, but by then the request is consumed.
+    /// Only a shortage that will clear counts: the bound is above that size.
+    fn probe_wal_room(&self, bytes: u64) -> MidgeResult<()> {
+        let wal = &self.actors.wal_actor;
+        let storage = wal.storage_budget().expect("cloud staging storage");
+        match storage.admit_write_wal(bytes, || wal.reclaimable_cloud_wal_bytes(&self.state)) {
+            Ok(()) => storage.settle_local_wal_admission(bytes, 0),
+            Err(error @ MidgeError::WriteStall(_)) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     fn pending_cloud_flush_headroom(&self, growth: &HashMap<u32, usize>, window: u64) -> u64 {
@@ -589,8 +629,12 @@ mod tests {
 
         // Act
         let follower_ops = std::slice::from_ref(&follower);
-        let admitted_while_prepared =
-            event_loop.prepare_coalesced_cloud_memtables(follower_ops, true, &mut staged_growth)?;
+        let admitted_while_prepared = event_loop.prepare_coalesced_cloud_memtables(
+            follower_ops,
+            false,
+            true,
+            &mut staged_growth,
+        )?;
         let generations_before_apply = event_loop.state.get_cf(0).unwrap().immutable_flushes.len();
         let first = event_loop
             .actors
@@ -598,6 +642,7 @@ mod tests {
             .append_prepared_transactions(&mut event_loop.state, vec![prepared])?;
         let admitted_after_apply = event_loop.prepare_coalesced_cloud_memtables(
             follower_ops,
+            false,
             false,
             &mut staged_growth,
         )?;
@@ -696,7 +741,7 @@ mod tests {
             insert_only: false,
         }];
         // Act
-        event_loop.prepare_cloud_transaction_memtables(&ops)?;
+        event_loop.prepare_cloud_transaction_memtables(&ops, false)?;
         let append = storage.admit_local_scratch_bytes(256 * 1024 - 1);
         // Assert
         assert!(

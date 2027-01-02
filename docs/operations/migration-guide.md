@@ -2,8 +2,13 @@
 
 ## 0.12.1 to 0.13.0
 
-The database and SST formats are unchanged. The write options and the error type
-are not.
+The database and SST formats are unchanged. The write options, the settings and
+the error type are not.
+
+To upgrade, stop writes, shut down cleanly, keep a verified backup, and open the
+same storage with 0.13.0. To roll back, do the same with 0.12.1 and the
+application version that used it. Both directions are tested on local and
+simulated cloud storage.
 
 ### Write options
 

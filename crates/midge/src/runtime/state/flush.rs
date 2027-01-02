@@ -3,7 +3,7 @@
 use super::{
     Arc, Duration, EventualFlush, FlushCandidate, FlushReason, HashSet, ImmutableFlush,
     ImmutableFlushPhase, RuntimeState, SkipListMemtable, INITIAL_FLUSH_RETRY_BACKOFF,
-    LOCAL_EVENTUAL_FLUSH_TRIGGER_MULTIPLE, MAX_FLUSH_RETRY_BACKOFF,
+    LOCAL_EVENTUAL_FLUSH_TRIGGER_MULTIPLE, MAX_FLUSH_RETRY_BACKOFF, PROMPT_FLUSH_RETRY_BACKOFF,
 };
 use std::ops::ControlFlow;
 
@@ -155,6 +155,11 @@ impl RuntimeState {
     }
 
     pub(crate) fn mark_immutable_flush_failed(&mut self, flush_id: u64) -> Option<Duration> {
+        let limit = if self.wal.cloud_owner().is_some() {
+            MAX_FLUSH_RETRY_BACKOFF
+        } else {
+            PROMPT_FLUSH_RETRY_BACKOFF
+        };
         let (_, flush) = self.immutable_flush_by_id_mut(flush_id)?;
 
         if flush.phase == ImmutableFlushPhase::RetryPending {
@@ -162,10 +167,10 @@ impl RuntimeState {
         }
 
         flush.failures = flush.failures.saturating_add(1);
-        let multiplier = 1_u64 << flush.failures.saturating_sub(1).min(7);
+        let multiplier = 1_u64 << flush.failures.saturating_sub(1).min(12);
         let delay = INITIAL_FLUSH_RETRY_BACKOFF
             .saturating_mul(u32::try_from(multiplier).unwrap_or(u32::MAX))
-            .min(MAX_FLUSH_RETRY_BACKOFF);
+            .min(limit);
         flush.waiting_for_staging = None;
         flush.phase = ImmutableFlushPhase::RetryPending;
         flush.retry.defer_for(delay);
@@ -189,7 +194,7 @@ impl RuntimeState {
         if let Some((_, flush)) = self.immutable_flush_by_id_mut(flush_id) {
             flush.waiting_for_staging = Some(bytes);
             flush.phase = ImmutableFlushPhase::RetryPending;
-            flush.retry.back_off(MAX_FLUSH_RETRY_BACKOFF);
+            flush.retry.back_off(PROMPT_FLUSH_RETRY_BACKOFF);
         }
     }
 
@@ -269,6 +274,28 @@ impl RuntimeState {
             })
             .filter_map(|(_, flush)| flush.retry.remaining())
             .min()
+    }
+
+    /// Retry soon: something waits for these flushes now.
+    pub(crate) fn hasten_flush_retries(&mut self) {
+        for cf_state in self.column_families.values_mut() {
+            for flush in &mut cf_state.immutable_flushes {
+                let wait = flush.retry.remaining();
+                if flush.phase == ImmutableFlushPhase::RetryPending
+                    && wait.is_some_and(|wait| wait > PROMPT_FLUSH_RETRY_BACKOFF)
+                {
+                    flush.retry.defer_for(PROMPT_FLUSH_RETRY_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Once uploads work again, a flush that failed meanwhile need not wait
+    /// out its delay: writers may be waiting for its memory.
+    pub(crate) fn note_upload_retries(&mut self, retrying: bool) {
+        if std::mem::replace(&mut self.wal.uploads_retrying, retrying) && !retrying {
+            self.hasten_flush_retries();
+        }
     }
 
     #[cfg(test)]

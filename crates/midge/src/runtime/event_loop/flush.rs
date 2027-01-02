@@ -68,6 +68,7 @@ impl FlushCoordinator {
             return HandleOutcome::Continue;
         }
 
+        event_loop.state.hasten_flush_retries();
         event_loop
             .publication
             .flush_barrier_waiters

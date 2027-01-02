@@ -2733,6 +2733,15 @@ mod failure_injection {
         let scenario = fail::FailScenario::setup();
         fail::cfg("midge::intent::inject_no_space_on_save", "return")
             .expect("configure intent persistence failure");
+        let uploads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = uploads.clone();
+        fail::cfg_callback(
+            "midge::compaction::after_remote_partition_verified",
+            move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .expect("count verified uploads");
 
         // Act
         let error = engine
@@ -2741,20 +2750,11 @@ mod failure_injection {
         fail::remove("midge::intent::inject_no_space_on_save");
         scenario.teardown();
 
-        // Assert
+        // Assert: the outputs were uploaded, and removed once refused.
         assert_no_space_like(&error);
-        let failed_remote = sst_file_names(&cloud_root);
-        assert!(failed_remote.is_superset(&initial_remote));
-        assert!(failed_remote.len() > initial_remote.len());
+        assert!(uploads.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(sst_file_names(&cloud_root), initial_remote);
         assert_eq!(manifest_sst_file_names(&engine), initial_remote);
-        let orphan_bytes: Vec<_> = failed_remote
-            .difference(&initial_remote)
-            .map(|name| {
-                let path = cloud_root.join("sst").join(name);
-                let bytes = std::fs::read(&path).expect("read uploaded orphan");
-                (path, bytes)
-            })
-            .collect();
         shutdown_engine(engine);
         discard_local_cloud_data_cache(db_path);
         let reopened = Engine::open(options).expect("reopen with cold SST and WAL caches");
@@ -2765,14 +2765,7 @@ mod failure_injection {
             .expect("retry with a fresh generation");
         let published = manifest_sst_file_names(&reopened);
         assert!(!published.is_empty());
-        assert!(published.is_disjoint(&failed_remote));
-        for (path, bytes) in orphan_bytes {
-            assert_eq!(
-                std::fs::read(path).expect("untracked remote orphan retained"),
-                bytes,
-                "retry must not overwrite an orphan from the durably reserved earlier generation"
-            );
-        }
+        assert!(published.is_disjoint(&initial_remote));
         let reopened_cf = default_cf(&reopened);
         for batch in 0..4 {
             let key = format!("intent-first-{batch}");

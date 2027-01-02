@@ -189,29 +189,17 @@ fn verify_compaction_resumes_after(phase: &str) {
             "{fate:?}: {interrupted:?}"
         );
         assert_eq!(fixture.store.object(CONTROL).unwrap(), control);
-        assert!(
-            inputs.iter().all(|input| held.contains(input)),
-            "{fate:?}: an unsettled compaction deleted its input"
-        );
-        let staged: Vec<_> = held
-            .iter()
-            .filter(|key| !inputs.contains(key))
-            .map(|key| (key, fixture.store.object(key).unwrap()))
-            .collect();
-        assert!(
-            !staged.is_empty(),
-            "the outage must follow a physical upload"
-        );
+        let trace = fixture.store.trace();
+        let uploaded = trace.iter().any(|(id, _)| {
+            id.operation == Operation::Put
+                && id.key.contains("sst/")
+                && !inputs.iter().any(|input| id.key.ends_with(input.as_str()))
+        });
+        assert!(uploaded, "the outage must follow a physical upload");
+        assert_eq!(held, inputs, "{fate:?}: an unpublished output stayed");
         engine
             .compact_all()
             .unwrap_or_else(|error| panic!("{fate:?}: compaction never resumed: {error}"));
-        for (key, bytes) in staged {
-            assert_eq!(
-                fixture.store.object(key).unwrap(),
-                bytes,
-                "changed staged object {key}"
-            );
-        }
         for round in 3..23 {
             write_when_admitted(&engine, round)
                 .unwrap_or_else(|error| panic!("{fate:?}: write {round}: {error}"));

@@ -234,3 +234,145 @@ fn should_keep_an_object_without_failing_when_its_cleanup_record_does_not_fit() 
     );
     Ok(())
 }
+
+/// Run one pass now, as if the wait before it had passed.
+fn reclaim_now(writer: &mut Writer) -> Duration {
+    writer.retirement.not_before = None;
+    writer.reclaim_due(&Fixture::deadline());
+    while writer.retirement.sweep.is_some() {
+        std::thread::sleep(Duration::from_millis(1));
+        writer.retirement.collect_sweep();
+    }
+    writer.retirement.not_before.map_or(Duration::ZERO, |due| {
+        due.duration_since(super::Instant::now())
+    })
+}
+
+fn retire_segment(fixture: &mut Fixture, key: String) -> MidgeResult<()> {
+    let digest = Sha256::digest([7; 64]).into();
+    let deadline = Fixture::deadline();
+    let io = BlockingCloud::new(&fixture.cloud, &deadline);
+    io.put_with_precondition(&key, vec![7; 64], &StoragePrecondition::IfAbsent)?;
+    let metadata = io.range_identity(&key)?.expect("retired generation");
+    let retirement = &mut fixture.writer.retirement;
+    retirement.defer(0, Tier::Wal, key, metadata, digest);
+    Ok(())
+}
+
+fn refuse_deletes(fixture: &Fixture, scope: Vec<String>) {
+    fixture.provider.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope,
+        operations: vec![Operation::Delete],
+    });
+}
+
+/// The store's own prefix of the objects retired under `wal/locked/`.
+fn locked_prefix(fixture: &Fixture) -> String {
+    let trace = fixture.provider.trace();
+    let mut keys = trace.iter().map(|(id, _)| &id.key);
+    let key = keys
+        .find(|key| key.contains("locked/"))
+        .expect("locked key");
+    let (prefix, _) = key.split_once("locked/").expect("prefix");
+    format!("{prefix}locked/")
+}
+
+/// Delete requests for the objects of `retire_segment`, under `part`.
+fn deletes(fixture: &Fixture, part: &str) -> usize {
+    let trace = fixture.provider.trace();
+    let of_part = |id: &RequestId| id.operation == Operation::Delete && id.key.contains(part);
+    trace.iter().filter(|(id, _)| of_part(id)).count()
+}
+
+#[test]
+fn should_send_few_requests_when_the_provider_refuses_only_some_deletes() -> MidgeResult<()> {
+    // Arrange
+    const REFUSED: usize = 100;
+    const PASSES: usize = 20;
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    for index in 0..REFUSED {
+        retire_segment(&mut fixture, format!("wal/locked/{index}"))?;
+    }
+    refuse_deletes(&fixture, vec![locked_prefix(&fixture)]);
+
+    // Act: each pass also has an object that can be deleted.
+    let mut waits = Vec::new();
+    for pass in 0..PASSES {
+        retire_segment(&mut fixture, format!("wal/open/{pass}"))?;
+        waits.push(reclaim_now(&mut fixture.writer));
+    }
+
+    // Assert
+    let refused = deletes(&fixture, "wal/locked/");
+    assert!(refused <= REFUSED + PASSES * 8, "{refused}");
+    assert_eq!(deletes(&fixture, "wal/open/"), PASSES);
+    assert!(waits[PASSES - 1] > Duration::from_secs(50), "{waits:?}");
+    assert_eq!(fixture.writer.retirement.pending.len(), REFUSED);
+    Ok(())
+}
+
+#[test]
+fn should_delete_every_allowed_object_when_others_stay_refused() -> MidgeResult<()> {
+    // Arrange: after an outage refused everything, one prefix stays locked.
+    const OPEN: usize = 50;
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    retire_segment(&mut fixture, "wal/locked/first".into())?;
+    for index in 0..OPEN {
+        retire_segment(&mut fixture, format!("wal/open/{index}"))?;
+    }
+    for index in 0..20 {
+        retire_segment(&mut fixture, format!("wal/locked/{index}"))?;
+    }
+    for entry in &mut fixture.writer.retirement.pending {
+        entry.refused = true;
+    }
+    refuse_deletes(&fixture, vec![locked_prefix(&fixture)]);
+
+    // Act
+    for _ in 0..20 {
+        reclaim_now(&mut fixture.writer);
+    }
+
+    // Assert
+    let pending = &fixture.writer.retirement.pending;
+    let open = pending.iter().filter(|it| it.key.contains("open/"));
+    assert_eq!((open.count(), pending.len()), (0, 21));
+    Ok(())
+}
+
+#[test]
+fn should_send_few_requests_when_the_provider_keeps_refusing_deletes() -> MidgeResult<()> {
+    // Arrange
+    const OBJECTS: usize = 100;
+    const PASSES: usize = 20;
+    let mut fixture = Fixture::new()?;
+    fixture.writer.cache_generation = fixture.writer.selected.generation;
+    for index in 0..OBJECTS {
+        retire_segment(&mut fixture, format!("wal/{index}"))?;
+    }
+    refuse_deletes(&fixture, Vec::new());
+
+    // Act
+    let mut waits = Vec::new();
+    for _ in 0..PASSES {
+        waits.push(reclaim_now(&mut fixture.writer));
+    }
+    let refused = deletes(&fixture, "wal/");
+    fixture.provider.set_schedule(Schedule::Eager);
+    for _ in 0..3 {
+        reclaim_now(&mut fixture.writer);
+    }
+
+    // Assert
+    assert!(refused >= OBJECTS, "{refused}");
+    assert!(refused <= OBJECTS + PASSES * 8, "{refused}");
+    assert!(waits[PASSES - 1] > Duration::from_secs(50), "{waits:?}");
+    assert!(waits[0] <= Duration::from_secs(1), "{waits:?}");
+    assert!(fixture.writer.retirement.pending.is_empty());
+    assert_eq!(deletes(&fixture, "wal/"), refused + OBJECTS);
+    Ok(())
+}

@@ -273,10 +273,14 @@ impl WalCoordinator {
             event_loop.park_or_refuse(request.into_message(), error);
             return None;
         }
+        let waits_for_log = event_loop.waits_for_log(request.request_id, request.durability_policy);
         if let Err(error) = event_loop
             .ensure_l0_write_admission(&touched_cfs)
             .and_then(|()| event_loop.admit_waiting_commit(request.request_id, &touched_cfs, &[]))
-            .and_then(|()| event_loop.prepare_cloud_spilled_transaction_memtables(&request.source))
+            .and_then(|()| {
+                event_loop
+                    .prepare_cloud_spilled_transaction_memtables(&request.source, waits_for_log)
+            })
         {
             event_loop.park_or_refuse(request.into_message(), error);
             return None;
@@ -309,13 +313,7 @@ impl WalCoordinator {
 
         // Admission first: memtable preparation reserves flush headroom and
         // may freeze memtables, which a rejected write must not trigger.
-        if let Err(error) = event_loop
-            .admit_transaction(&touched_cfs)
-            .and_then(|()| {
-                event_loop.admit_waiting_commit(request.request_id, &touched_cfs, &request.ops)
-            })
-            .and_then(|()| event_loop.prepare_cloud_transaction_memtables(&request.ops))
-        {
+        if let Err(error) = event_loop.admit_whole_transaction(&request, &touched_cfs) {
             event_loop.park_or_refuse(request.into_message(), error);
             return HandleOutcome::Continue;
         }

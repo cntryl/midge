@@ -1,7 +1,7 @@
 //! Stage immutable V12 replacements without holding writer authority. The
 //! ordered owner rechecks the catalog before retiring any selected inputs.
 use super::{
-    tables::{discard_withdrawn, TableHandle, Turn},
+    tables::{discard_unpublished, TableHandle, Turn},
     Arc, CacheOwner, CloudSelection, Command, Fs, Identity, MidgeError, MidgeResult,
     OperationDeadline, ResourceBudget, Writer,
 };
@@ -108,8 +108,8 @@ impl CloudCompactionHandle {
         let published = self.control.submit(deadline, &turn, |turn, reply| {
             Command::Compact(Box::new(staged), turn, reply)
         });
-        if published.is_err() && turn.withdraw() {
-            discard_withdrawn(&installed, &outputs);
+        if published.is_err() && turn.is_unpublished() {
+            discard_unpublished(&installed, &outputs);
             for output in &outputs {
                 let _ = installed.catalog().discard_candidate(fs.as_ref(), output);
             }

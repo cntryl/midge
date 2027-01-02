@@ -303,6 +303,15 @@ handle.on_answer(move || {
 The callback runs once, also for a commit that failed, and usually on the
 engine's own thread. It must return quickly and must not call the engine.
 
+A submitted commit has no time limit of its own once it is admitted. During a
+cloud outage a `strict()` one stays open until the upload succeeds or the writer
+stops. `operation_timeout` ends only calls that wait, such as `commit`.
+
+`Engine::shutdown` returns `Busy` while submitted commits are open, even if their
+handles were dropped. Wait for the handles first, then shut down. To stop during
+an outage, drop the engine: in the background it waits up to 30 seconds, then
+fences the writer, and commits that are still open fail.
+
 A scan bounded by a small `limit` fills the block cache like a point read; an
 unbounded or large scan reads through it without inserting, so it cannot evict
 the point-read working set. `Query::cache_fill(CacheFill::Normal)` or

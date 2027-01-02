@@ -3,14 +3,15 @@
 //!
 //! A submitted commit has an entry until it is admitted or answered, also
 //! while it waits for room elsewhere. One that arrives while an earlier entry
-//! shares a family waits. Commits only ever wait for earlier ones, so waiting
-//! cannot go in a circle.
+//! shares a family waits, until its own admission deadline if it has one.
+//! Commits only ever wait for earlier ones, so waiting cannot go in a circle.
 
 use super::settle::Families;
 use super::EventLoop;
 use crate::runtime::RuntimeMsg;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 enum Turn {
     /// No earlier commit was in its way. It is never held again.
@@ -79,27 +80,26 @@ impl SubmissionOrder {
         });
     }
 
-    /// Take the commits that wait here behind `request_id` and that `chosen`
-    /// names, to be parked as well. They keep their places.
-    fn take_behind(&self, request_id: u64, chosen: impl Fn(u64) -> bool) -> Vec<RuntimeMsg> {
-        let mut order = self.0.borrow_mut();
-        let mut later = order.entries.range_mut(request_id..);
-        let Some((_, ahead)) = later.next().filter(|(id, _)| **id == request_id) else {
-            return Vec::new();
-        };
-        let mut taken = Vec::new();
-        for (&id, entry) in later {
-            if matches!(entry.turn, Turn::Waiting(_))
-                && entry.families.overlaps(&ahead.families)
-                && chosen(id)
-            {
-                let turn = std::mem::replace(&mut entry.turn, Turn::Parked);
-                if let Turn::Waiting(message) = turn {
-                    taken.push(*message);
-                }
+    /// Visit the commits that wait here.
+    fn for_each_waiting(&self, mut visit: impl FnMut(u64)) {
+        for (&request_id, entry) in &self.0.borrow().entries {
+            if matches!(entry.turn, Turn::Waiting(_)) {
+                visit(request_id);
             }
         }
-        taken
+    }
+
+    /// Take a waiting commit out to answer it. Its place ends with the answer.
+    fn take_waiting(&self, request_id: u64) -> Option<RuntimeMsg> {
+        let mut order = self.0.borrow_mut();
+        let entry = order.entries.get_mut(&request_id)?;
+        match std::mem::replace(&mut entry.turn, Turn::Parked) {
+            Turn::Waiting(message) => Some(*message),
+            turn => {
+                entry.turn = turn;
+                None
+            }
+        }
     }
 
     fn keep(&self, request_id: u64, families: Families, message: RuntimeMsg) {
@@ -161,12 +161,35 @@ impl EventLoop {
         }
     }
 
-    /// Take the submitted commits behind a parked one whose own admission
-    /// deadlines nobody would watch here.
-    pub(super) fn take_timed_submissions_behind(&self, request_id: u64) -> Vec<RuntimeMsg> {
-        self.submission_order.take_behind(request_id, |id| {
-            self.routing.router.admission_deadline(id).is_some()
-        })
+    /// How long until the first commit that waits for its turn runs out of time
+    /// to be admitted.
+    pub(super) fn submission_turn_timeout(&self) -> Option<Duration> {
+        let mut timeout = None;
+        self.submission_order.for_each_waiting(|request_id| {
+            let deadline = self.routing.router.admission_deadline(request_id);
+            if let Some(due) = deadline.map(|deadline| deadline.remaining()) {
+                timeout = Some(timeout.map_or(due, |timeout: Duration| timeout.min(due)));
+            }
+        });
+        timeout
+    }
+
+    /// Answer the commits that ran out of time while waiting for their turn.
+    pub(super) fn refuse_late_submissions(&mut self) {
+        let mut late = Vec::new();
+        self.submission_order.for_each_waiting(|request_id| {
+            let deadline = self.routing.router.admission_deadline(request_id);
+            if deadline.is_some_and(|deadline| deadline.is_expired()) {
+                late.push(request_id);
+            }
+        });
+        for request_id in late {
+            if let Some(message) = self.submission_order.take_waiting(request_id) {
+                let families = Families::of_message(&message);
+                let refusal = self.refusal_of_any_earlier(request_id, &families);
+                self.reject_pipeline_message(message, refusal);
+            }
+        }
     }
 
     /// Queue the commits whose turn has come.

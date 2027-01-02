@@ -7,7 +7,9 @@
 
 #![allow(dead_code)]
 
-use cntryl_stress::{LogicalUnit, OperationOutcome, StressContext};
+use cntryl_stress::{
+    LogicalUnit, ObservationDirection, ObservationUnit, OperationOutcome, StressContext,
+};
 use std::time::Instant;
 
 #[path = "bench_support/stress.rs"]
@@ -239,7 +241,13 @@ pub fn measure_tier4_cycles(
             OperationOutcome::success(completed),
         );
     }
-    ctx.parameter("completed_cycles", cycles);
+    // A result, not a parameter: each sample completes its own number of cycles.
+    ctx.record_observation(
+        "completed_cycles",
+        f64::from(u32::try_from(cycles).unwrap_or(u32::MAX)),
+        ObservationUnit::Count,
+        ObservationDirection::Informational,
+    );
     ctx.parameter("cycle_cardinality_scope", "per_completed_cycle");
     cycles
 }

@@ -21,7 +21,13 @@ const IDLE_SLICE: Duration = Duration::from_millis(50);
 /// sweep checks its authority first, so let these small objects collect.
 const CHAIN_BATCH: usize = 32;
 const SWEEP_LIMIT: usize = 256;
+/// A provider can refuse deletions for as long as its bucket policy is wrong.
+/// Each attempt costs requests, so refused objects wait apart from new ones.
+/// Only a few are tried at a time, after longer and longer waits, until one of
+/// them is deleted.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const PROBE_LIMIT: usize = 8;
 
 /// Unpublished proofs are dropped together if the CAS is refused or uncertain.
 pub(super) struct WalBatch {
@@ -69,6 +75,8 @@ struct Candidate {
     expected: Expected,
     digest: Fingerprint,
     verification: objects::Verification,
+    /// An earlier attempt got no deletion.
+    refused: bool,
     _charge: ResourceReservation,
 }
 
@@ -97,7 +105,10 @@ pub(super) struct Retirement {
     pages: Vec<(Reference, ObjectMetadata)>,
     sweep: Option<sweep::Sweep>,
     next_check: Option<Instant>,
+    /// When a few refused objects may be tried again.
     not_before: Option<Instant>,
+    /// Passes in a row that tried refused objects and deleted none of them.
+    failed_passes: u32,
 }
 
 impl Retirement {
@@ -112,6 +123,7 @@ impl Retirement {
             sweep: None,
             next_check: None,
             not_before: None,
+            failed_passes: 0,
         }
     }
 
@@ -269,6 +281,7 @@ impl Retirement {
             expected,
             digest,
             verification: objects::Verification::default(),
+            refused: false,
             _charge: charge,
         })
     }
@@ -306,7 +319,8 @@ impl Retirement {
     }
 
     pub(super) fn wake(&mut self) -> Option<Instant> {
-        if self.sweep.is_none() && !self.is_due() {
+        let fresh = self.sweep.is_some() || self.has_fresh_work();
+        if !fresh && !self.pending.iter().any(|entry| entry.refused) {
             self.next_check = None;
             return None;
         }
@@ -314,11 +328,23 @@ impl Retirement {
         let check = *self
             .next_check
             .get_or_insert_with(|| Instant::now() + IDLE_SLICE);
-        Some(self.not_before.map_or(check, |retry| retry.max(check)))
+        let retry = self.not_before.filter(|_| !fresh);
+        Some(retry.map_or(check, |retry| retry.max(check)))
+    }
+
+    /// Whether objects that were never refused are worth a pass.
+    fn has_fresh_work(&self) -> bool {
+        let fresh = || self.pending.iter().filter(|entry| !entry.refused);
+        fresh().any(|entry| !entry.is_chain()) || fresh().count() >= CHAIN_BATCH
+    }
+
+    fn may_retry(&self) -> bool {
+        self.not_before.is_none_or(|retry| retry <= Instant::now())
     }
 
     fn is_due(&self) -> bool {
-        self.pending.len() >= CHAIN_BATCH || self.pending.iter().any(|entry| !entry.is_chain())
+        self.has_fresh_work()
+            || (self.may_retry() && self.pending.iter().any(|entry| entry.refused))
     }
 
     fn oldest_cut(&mut self) -> Oldest {
@@ -342,19 +368,27 @@ impl Retirement {
             all: oldest.all.min(limit),
             history: oldest.history.min(limit),
         };
-        let mut ready = Vec::new();
-        let mut index = 0;
-        while index < self.pending.len() && ready.len() < SWEEP_LIMIT {
-            if self.pending[index].ready(oldest) {
-                ready.push(self.pending.swap_remove(index));
-            } else {
-                index += 1;
-            }
-        }
+        let mut probes = if self.may_retry() { PROBE_LIMIT } else { 0 };
+        // This keeps the order of the rest, and refused objects return at the
+        // end, so every one of them gets its turn.
+        let ready = self
+            .pending
+            .extract_if(.., |entry| {
+                let take = entry.ready(oldest) && (!entry.refused || probes > 0);
+                probes -= usize::from(take && entry.refused);
+                take
+            })
+            .take(SWEEP_LIMIT)
+            .collect();
         if self.pending.len() < self.pending.capacity() / 4 {
             self.pending.shrink_to_fit();
         }
         ready
+    }
+
+    fn retry_delay(&self) -> Duration {
+        let doublings = self.failed_passes.saturating_sub(1).min(16);
+        (RETRY_DELAY * (1 << doublings)).min(MAX_RETRY_DELAY)
     }
 
     fn collect_sweep(&mut self) {
@@ -362,9 +396,39 @@ impl Retirement {
             return;
         };
         let outcome = sweep.finish();
+        let probed = outcome.recovered || outcome.retry.iter().any(|entry| entry.refused);
         self.deleted.extend(outcome.deleted);
-        self.not_before = (!outcome.retry.is_empty()).then(|| Instant::now() + RETRY_DELAY);
-        self.pending.extend(outcome.retry);
+        if outcome.recovered {
+            self.failed_passes = 0;
+            self.not_before = None;
+            for entry in &mut self.pending {
+                entry.refused = false;
+            }
+        }
+        let first = self.not_before.is_none() && !outcome.retry.is_empty();
+        let failed = first || (probed && !outcome.recovered);
+        if failed {
+            self.failed_passes = self.failed_passes.saturating_add(1);
+            self.not_before = Some(Instant::now() + self.retry_delay());
+        }
+        // 1, 2, 4, 8 and so on: a refusal that never clears stays visible.
+        let visible = failed && self.failed_passes.is_power_of_two();
+        if let (true, Some(error)) = (visible, &outcome.error) {
+            ::tracing::warn!(
+                %error,
+                passes = self.failed_passes,
+                objects = outcome.retry.len() + self.pending.len(),
+                "replaced cloud objects cannot be deleted and stay in the bucket"
+            );
+        }
+        for mut entry in outcome.retry {
+            entry.refused = true;
+            self.pending.push(entry);
+        }
+        if !self.pending.iter().any(|entry| entry.refused) {
+            self.failed_passes = 0;
+            self.not_before = None;
+        }
     }
 }
 
@@ -441,13 +505,7 @@ impl Writer {
         // a sweep is in flight or all pending objects are pinned.
         self.retirement.next_check = None;
         self.retirement.collect_sweep();
-        if self.retirement.sweep.is_none()
-            && self.retirement.is_due()
-            && self
-                .retirement
-                .not_before
-                .is_none_or(|retry| retry <= Instant::now())
-        {
+        if self.retirement.sweep.is_none() && self.retirement.is_due() {
             self.start_sweep(deadline);
         }
     }
@@ -455,9 +513,7 @@ impl Writer {
     pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
         while deadline.remaining() >= IDLE_SLICE {
             self.retirement.collect_sweep();
-            if self.retirement.sweep.is_none()
-                && (self.retirement.not_before.is_some() || !self.start_sweep(deadline))
-            {
+            if self.retirement.sweep.is_none() && !self.start_sweep(deadline) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -470,13 +526,14 @@ impl Writer {
         // freeing any of it, using the normal journal deadline. A live
         // inspection still compares that private pin, so wait for it to end.
         let oldest = self.retirement.oldest_cut();
+        let may_retry = self.retirement.may_retry();
         if self.current.recovering_cache.is_some()
             || Arc::strong_count(&self.inspections) > 1
             || !self
                 .retirement
                 .pending
                 .iter()
-                .any(|entry| entry.ready(oldest))
+                .any(|entry| entry.ready(oldest) && (may_retry || !entry.refused))
         {
             return false;
         }

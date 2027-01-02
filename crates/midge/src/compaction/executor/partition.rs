@@ -822,11 +822,28 @@ impl<'a> PartitionRoller<'a> {
                 bound = bound.saturating_add(growth);
             }
             (self.partition_point_count > 0 || tombstones.has_partition_tombstones())
-                && bound > limit
+                && (bound > limit || self.disk_is_full(bound, limit)?)
         } else {
             false
         };
         Ok(soft_roll || hard_roll)
+    }
+
+    /// Whether the disk has no room for this file to grow to `bound`. The next
+    /// file reuses the space once this one is uploaded.
+    ///
+    /// A file below a small share of `limit` does not count: when that little
+    /// is free, trying again later is better than writing very many files.
+    fn disk_is_full(&self, bound: usize, limit: usize) -> MidgeResult<bool> {
+        const SMALLEST_SHARE: usize = 16;
+        if bound < limit / SMALLEST_SHARE {
+            return Ok(false);
+        }
+        match self.staging.reserve_output(bound) {
+            Ok(()) => Ok(false),
+            Err(cntryl_midge_core::common::MidgeError::NoSpace(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     fn range_workspace_roll_due(&self, ranges: &PartitionTombstones) -> bool {

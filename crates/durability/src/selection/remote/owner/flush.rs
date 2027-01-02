@@ -2,7 +2,7 @@
 //! the verified generation into a selected table.
 use super::super::{cache::PrivateFlushRead, history::CheckedWal, retirement::Cut, ControlStore};
 use super::{
-    tables::{discard_withdrawn, TableHandle, Turn},
+    tables::{discard_unpublished, TableHandle, Turn},
     Arc, CacheOwner, CloudSelection, Command, Fs, MidgeError, MidgeResult, OperationDeadline,
     ResourceBudget, Writer,
 };
@@ -43,7 +43,28 @@ struct Staged {
     installed: Arc<CloudSelection>,
     proofs: Vec<FrozenFlush<'static>>,
     deadline: OperationDeadline,
+    uploads: Uploads,
+}
+
+/// What a flush uploaded so far. A retry builds new outputs, so these are
+/// deleted when no edit can select them.
+struct Uploads {
+    tables: Vec<VerifiedTable>,
+    /// Covers every copy of the proofs until the control decision.
     charge: ResourceReservation,
+}
+
+impl Uploads {
+    fn add(&mut self, table: &VerifiedTable) -> MidgeResult<()> {
+        self.tables.push(table.clone());
+        let additional = size_of::<VerifiedTable>()
+            .saturating_add(table.remote_pin_bytes())
+            .saturating_mul(4);
+        self.charge.resize(
+            self.charge.bytes().saturating_add(additional),
+            "cloud flush proofs",
+        )
+    }
 }
 
 pub(super) struct ReadRequest {
@@ -179,12 +200,16 @@ impl CloudFlushHandle {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::before_manifest_persist");
         let publication = staged.deadline;
         let installed = staged.installed.clone();
-        let checked = self.check_staged(staged, memory, &publication)?;
-        if let Some(scope) = &self.scope {
-            scope.check("recovery checkpoint publication")?;
-        }
-        // The proofs' charge covers this copy. A retry builds new outputs.
-        let outputs = checked.outputs.clone();
+        let outputs = std::mem::take(&mut staged.uploads.tables);
+        let checked = self
+            .check_staged(staged, memory, &publication)
+            .and_then(|checked| {
+                if let Some(scope) = &self.scope {
+                    scope.check("recovery checkpoint publication")?;
+                }
+                Ok(checked)
+            })
+            .inspect_err(|_| discard_unpublished(&installed, &outputs))?;
         let turn = Turn::default();
         let receipt = self
             .control
@@ -192,8 +217,8 @@ impl CloudFlushHandle {
                 Command::Flush(Box::new(checked), turn, reply)
             })
             .inspect_err(|_| {
-                if turn.withdraw() {
-                    discard_withdrawn(&installed, &outputs);
+                if turn.is_unpublished() {
+                    discard_unpublished(&installed, &outputs);
                 }
             })?;
         cntryl_midge_core::failpoints::fail_point!(
@@ -310,7 +335,7 @@ impl Staged {
             through,
             outputs,
             deadline: self.deadline,
-            _charge: self.charge,
+            _charge: self.uploads.charge,
         })
     }
 }
@@ -332,17 +357,22 @@ impl CloudFlush {
         )?;
         let count = owner.output_count();
         let proof_bytes = size_of::<FrozenFlush<'_>>() + 2 * size_of::<VerifiedTable>();
-        let mut charge = memory.reserve(count.saturating_mul(proof_bytes), "cloud flush proofs")?;
+        let mut uploads = Uploads {
+            tables: Vec::with_capacity(count),
+            charge: memory.reserve(count.saturating_mul(proof_bytes), "cloud flush proofs")?,
+        };
         let mut proofs = Vec::with_capacity(count);
         for source in owner.earlier.iter().chain(std::iter::once(&self.memtable)) {
-            let proof = self.stage_part(&factory, source, memory, owner, deadline, &mut charge)?;
+            let proof = self
+                .stage_part(&factory, source, memory, owner, deadline, &mut uploads)
+                .inspect_err(|_| discard_unpublished(&self.installed, &uploads.tables))?;
             proofs.push(proof);
         }
         Ok(Staged {
             installed: self.installed,
             proofs,
             deadline: *deadline,
-            charge,
+            uploads,
         })
     }
 
@@ -353,7 +383,7 @@ impl CloudFlush {
         memory: &ResourceBudget,
         owner: &CloudFlushHandle,
         deadline: &OperationDeadline,
-        charge: &mut ResourceReservation,
+        uploads: &mut Uploads,
     ) -> MidgeResult<FrozenFlush<'static>> {
         if deadline.is_expired() {
             return Err(MidgeError::Timeout("cloud flush staging expired".into()));
@@ -384,7 +414,7 @@ impl CloudFlush {
         });
         match flush {
             Ok(Some(flush)) => {
-                return self.upload_single(flush, source, &scratch, owner, deadline, charge);
+                return self.upload_single(flush, source, &scratch, owner, deadline, uploads);
             }
             Ok(None) => scratch.finish_candidate(false),
             Err(MidgeError::ResourceLimit(_)) if source.encoded_size_upper_bound() > limit => {
@@ -410,7 +440,7 @@ impl CloudFlush {
                 scratch.candidate.set(Some(id));
                 Ok(())
             },
-            |table| self.upload_partition(table, &scratch, owner, &build, deadline, charge),
+            |table| self.upload_partition(table, &scratch, owner, &build, deadline, uploads),
         )
     }
 
@@ -421,7 +451,7 @@ impl CloudFlush {
         scratch: &ScratchCharge<'_>,
         owner: &CloudFlushHandle,
         deadline: &OperationDeadline,
-        charge: &mut ResourceReservation,
+        uploads: &mut Uploads,
     ) -> MidgeResult<FrozenFlush<'static>> {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
         let candidate = flush.verified().clone();
@@ -433,7 +463,7 @@ impl CloudFlush {
         );
         self.discard_staging(&candidate, scratch, owner);
         let proof = proof?;
-        charge_output(charge, proof.verified())?;
+        uploads.add(proof.verified())?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
         Ok(proof)
     }
@@ -445,7 +475,7 @@ impl CloudFlush {
         owner: &CloudFlushHandle,
         build: &PartitionedFlush<'_, '_>,
         deadline: &OperationDeadline,
-        charge: &mut ResourceReservation,
+        uploads: &mut Uploads,
     ) -> MidgeResult<VerifiedTable> {
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_sst_finalization");
         let size = usize::try_from(table.length()).unwrap_or(usize::MAX);
@@ -466,7 +496,7 @@ impl CloudFlush {
         };
         self.discard_staging(&candidate, scratch, owner);
         let table = result?;
-        charge_output(charge, &table)?;
+        uploads.add(&table)?;
         cntryl_midge_core::failpoints::fail_point!("midge::flush_worker::after_cloud_sst_upload");
         Ok(table)
     }
@@ -484,16 +514,6 @@ impl CloudFlush {
             .discard_staging(&self.fs, &self.installed, candidate);
         scratch.finish_candidate(removed.is_ok());
     }
-}
-
-fn charge_output(charge: &mut ResourceReservation, table: &VerifiedTable) -> MidgeResult<()> {
-    let additional = size_of::<VerifiedTable>()
-        .saturating_add(table.remote_pin_bytes())
-        .saturating_mul(4);
-    charge.resize(
-        charge.bytes().saturating_add(additional),
-        "cloud flush proofs",
-    )
 }
 
 impl Writer {

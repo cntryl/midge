@@ -80,8 +80,8 @@ fn should_slow_commit_inside_l0_soft_band_without_hard_stall(
 }
 
 #[cfg(feature = "failpoints")]
-struct HeldSync {
-    reached: crossbeam::channel::Receiver<()>,
+pub(super) struct HeldSync {
+    pub(super) reached: crossbeam::channel::Receiver<()>,
     release: crossbeam::channel::Sender<()>,
     hook: &'static str,
 }
@@ -92,7 +92,7 @@ impl HeldSync {
         Self::at("midge::wal::before_physical_sync")
     }
 
-    fn at(hook: &'static str) -> Self {
+    pub(super) fn at(hook: &'static str) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (entered, reached) = crossbeam::channel::bounded(1);

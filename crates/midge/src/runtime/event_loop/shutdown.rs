@@ -559,6 +559,7 @@ impl EventLoop {
                 continue;
             }
 
+            self.state.hasten_flush_retries();
             if let Some(retry_after) = self.flush_retry_timeout(true) {
                 let sleep_for = deadline.remaining().min(retry_after);
                 if !sleep_for.is_zero() {
