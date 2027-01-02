@@ -4,7 +4,9 @@ use super::*;
 use crate::selection::wal::{Link, SegmentWriter};
 use cntryl_midge_core::common::OperationDeadline;
 use cntryl_midge_core::simulation::clock::SimulatedClock;
-use cntryl_midge_storage::object_store::{Operation, Schedule, SimulatedObjectStore};
+use cntryl_midge_storage::object_store::{
+    Failure, Fate, Operation, Schedule, SimulatedObjectStore,
+};
 
 fn segment(root: &Root, id: u64, previous: Option<Link>, begin: u64) -> (Vec<u8>, Prefix, Link) {
     let mut log = SegmentWriter::start(Vec::new(), root, id, previous).unwrap();
@@ -360,6 +362,32 @@ fn should_report_a_lost_segment_as_damage_when_it_disappears_during_a_read() {
         matches!(replayed, Err(MidgeError::Corruption(_))),
         "{replayed:?}"
     );
+}
+
+#[test]
+fn should_report_a_failed_read_as_temporary_when_the_provider_is_unavailable() {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    let store = control(&objects, &SimulatedClock::new());
+    let deadline = OperationDeadline::from_budget(std::time::Duration::from_secs(10));
+    let mut writer = store.initialize([7; 16], cloud_root(), &deadline).unwrap();
+    let root = store.read(&deadline).unwrap();
+    let (bytes, prefix, _) = segment(&root, 1, None, 1);
+    let plan = writer.upload_plan().unwrap();
+    let staged = plan.stage(&bytes, prefix, None, &deadline).unwrap();
+    writer.publish_wal([8; 16], &staged, &deadline).unwrap();
+    objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec!["db/wal/".into()],
+        operations: vec![Operation::RangeRead],
+    });
+
+    // Act
+    let replayed = store.replay(&deadline, |_, _| Ok(()));
+
+    // Assert: a caller may try again.
+    assert!(matches!(replayed, Err(MidgeError::Io(_))), "{replayed:?}");
 }
 
 #[test]

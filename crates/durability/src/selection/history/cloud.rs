@@ -174,7 +174,12 @@ fn scan(
         limits.max_frame_bytes,
         visit,
     );
-    if let Some(error) = source.failed.take() {
+    // `Internal` is a provider failure without a class. As an I/O error it
+    // stays temporary for the caller.
+    let failed = source.failed.take();
+    if let Some(error) =
+        failed.filter(|error| !matches!(error, cntryl_midge_core::MidgeError::Internal(_)))
+    {
         return Err(error);
     }
     let summary = scanned?;
