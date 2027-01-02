@@ -1,7 +1,11 @@
 //! A provider can refuse publishing for as long as its bucket policy is wrong.
 //! That must cost few requests and leave few objects.
 use super::*;
-use crate::selection::{remote::ControlStore, tests::cache::append_one, Genesis};
+use crate::selection::{
+    remote::ControlStore,
+    tests::cache::{append_family, append_one},
+    Genesis,
+};
 use crate::wal::WalWriter;
 use cntryl_midge_core::simulation::clock::SimulatedClock;
 use cntryl_midge_core::simulation::crash_fs::CrashDevice;
@@ -36,8 +40,8 @@ impl Fixture {
             owner: [3; 16],
             epoch: 1,
             publication: [4; 16],
-            sequence_limit: 16,
-            segment_limit: 4,
+            sequence_limit: 1000,
+            segment_limit: 100,
         };
         let mut writer = store.initialize([2; 16], genesis, &deadline())?;
         let worker = writer
@@ -222,5 +226,82 @@ fn should_keep_the_staged_catalog_when_its_publication_outcome_is_unknown() -> M
     assert!(created.is_err());
     assert!(fixture.coordinator.writer.check().is_err(), "not fenced");
     assert_eq!(fixture.count("MANIFEST-"), before + 1);
+    Ok(())
+}
+
+#[test]
+fn should_delete_every_rewritten_page_when_a_checkpoint_is_refused() -> MidgeResult<()> {
+    // Arrange: dropping the family covers only the oldest of many segments,
+    // so each attempt rewrites several history pages.
+    let mut fixture = Fixture::new()?;
+    let memory = ResourceBudget::new(1024 * 1024);
+    let writer = &mut fixture.coordinator.writer;
+    let family = writer.create_family("events", [9; 16], &deadline())?;
+    append_family(fixture.worker.as_ref(), family, 1)?;
+    writer.drain_cache(&memory, &deadline())?;
+    for segment in 1..20 {
+        append_one(fixture.worker.as_ref(), 1 + 3 * segment);
+        writer.drain_cache(&memory, &deadline())?;
+    }
+    fixture.refuse_puts("roots/");
+
+    // Act
+    for attempt in 0..60 {
+        let writer = &mut fixture.coordinator.writer;
+        let dropped = writer.drop_family(family, [100 + attempt; 16], &deadline());
+        assert!(dropped.is_err());
+        fixture.reclaim();
+    }
+
+    // Assert: pages are deleted in batches of 32, and a few are selected.
+    let pages = fixture.count("HISTORY-");
+    assert!(pages < 50, "{pages}");
+    Ok(())
+}
+
+#[test]
+fn should_delete_retired_files_when_an_upload_stays_pending() -> MidgeResult<()> {
+    // Arrange: a refused family leaves files, then a cut waits for its retry.
+    let mut fixture = Fixture::new()?;
+    let before = fixture.count("MANIFEST-");
+    fixture.refuse_puts("roots/");
+    let writer = &mut fixture.coordinator.writer;
+    assert!(writer
+        .create_family("family", [20; 16], &deadline())
+        .is_err());
+    assert_eq!(fixture.count("MANIFEST-"), before + 1);
+    append_one(fixture.worker.as_ref(), 1);
+    let cut = fixture.coordinator.writer.seal_with_grant(&deadline())?;
+    let (commands, requests) = bounded(1);
+    let (completed, publication) = bounded(1);
+    let publish = Command::Publish(Box::new(PrivateCut(cut)), Vec::new(), completed);
+    assert!(commands.send(publish).is_ok());
+    let Fixture {
+        provider,
+        coordinator,
+        worker,
+    } = fixture;
+    let manifests = || {
+        let keys = provider.keys();
+        keys.iter().filter(|key| key.contains("MANIFEST-")).count()
+    };
+
+    // Act
+    let control = thread::spawn(move || coordinator.run(&requests));
+    let limit = deadline();
+    while manifests() > before && !limit.is_expired() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let left = manifests();
+    let waiting = publication.try_recv();
+
+    // Assert
+    assert_eq!(left, before);
+    assert!(matches!(waiting, Err(TryRecvError::Empty)));
+    provider.set_schedule(Schedule::Eager);
+    publication.recv_timeout(TIMEOUT * 4).expect("receipt")?;
+    drop(commands);
+    control.join().expect("control worker");
+    drop(worker);
     Ok(())
 }

@@ -19,7 +19,11 @@ pub(in crate::selection) fn append_one(writer: &dyn WalWriter, begin: u64) {
     append_family(writer, 0, begin).unwrap();
 }
 
-pub(super) fn append_family(writer: &dyn WalWriter, family: u32, begin: u64) -> MidgeResult<()> {
+pub(in crate::selection) fn append_family(
+    writer: &dyn WalWriter,
+    family: u32,
+    begin: u64,
+) -> MidgeResult<()> {
     let segment = writer.selected_prefix().unwrap().segment_id;
     append_to(writer, segment, family, begin)
 }

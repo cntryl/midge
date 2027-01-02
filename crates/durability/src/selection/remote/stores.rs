@@ -225,7 +225,8 @@ impl RemoteStores {
     ///
     /// # Errors
     /// Fails before the upload while an earlier table still cannot be checked:
-    /// another copy would fail the same way and only leave more behind.
+    /// another copy would fail the same way and only leave more behind. Uploads
+    /// that run at the same time can each leave one.
     pub(in crate::selection) fn upload_table(
         &self,
         table: VerifiedTable,

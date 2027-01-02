@@ -102,6 +102,8 @@ pub(super) struct Retirement {
     pending: Vec<Candidate>,
     /// Confirmed deletions whose catalog entries are still selected.
     deleted: BTreeSet<Identity>,
+    /// History pages that the edit in progress wrote.
+    staged: Vec<Reference>,
     /// Selected history pages that this writer uploaded.
     pages: Vec<(Reference, ObjectMetadata)>,
     sweep: Option<sweep::Sweep>,
@@ -120,6 +122,7 @@ impl Retirement {
             cuts: Mutex::default(),
             pending: Vec::new(),
             deleted: BTreeSet::new(),
+            staged: Vec::new(),
             pages: Vec::new(),
             sweep: None,
             next_check: None,
@@ -212,7 +215,10 @@ impl Retirement {
                 self.defer_recorded(0, Tier::Control, key.0, new.clone());
             }
         }
-        if let Some(page) = candidate.wal.clone().filter(|_| old.wal != new.wal) {
+        let mut pages = std::mem::take(&mut self.staged);
+        pages.extend(candidate.wal.clone().filter(|_| old.wal != new.wal));
+        pages.dedup();
+        for page in pages {
             let key = crate::selection::history::history_path(page.id);
             self.defer_recorded(0, Tier::History, key.0, page);
         }
@@ -462,6 +468,7 @@ impl Writer {
         if result.is_err() && !self.fenced {
             self.retirement.defer_unselected(&self.selected, candidate);
         }
+        self.retirement.staged.clear();
         result
     }
 
@@ -499,6 +506,7 @@ impl Writer {
     ) -> MidgeResult<Option<WalBatch>> {
         let store = self.store.clone();
         let mut covered = Vec::new();
+        let mut staged = Vec::new();
         let pages = self.while_renewing(|| {
             let io = store.io(deadline).wal;
             let mut prepare = |prefix, metadata: &ObjectMetadata| {
@@ -506,10 +514,12 @@ impl Writer {
                 Ok(())
             };
             match checked {
-                Some(proof) => proof.retire(&io, candidate, catalog, &mut prepare),
-                None => super::history::retire(&io, candidate, catalog, &mut prepare),
+                Some(proof) => proof.retire(&io, candidate, catalog, &mut staged, &mut prepare),
+                None => super::history::retire(&io, candidate, catalog, &mut staged, &mut prepare),
             }
-        })?;
+        });
+        self.retirement.staged = staged;
+        let pages = pages?;
         // This includes segments from a predecessor. Its readers are fenced,
         // and fail on a missing object.
         let mut batch = Vec::new();

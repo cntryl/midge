@@ -393,6 +393,7 @@ pub(in crate::selection) fn retire(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     catalog: &Catalog,
+    staged: &mut Vec<Reference>,
     mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
 ) -> MidgeResult<Option<Pages>> {
     let (pages, chain) = load_chain(io, candidate)?;
@@ -420,7 +421,7 @@ pub(in crate::selection) fn retire(
         }
         Ok(covered)
     })?;
-    write_checkpoint(io, candidate, checkpoint, chain)
+    write_checkpoint(io, candidate, checkpoint, chain, staged)
 }
 
 fn load_chain(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<(Vec<Page>, Vec<Reference>)> {
@@ -432,11 +433,14 @@ fn load_chain(io: &BlockingCloud<'_>, root: &Root) -> MidgeResult<(Vec<Page>, Ve
     Ok((pages, chain))
 }
 
+/// Adds each page to `staged` as soon as it exists, so the caller can delete
+/// them all if the edit is refused.
 fn write_checkpoint(
     io: &BlockingCloud<'_>,
     candidate: &mut Root,
     checkpoint: Option<super::Checkpoint>,
     previous: Vec<Reference>,
+    staged: &mut Vec<Reference>,
 ) -> MidgeResult<Option<Pages>> {
     let Some(checkpoint) = checkpoint else {
         return Ok(None);
@@ -445,6 +449,7 @@ fn write_checkpoint(
     checkpoint.rewrite(candidate, |id, bytes| {
         let page = objects::store_with_identity(io, Kind::WalHistory, id, &bytes)?;
         stored.push(page.clone());
+        staged.push(page.0.clone());
         Ok(page.0)
     })?;
     let chain = check_extent(io, candidate)?;
@@ -545,6 +550,7 @@ impl CheckedWal {
         io: &BlockingCloud<'_>,
         candidate: &mut Root,
         catalog: &Catalog,
+        staged: &mut Vec<Reference>,
         mut prepare: impl FnMut(Prefix, &ObjectMetadata) -> MidgeResult<()>,
     ) -> MidgeResult<Option<Pages>> {
         let (pages, chain) = load_chain(io, candidate)?;
@@ -567,7 +573,7 @@ impl CheckedWal {
             prepare(prefix, head)?;
             Ok(true)
         })?;
-        write_checkpoint(io, candidate, checkpoint, chain)
+        write_checkpoint(io, candidate, checkpoint, chain, staged)
     }
 }
 

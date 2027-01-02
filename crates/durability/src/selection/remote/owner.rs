@@ -628,12 +628,13 @@ impl Coordinator {
             };
             let deadline = OperationDeadline::from_budget(self.timeout);
             let Some(request) = request else {
-                if let Some(cut) = pending.take() {
-                    // A long wait is polled, in case a caller began to wait.
-                    let ready = cut.due(self.is_awaited()) <= Instant::now();
-                    pending = if ready { self.attempt(cut) } else { Some(cut) };
-                } else {
-                    self.writer.reclaim_due(&deadline);
+                // A long wait is polled, in case a caller began to wait.
+                let awaited = self.is_awaited();
+                match pending.take_if(|cut| cut.due(awaited) <= Instant::now()) {
+                    Some(cut) => pending = self.attempt(cut),
+                    // Refused attempts leave files, so an outage must not keep
+                    // them from being deleted.
+                    None => self.writer.reclaim_due(&deadline),
                 }
                 continue;
             };
@@ -727,9 +728,14 @@ impl Coordinator {
                 if std::mem::take(&mut cut.yielding) {
                     return self.writer.receive_ready(requests);
                 }
+                let due = cut
+                    .due(self.awaited.load(Ordering::Acquire))
+                    .min(Instant::now() + AWAITED_POLL);
                 Some(
-                    cut.due(self.is_awaited())
-                        .min(Instant::now() + AWAITED_POLL),
+                    self.writer
+                        .retirement
+                        .wake()
+                        .map_or(due, |wake| due.min(wake)),
                 )
             }
             None => self.writer.retirement.wake(),
