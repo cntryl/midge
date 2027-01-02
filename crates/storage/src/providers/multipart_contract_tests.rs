@@ -125,7 +125,7 @@ fn serve_s3(state: &mut Uploaded, mut request: Request, corrupt: bool) -> Respon
         Some(checksum.as_str())
     );
     state.committed = true;
-    response(200, format!("<CompleteMultipartUploadResult><ETag>\"object\"</ETag><ChecksumCRC32C>{checksum}</ChecksumCRC32C><ChecksumType>FULL_OBJECT</ChecksumType></CompleteMultipartUploadResult>").into_bytes(), vec![])
+    response(200, format!("<CompleteMultipartUploadResult><ETag>\"object\"</ETag><ChecksumCRC32C>{checksum}</ChecksumCRC32C><ChecksumType>FULL_OBJECT</ChecksumType></CompleteMultipartUploadResult>").into_bytes(), vec![("x-amz-version-id", "7".into())])
 }
 
 fn serve_azure(state: &mut Uploaded, mut request: Request, corrupt: bool) -> Response {
@@ -159,7 +159,11 @@ fn serve_azure(state: &mut Uploaded, mut request: Request, corrupt: bool) -> Res
     response(
         201,
         Vec::new(),
-        vec![("ETag", "\"object\"".into()), ("Content-MD5", digest)],
+        vec![
+            ("ETag", "\"object\"".into()),
+            ("Content-MD5", digest),
+            ("x-ms-version-id", "7".into()),
+        ],
     )
 }
 
@@ -267,6 +271,8 @@ fn perform_upload(
     let result = match provider_result {
         Ok(Some(receipt)) => {
             assert!(receipt.matches(expected_bytes));
+            // Without the version, a caller has to download the object.
+            assert!(receipt.metadata.generation.is_some());
             Ok(())
         }
         Ok(None) => Err(MidgeError::Corruption(
