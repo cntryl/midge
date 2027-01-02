@@ -5,7 +5,7 @@
 //! alone: every admission that needs the room closes them.
 
 use super::LocalStorageBudget;
-use cntryl_midge_core::io::File;
+use cntryl_midge_core::{io::File, MidgeError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -67,6 +67,14 @@ impl LocalStorageBudget {
         }
     }
 
+    /// Close every spare if `error` says that the disk is full. Other files on
+    /// the volume can use the room that this budget still counts as free.
+    pub fn note_failure(&self, error: &MidgeError) {
+        if matches!(error, MidgeError::NoSpace(_)) {
+            self.yield_spares(0);
+        }
+    }
+
     fn free_bytes(&self) -> u64 {
         let actor = self.budget_actor.lock();
         actor.disk_state().free_bytes(actor.max_local_bytes())
@@ -118,6 +126,39 @@ mod tests {
         // Assert
         assert_eq!(kept, (true, false));
         assert!(after_small);
+        assert!(disk.spare(1).is_none());
+    }
+
+    #[test]
+    fn should_close_spares_when_wal_history_needs_their_space() {
+        // Arrange
+        let disk = LocalStorageBudget::for_recovery(4 * MIN_BYTES, 0);
+        disk.configure_wal_control_headroom();
+        let headroom = disk.wal_control_headroom();
+        disk.keep_spare(1, 4 * MIN_BYTES - headroom, file());
+        let kept = disk.spare(1).is_some();
+
+        // Act
+        disk.admit_wal_control_bytes(headroom + 1).expect("room");
+
+        // Assert
+        assert!(kept);
+        assert!(disk.spare(1).is_none());
+    }
+
+    #[test]
+    fn should_close_spares_when_the_disk_is_full() {
+        // Arrange
+        let disk = LocalStorageBudget::for_recovery(4 * MIN_BYTES, 0);
+        disk.keep_spare(1, MIN_BYTES, file());
+
+        // Act
+        disk.note_failure(&MidgeError::Busy("another reason".into()));
+        let after_other = disk.spare(1).is_some();
+        disk.note_failure(&MidgeError::NoSpace("disk full".into()));
+
+        // Assert
+        assert!(after_other);
         assert!(disk.spare(1).is_none());
     }
 

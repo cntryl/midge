@@ -312,14 +312,16 @@ impl LocalStorageBudget {
 
     /// Charge segment headers, footers and journal files before writing them.
     pub fn admit_wal_control_bytes(&self, bytes: u64) -> cntryl_midge_core::MidgeResult<()> {
-        self.budget_actor
-            .lock()
-            .admit_wal_control_bytes(bytes)
-            .map_err(|_| {
-                cntryl_midge_core::MidgeError::NoSpace(
-                    "ephemeral local disk budget cannot advance WAL history".into(),
-                )
-            })
+        let mut actor = self.budget_actor.lock();
+        let admitted = actor.admit_wal_control_bytes(bytes);
+        let free = actor.disk_state().free_bytes(actor.max_local_bytes());
+        drop(actor);
+        self.yield_spares(free);
+        admitted.map_err(|_| {
+            cntryl_midge_core::MidgeError::NoSpace(
+                "ephemeral local disk budget cannot advance WAL history".into(),
+            )
+        })
     }
 
     /// Refresh WAL bytes after startup finishes mutating files and before admission begins.

@@ -324,6 +324,30 @@ mod tests {
     }
 
     #[test]
+    fn should_release_kept_wal_files_when_a_flush_finds_the_disk_full() -> MidgeResult<()> {
+        use cntryl_midge_core::io::{open_persistent_handle, FsPath, OpenOptions, RealFs};
+        // Arrange
+        const SEGMENT: u64 = 1;
+        let (directory, mut event_loop) = fixture()?;
+        std::fs::write(directory.path().join("kept"), b"rows")?;
+        let fs = RealFs::new(directory.path()).expect("filesystem");
+        let file = open_persistent_handle(&fs, &FsPath::new("kept"), OpenOptions::READ_ONLY)
+            .expect("segment");
+        let storage = event_loop.actors.wal_actor.storage_budget().cloned();
+        let storage = storage.expect("disk budget");
+        storage.keep_spare(SEGMENT, 64 * 1024, file.into());
+        let kept = storage.spare(SEGMENT).is_some();
+
+        // Act
+        event_loop.fail_flush_pipeline(1, &MidgeError::NoSpace("disk full".into()));
+
+        // Assert
+        assert!(kept);
+        assert!(storage.spare(SEGMENT).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn should_apply_flush_staging_admission_to_coalesced_followers_given_ephemeral_cache(
     ) -> MidgeResult<()> {
         use super::super::wal::{ApplyTransactionRequest, WalCoordinator};

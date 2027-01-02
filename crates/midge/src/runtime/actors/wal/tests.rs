@@ -1502,6 +1502,42 @@ fn should_apply_no_strict_group_member_when_shared_sync_fails() -> MidgeResult<(
     Ok(())
 }
 
+#[test]
+fn should_release_kept_wal_files_when_an_append_finds_the_disk_full() -> MidgeResult<()> {
+    use cntryl_midge_core::common::MidgeError;
+    use cntryl_midge_core::io::{open_persistent_handle, FsPath, OpenOptions, RealFs};
+    // Arrange
+    const SEGMENT: u64 = 1;
+    let temp = tempfile::tempdir().map_err(MidgeError::Io)?;
+    std::fs::write(temp.path().join("kept"), b"rows")?;
+    let fs = RealFs::new(temp.path()).expect("filesystem");
+    let kept =
+        open_persistent_handle(&fs, &FsPath::new("kept"), OpenOptions::READ_ONLY).expect("segment");
+    let storage = cntryl_midge_storage::LocalStorageBudget::for_recovery(256 * 1024, 0);
+    storage.keep_spare(SEGMENT, 64 * 1024, kept.into());
+    let state = RuntimeState::new(temp.path().join("db"), false);
+    let mut actor = WalActor::open(
+        &state,
+        DurabilityPolicy::Batched,
+        BatchConfig::default(),
+        1,
+        cntryl_midge_core::common::DEFAULT_STORAGE_IO_TIMEOUT,
+    )?;
+    actor.set_local_budget(storage.clone());
+    let before = storage.spare(SEGMENT).is_some();
+
+    // Act
+    let full = MidgeError::NoSpace("disk full".into());
+    let failure = cntryl_midge_durability::wal::traits::WalAppendError::unchanged(full);
+    let error = actor.settle_failed_wal_append(0, failure);
+
+    // Assert
+    assert!(matches!(error, MidgeError::NoSpace(_)), "{error:?}");
+    assert!(before);
+    assert!(storage.spare(SEGMENT).is_none());
+    Ok(())
+}
+
 #[cfg(feature = "failpoints")]
 #[test]
 fn should_fail_all_prepared_transactions_when_batch_append_hits_no_space() -> MidgeResult<()> {
