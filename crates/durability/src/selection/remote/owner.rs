@@ -26,6 +26,8 @@ mod compaction;
 mod family;
 mod flush;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod tracing;
 pub use checkpoint::CloudCheckpoint;
 pub use compaction::{CloudCompaction, CloudCompactionHandle, CompactionPartitions};

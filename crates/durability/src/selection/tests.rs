@@ -10,7 +10,7 @@ use std::sync::Arc;
 const DATABASE: [u8; 16] = [1; 16];
 const WRITER: [u8; 16] = [2; 16];
 
-mod cache;
+pub(super) mod cache;
 mod cloud;
 mod cloud_wal;
 mod edits;

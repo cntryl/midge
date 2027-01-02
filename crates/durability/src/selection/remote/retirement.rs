@@ -510,6 +510,11 @@ impl Writer {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn reclaims(&self) -> bool {
+        self.retirement.sweep.is_some()
+    }
+
     pub(super) fn reclaim_before_close(&mut self, deadline: &OperationDeadline) {
         while deadline.remaining() >= IDLE_SLICE {
             self.retirement.collect_sweep();

@@ -15,7 +15,7 @@ mod release;
 mod reservation;
 mod resume;
 
-pub(super) fn append_one(writer: &dyn WalWriter, begin: u64) {
+pub(in crate::selection) fn append_one(writer: &dyn WalWriter, begin: u64) {
     append_family(writer, 0, begin).unwrap();
 }
 
