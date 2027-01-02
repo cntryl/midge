@@ -736,50 +736,47 @@ fn should_not_reread_selected_history_pages_when_a_writer_appends_a_segment() ->
     Ok(())
 }
 
-#[cfg(feature = "failpoints")]
 #[test]
 fn should_delete_the_uploaded_table_when_its_flush_cannot_check_the_wal() -> MidgeResult<()> {
     use cntryl_midge_storage::object_store::{Failure, Fate};
 
-    // Arrange
-    let _failpoints = fail::FailScenario::setup();
+    // Arrange: the table can be uploaded and checked, but the log cannot.
     let directory = tempfile::tempdir()?;
     let objects = SimulatedObjectStore::versioned(Schedule::Eager);
     let clock = SimulatedClock::new();
     let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
     put(&engine, 0, WriteOptions::strict())?;
-    let store = objects.clone();
-    let (uploaded, upload) = std::sync::mpsc::channel();
-    fail::cfg_callback(
-        "midge::selection::before_cloud_flush_wal_check",
-        move || {
-            let _ = uploaded.send(keys_under(&store, "sst/").len());
-            store.set_schedule(Schedule::Seeded {
-                seed: 1,
-                fates: vec![Fate::FailBefore(Failure::Server)],
-                scope: Vec::new(),
-                operations: vec![Operation::Head, Operation::RangeRead],
-            });
-        },
-    )
-    .expect("fail the WAL check");
+    let segments = keys_under(&objects, "wal/");
+    let (prefix, _) = segments[0].split_once("wal/").expect("segment key");
+    objects.set_schedule(Schedule::Seeded {
+        seed: 1,
+        fates: vec![Fate::FailBefore(Failure::Server)],
+        scope: vec![format!("{prefix}wal/")],
+        operations: vec![Operation::Head, Operation::RangeRead],
+    });
+    let before = objects.trace().len();
+    let attempts = |operation: Operation, part: &str| {
+        objects.trace()[before..]
+            .iter()
+            .filter(|(request, _)| request.operation == operation && request.key.contains(part))
+            .count()
+    };
     let tables = || keys_under(&objects, "sst/");
 
     // Act
     let family = engine.get_column_family("default").expect("default family");
-    let refused = std::thread::scope(|scope| {
+    let deleted = std::thread::scope(|scope| {
         let flush = scope.spawn(|| engine.flush_cf(&family));
-        let uploaded = upload.recv_timeout(TIMEOUT);
-        let gone = settles(|| tables().is_empty());
-        fail::remove("midge::selection::before_cloud_flush_wal_check");
+        let deleted = settles(|| attempts(Operation::Delete, "sst/") > 0 && tables().is_empty());
         objects.set_schedule(Schedule::Eager);
         let _ = flush.join().expect("flush thread");
-        (uploaded, gone)
+        deleted
     });
     flush_default(&engine)?;
 
     // Assert
-    assert_eq!(refused, (Ok(1), true), "{:#?}", tables());
+    assert!(deleted, "{:#?}", tables());
+    assert!(attempts(Operation::Put, "sst/") > 0);
     assert_eq!(tables().len(), 1, "{:#?}", tables());
     assert_rows(&engine, 1)?;
     engine.shutdown(TIMEOUT)
@@ -982,8 +979,15 @@ fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeRes
     }
     let inputs = keys_under(&objects, "sst/").len();
     let store = objects.clone();
+    // Tests that run beside this one reach the failpoint too, even while it is
+    // being removed.
+    let refusing = std::sync::Arc::new(std::sync::Mutex::new(true));
+    let armed = refusing.clone();
     fail::cfg_callback("midge::cloud::inject_fail_sst_upload", move || {
-        refuse_table_checks(&store);
+        let armed = armed.lock().expect("armed");
+        if *armed {
+            refuse_table_checks(&store);
+        }
     })
     .expect("refuse the output's check");
 
@@ -993,6 +997,7 @@ fn should_delete_the_unchecked_output_when_a_compaction_runs_again() -> MidgeRes
         engine.compact_all().is_err()
     });
     let left = keys_under(&objects, "sst/");
+    *refusing.lock().expect("armed") = false;
     fail::remove("midge::cloud::inject_fail_sst_upload");
     objects.set_schedule(Schedule::Eager);
     engine.compact_all()?;
