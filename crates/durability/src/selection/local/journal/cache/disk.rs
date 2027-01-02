@@ -5,7 +5,7 @@ use super::{CacheJournal, LeaderStore, Prefix, Selector, DEFAULT_STORAGE_IO_TIME
 use crate::selection::local::{check_namespace, read};
 use crate::selection::table::VerifiedTable;
 use cntryl_midge_core::{
-    io::{FsError, FsPath},
+    io::{open_persistent_handle, FsError, FsPath, OpenOptions},
     MidgeError, MidgeResult,
 };
 use cntryl_midge_storage::LocalStorageBudget;
@@ -142,8 +142,15 @@ impl PrivateWal {
             history.reclaim(fs, current);
         }
         if let Some((prefix, exact)) = finished {
+            // A flush still has to check these rows against its table.
+            let path = crate::selection::local::segment_path(prefix.segment);
+            let spare = open_persistent_handle(fs, &path, OpenOptions::READ_ONLY).ok();
             let removed = exact && retirement::unlink_verified(selector, prefix);
             self.budget.finish_wal_release(prefix.end, removed);
+            if let Some(file) = spare.filter(|_| removed) {
+                let segment = prefix.segment;
+                self.budget.keep_spare(segment, prefix.end, file.into());
+            }
             self.pending.retain(|entry| entry.segment != prefix.segment);
         }
     }

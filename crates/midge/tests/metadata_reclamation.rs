@@ -758,7 +758,7 @@ fn should_delete_the_uploaded_table_when_its_flush_cannot_check_the_wal() -> Mid
                 seed: 1,
                 fates: vec![Fate::FailBefore(Failure::Server)],
                 scope: Vec::new(),
-                operations: vec![Operation::RangeRead],
+                operations: vec![Operation::Head, Operation::RangeRead],
             });
         },
     )
@@ -841,9 +841,9 @@ fn refuse_on_tables(objects: &SimulatedObjectStore, operations: Vec<Operation>) 
     });
 }
 
-/// Write 2 MiB and flush it. Returns what the flush downloaded from tables
-/// and the size of the tables.
-fn table_bytes_read_by_a_flush(objects: &SimulatedObjectStore) -> MidgeResult<(u64, u64)> {
+/// Write 2 MiB and flush it. Returns what this downloaded from `part` and how
+/// much the tables hold.
+fn bytes_read_by_a_flush(objects: &SimulatedObjectStore, part: &str) -> MidgeResult<(u64, u64)> {
     let directory = tempfile::tempdir()?;
     let clock = SimulatedClock::new();
     let mut engine = open_writer(directory.path(), &objects.process(), &clock)?;
@@ -862,7 +862,7 @@ fn table_bytes_read_by_a_flush(objects: &SimulatedObjectStore) -> MidgeResult<(u
     }
     tx.commit(WriteOptions::strict())?;
     engine.flush_cf(&family)?;
-    let read = objects.bytes_read_from("sst/");
+    let read = objects.bytes_read_from(part);
     let tables = keys_under(objects, "sst/");
     let stored = tables.iter().filter_map(|key| objects.object(key));
     let stored = stored.map(|bytes| bytes.len() as u64).sum();
@@ -878,10 +878,24 @@ fn should_flush_without_downloading_the_table_when_the_provider_sends_a_receipt(
     objects.send_receipts();
 
     // Act
-    let (read, stored) = table_bytes_read_by_a_flush(&objects)?;
+    let (read, stored) = bytes_read_by_a_flush(&objects, "sst/")?;
 
     // Assert: opening the table for readers needs its index.
     assert!(stored > 2 * 1024 * 1024, "{stored}");
+    assert!(read < stored / 8, "{read} of {stored}");
+    Ok(())
+}
+
+#[test]
+fn should_not_download_the_log_when_the_writer_that_wrote_it_flushes() -> MidgeResult<()> {
+    // Arrange
+    let objects = SimulatedObjectStore::versioned(Schedule::Eager);
+    objects.send_receipts();
+
+    // Act
+    let (read, stored) = bytes_read_by_a_flush(&objects, "wal/")?;
+
+    // Assert: history pages are small, and a segment holds every row.
     assert!(read < stored / 8, "{read} of {stored}");
     Ok(())
 }
@@ -916,7 +930,7 @@ fn should_download_the_table_once_when_the_provider_sends_no_receipt() -> MidgeR
     let objects = SimulatedObjectStore::versioned(Schedule::Eager);
 
     // Act
-    let (read, stored) = table_bytes_read_by_a_flush(&objects)?;
+    let (read, stored) = bytes_read_by_a_flush(&objects, "sst/")?;
 
     // Assert
     assert!(stored > 2 * 1024 * 1024, "{stored}");

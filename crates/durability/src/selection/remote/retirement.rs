@@ -469,6 +469,10 @@ impl Writer {
             self.retirement.defer_unselected(&self.selected, candidate);
         }
         self.retirement.staged.clear();
+        let storage = self.cache.as_ref().and_then(|cache| cache.storage.get());
+        if let Some(storage) = storage.filter(|_| result.is_ok()) {
+            storage.drop_spares(self.selected.retired);
+        }
         result
     }
 

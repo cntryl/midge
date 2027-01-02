@@ -489,12 +489,15 @@ pub(in crate::selection) struct CheckedWal {
 impl CheckedWal {
     /// Read the segments that can hold a row at or below `through`, or below
     /// any live family's frontier. Later ones stay unread, so `retire` keeps them.
-    pub(in crate::selection) fn read(
+    /// `local` can supply a checked copy of a segment, which saves its download.
+    /// The remote object must still be the selected version.
+    pub(in crate::selection) fn read<R: Read>(
         io: &BlockingCloud<'_>,
         root: &Root,
         catalog: &Catalog,
         through: u64,
         budget: &ResourceBudget,
+        local: impl Fn(Prefix) -> Option<R>,
         mut visit: impl FnMut(Transaction, TxnBatchRecord) -> MidgeResult<()>,
     ) -> MidgeResult<Self> {
         let pages = load_pages(root, |reference| read_page(io, root, reference))?;
@@ -526,20 +529,19 @@ impl CheckedWal {
             }
             let head = entry_identity(io, entry)?;
             let prefix = entry.prefix();
-            let summary = scan(
-                io,
-                root,
-                prefix,
-                previous,
-                head.clone(),
-                limits,
-                |txn, row| {
-                    if catalog.needs_replay(txn)? {
-                        visit(txn, row)?;
-                    }
-                    Ok(())
-                },
-            )?;
+            let uncovered = |txn, row| {
+                if catalog.needs_replay(txn)? {
+                    visit(txn, row)?;
+                }
+                Ok(())
+            };
+            let summary = if let Some(copy) = local(prefix) {
+                let mut source = BufReader::with_capacity(WINDOW, copy);
+                let frame = limits.max_frame_bytes;
+                wal::scan_stream(&mut source, root, prefix, previous, frame, uncovered)?
+            } else {
+                scan(io, root, prefix, previous, head.clone(), limits, uncovered)?
+            };
             if summary.link != entry.link {
                 return Err(invalid("selected cloud WAL link"));
             }
